@@ -14,7 +14,7 @@ enum class ConsoleMode { Quiet, Default, Verbose };
 
 struct SessionOptions {
     std::wstring jsonlPath;
-    uint32_t     configFlags = WB_CFG_FOLLOW_CHILDREN | WB_CFG_STACKWALK | WB_CFG_SYSCALL_MONITOR;
+    uint32_t     configFlags = WB_CFG_FOLLOW_CHILDREN | WB_CFG_STACKWALK | WB_CFG_SYSCALL_MONITOR | WB_CFG_TRACE_ALL;
     uint32_t     sleepCapMs = 0;
     uint32_t     netPolicy = WB_NET_ALLOW;
     uint32_t     dnsPolicy = WB_DNS_PASS;

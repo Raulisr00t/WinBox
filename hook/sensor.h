@@ -135,7 +135,7 @@ struct WbEv {
     WbEvent e;
     size_t  n;  // chars used in e.detail
 
-    void Begin(const char* api, uint16_t category, NTSTATUS status, void* returnAddress);
+    void Begin(const char* api, uint16_t category, NTSTATUS status, void* returnAddress, bool stackWalk = true);
     void Add(const wchar_t* fmt, ...);
     void AddStr(const wchar_t* s);
     void AddUS(PCUNICODE_STRING us);
@@ -160,3 +160,4 @@ extern WbGetSockOpt_t g_getsockopt;
 
 // ---------------------------------------------------------------- detours
 int WbInstallDetours(wchar_t* failed, size_t cch);  // returns hooks installed; failed names appended
+int WbPrepareGenericHooks();                         // generic.cpp: log-only hooks for the rest

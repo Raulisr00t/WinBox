@@ -155,7 +155,7 @@ bool StartsWith(const char* s, const char* prefix) { return strncmp(s, prefix, s
 // Events hidden from the default console view (they are always in the JSONL log).
 bool IsNoisy(const WbEvent& e)
 {
-    if (e.flags & WB_F_INTERNAL)
+    if (e.flags & (WB_F_INTERNAL | WB_F_TRACE))
         return true;
     if (e.flags & (WB_F_SUSPICIOUS | WB_F_UNBACKED | WB_F_REMOTE | WB_F_BLOCKED))
         return false;
@@ -458,6 +458,7 @@ void Session::OnEvent(const WbEvent& e)
     addFlag(WB_F_PRECALL, "precall");
     addFlag(WB_F_INTERNAL, "internal");
     addFlag(WB_F_BLOCKED, "blocked");
+    addFlag(WB_F_TRACE, "trace");
     char head[256];
     snprintf(head, sizeof(head), "{\"type\":\"event\",\"seq\":%llu,\"pid\":%u,\"tid\":%u,\"cat\":%u,\"api\":\"%s\","
              "\"status\":\"0x%08X\",\"target_pid\":%u,\"caller\":\"0x%llx\",",

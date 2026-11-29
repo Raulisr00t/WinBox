@@ -28,6 +28,8 @@ add_library(winbox_hook SHARED
     hook/dns.cpp
     hook/monitor.cpp
     hook/monitor_thunk.asm
+    hook/generic.cpp
+    hook/generic_thunk.asm
 )
 target_link_libraries(winbox_hook PRIVATE ntdll)
 target_link_options(winbox_hook PRIVATE /INCREMENTAL:NO)

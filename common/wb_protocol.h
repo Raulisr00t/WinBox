@@ -44,6 +44,7 @@ enum WbEventFlags : uint32_t {
     WB_F_INTERNAL   = 0x40,  // done by system code on behalf of a documented API (e.g. CreateProcess
                              // writing the child's parameters) - recorded, but not an indicator
     WB_F_BLOCKED    = 0x80,  // the sandbox refused the operation (network / DNS policy)
+    WB_F_TRACE      = 0x100, // log-only trace of a syscall without a dedicated decoder
 };
 
 // Config flags sent by the controller.

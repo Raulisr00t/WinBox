@@ -1641,5 +1641,8 @@ int WbInstallDetours(wchar_t* failed, size_t cch)
             wcsncat_s(failed, cch, wide, _TRUNCATE);
         }
     }
+    // Dedicated detours first, so the generic pass skips their stubs.
+    if (g_cfg.flags & WB_CFG_TRACE_ALL)
+        WbPrepareGenericHooks();
     return WbHookCommit();
 }

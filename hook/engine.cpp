@@ -68,6 +68,12 @@ bool WbHookPrepare(const char* name, void* detour, void** original)
     BYTE* stub = (BYTE*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name);
     if (!stub || !IsStandardStub(stub))
         return false;  // missing, or already patched by someone else (EDR, another tool)
+    for (int i = 0; i < g_pendingCount; ++i)
+        if (g_pending[i].stub == stub)
+            return false;  // already taken by another hook (dedicated detours are prepared first)
+    for (int i = 0; i < g_installedCount; ++i)
+        if (g_installed[i].stub == stub)
+            return false;
 
     BYTE* t = g_pool + (size_t)g_used * kSlot;
     size_t i = 0;

@@ -73,7 +73,7 @@ void WbIpcSend(const void* msg, DWORD size)
 
 // ======================================================================= event builder
 
-void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret)
+void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret, bool stackWalk)
 {
     memset(&e, 0, sizeof(e));
     n = 0;
@@ -100,7 +100,7 @@ void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret)
     // until we leave the system "plumbing" DLLs. Any frame outside every image is flagged.
     void* frames[48];
     USHORT count = 0;
-    if (g_cfg.flags & WB_CFG_STACKWALK)
+    if (stackWalk && (g_cfg.flags & WB_CFG_STACKWALK))
         count = RtlCaptureStackBackTrace(0, _countof(frames), frames, nullptr);
     USHORT start = count;
     for (USHORT i = 0; i < count; ++i)
