@@ -24,6 +24,8 @@ add_library(winbox_hook SHARED
     hook/ipc.cpp
     hook/runtime.cpp
     hook/isolation.cpp
+    hook/dirmerge.cpp
+    hook/dns.cpp
 )
 target_link_libraries(winbox_hook PRIVATE ntdll)
 target_link_options(winbox_hook PRIVATE /INCREMENTAL:NO)
@@ -35,6 +37,12 @@ add_executable(winbox
 )
 target_link_libraries(winbox PRIVATE userenv advapi32)
 add_dependencies(winbox winbox_hook)
+
+# ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload
+add_executable(winbox_fakenet fakenet/main.cpp)
+target_link_libraries(winbox_fakenet PRIVATE ws2_32)
+add_executable(winbox_fakepayload fakenet/payload.cpp)
+add_dependencies(winbox winbox_fakenet winbox_fakepayload)
 
 # ---- test sample
 add_executable(behavior_sample tests/behavior_sample.cpp)

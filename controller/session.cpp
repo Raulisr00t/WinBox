@@ -274,6 +274,32 @@ void Session::ClientLoop(HANDLE pipe)
             OnHello(*hello);
         } else if (h->kind == WB_MSG_EVENT && n == sizeof(WbEvent)) {
             OnEvent(*(const WbEvent*)buf.data());
+        } else if (h->kind == WB_MSG_NETREQ && n == sizeof(WbNetRequest)) {
+            WbNetReply reply = OnNetRequest(*(const WbNetRequest*)buf.data());
+            DWORD w = 0;
+            WriteFile(pipe, &reply, sizeof(reply), &w, nullptr);
+        } else if (h->kind == WB_MSG_FAKENET_HELLO && n == sizeof(WbFakeNetHello)) {
+            const auto* hello = (const WbFakeNetHello*)buf.data();
+            {
+                std::lock_guard<std::mutex> lock(netMu_);
+                memcpy(fnPorts_, hello->ports, sizeof(fnPorts_));
+            }
+            if (fakenetCtrl_ != INVALID_HANDLE_VALUE)
+                fakenetReady_ = true;
+            Note(L"fake internet ready (winbox_fakenet pid " + std::to_wstring(hello->pid) + L")");
+        } else if (h->kind == WB_MSG_FAKENET_CTRL) {
+            // We only ever write MAP messages on this connection. A pending read here would
+            // serialise with those writes, so this thread stops reading and parks.
+            {
+                std::lock_guard<std::mutex> lock(netMu_);
+                fakenetCtrl_ = pipe;
+            }
+            if (fnPorts_[WB_FN_TCP4][0])
+                fakenetReady_ = true;
+            connected_--;
+            Sleep(INFINITE);
+        } else if (h->kind == WB_MSG_FAKENET_LOG && n == sizeof(WbFakeNetLog)) {
+            OnFakeNetLog(*(const WbFakeNetLog*)buf.data());
         }
     }
     if (pid)
@@ -333,6 +359,72 @@ void Session::OnHello(const WbHello& hello)
                          std::to_wstring(hello.ppid) + L") " + p.image, kBold);
     WriteJson("{\"type\":\"process\",\"pid\":" + std::to_string(hello.pid) + ",\"ppid\":" + std::to_string(hello.ppid) +
               ",\"image\":" + JsonStr(p.image) + ",\"cmdline\":" + JsonStr(p.cmdline) + "}");
+}
+
+WbNetReply Session::OnNetRequest(const WbNetRequest& req)
+{
+    WbNetReply reply{};
+    reply.h = {sizeof(reply), WB_MSG_NETREPLY, WB_PROTOCOL_VERSION};
+    if (!fakenetReady_)
+        return reply;
+    const bool v6 = req.family == 23;
+    const int kind = req.proto == 17 ? (v6 ? WB_FN_UDP6 : WB_FN_UDP4) : (v6 ? WB_FN_TCP6 : WB_FN_TCP4);
+
+    std::lock_guard<std::mutex> lock(netMu_);
+    std::string key((const char*)&req.family, 4);
+    key.append((const char*)&req.port, 2);
+    key.append((const char*)req.addr, 16);
+    int index;
+    auto it = fnAssigned_.find(key);
+    if (it != fnAssigned_.end()) {
+        index = it->second;
+    } else {
+        index = -1;
+        for (int tries = 0; tries < WB_FAKENET_POOL && index < 0; ++tries) {  // round robin over live listeners
+            int i = fnNext_[kind]++ % WB_FAKENET_POOL;
+            if (fnPorts_[kind][i])
+                index = i;
+        }
+        if (index < 0)
+            return reply;
+        std::string& owner = fnOwner_[kind][index];  // listener reused: forget its previous destination
+        if (!owner.empty())
+            fnAssigned_.erase(owner);
+        owner = key;
+        fnAssigned_[key] = index;
+    }
+
+    WbFakeNetMap map{};
+    map.h = {sizeof(map), WB_MSG_FAKENET_MAP, WB_PROTOCOL_VERSION};
+    map.kind = kind;
+    map.index = index;
+    map.requesterPid = req.pid;
+    map.family = req.family;
+    map.port = req.port;
+    memcpy(map.addr, req.addr, sizeof(map.addr));
+    memcpy(map.host, req.host, sizeof(map.host));
+    DWORD w = 0;
+    if (!WriteFile(fakenetCtrl_, &map, sizeof(map), &w, nullptr))
+        return reply;
+    reply.ok = 1;
+    reply.port = fnPorts_[kind][index];
+    return reply;
+}
+
+void Session::OnFakeNetLog(const WbFakeNetLog& log)
+{
+    WbEvent e{};
+    e.h = {sizeof(WbEvent), WB_MSG_EVENT, WB_PROTOCOL_VERSION};
+    e.pid = log.requesterPid;
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    e.time = ((int64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    e.flags = log.flags;
+    e.category = WB_CAT_NET;
+    strncpy_s(e.api, log.api, _TRUNCATE);
+    wcscpy_s(e.origin, L"fakenet");
+    wcsncpy_s(e.detail, log.text, _TRUNCATE);
+    OnEvent(e);
 }
 
 void Session::OnDisconnect(uint32_t pid)
@@ -398,6 +490,10 @@ void Session::OnEvent(const WbEvent& e)
                 child.image = Before(detail, L" cmd=");
         }
     }
+    if (StartsWith(api, "DNS."))
+        dns_.insert(detail);
+    if (StartsWith(api, "FakeNet."))
+        simulated_.insert(Wide(api + 8) + L"  " + detail);
     if (StartsWith(api, "AFD.Connect") || StartsWith(api, "AFD.Bind") || StartsWith(api, "AFD.SendTo"))
         network_.insert(Wide(api) + L" " + detail + L" -> " + StatusText(e.status));
 
@@ -493,6 +589,8 @@ void Session::PrintSummary()
     section(L"Files renamed", filesRenamed_);
     section(L"Registry values set", regSet_);
     section(L"Registry deleted", regDeleted_);
+    section(L"DNS lookups", dns_);
+    section(L"Simulated network (what the sample sent to the fake internet)", simulated_);
     section(L"Network", network_);
     section(L"Named mutexes", mutexes_);
 

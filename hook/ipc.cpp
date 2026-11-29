@@ -35,6 +35,27 @@ bool WbIpcConnect(const WbHello& hello)
     return true;
 }
 
+bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD replySize)
+{
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 25 && pipe == INVALID_HANDLE_VALUE; ++attempt) {
+        pipe = CreateFileW(WB_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_PIPE_BUSY)
+                return false;
+            WaitNamedPipeW(WB_PIPE_NAME, 200);
+        }
+    }
+    if (pipe == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD mode = PIPE_READMODE_MESSAGE, io = 0;
+    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+    const bool ok = WriteFile(pipe, request, requestSize, &io, nullptr) &&
+                    ReadFile(pipe, reply, replySize, &io, nullptr) && io == replySize;
+    CloseHandle(pipe);
+    return ok;
+}
+
 void WbIpcSend(const void* msg, DWORD size)
 {
     if (g_pipeDead || g_pipe == INVALID_HANDLE_VALUE)

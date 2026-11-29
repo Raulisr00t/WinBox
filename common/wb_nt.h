@@ -68,7 +68,18 @@ NTSYSAPI NTSTATUS NTAPI NtSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueNam
 NTSYSAPI NTSTATUS NTAPI NtDeleteKey(HANDLE KeyHandle);
 NTSYSAPI NTSTATUS NTAPI NtEnumerateKey(HANDLE KeyHandle, ULONG Index, ULONG KeyInformationClass,
                                        PVOID KeyInformation, ULONG Length, PULONG ResultLength);
+NTSYSAPI NTSTATUS NTAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
+                                             PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
+                                             ULONG FileInformationClass, BOOLEAN ReturnSingleEntry,
+                                             PUNICODE_STRING FileName, BOOLEAN RestartScan);
 }
+
+#define WB_STATUS_NO_MORE_FILES   ((NTSTATUS)0x80000006L)
+#define WB_STATUS_NO_SUCH_FILE    ((NTSTATUS)0xC000000FL)
+#define WB_STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
+#define WB_SL_RESTART_SCAN        0x01
+#define WB_SL_RETURN_SINGLE_ENTRY 0x02
+#define WB_SL_INDEX_SPECIFIED     0x04
 
 #define WbKeyBasicInformation 0
 typedef struct _WB_KEY_BASIC_INFORMATION {

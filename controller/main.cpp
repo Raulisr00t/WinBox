@@ -51,7 +51,9 @@ void Usage()
              L"  --same-console          run console programs in this console\n\n"
              L"isolation (always on): every run gets a fresh AppContainer with a random name and\n"
              L"copy-on-write file system + registry, so the real system is never modified.\n"
-             L"  --net <policy>          none (default) | loopback (only 127.0.0.1 / ::1) | allow\n"
+             L"network (always simulated): DNS answers every name with a stable fake address and every\n"
+             L"connection is served by WinBox's fake internet (HTTP, DNS, SMTP/FTP/POP3/IRC greetings,\n"
+             L"TLS ClientHello capture). Nothing leaves the machine.\n"
              L"  --session-dir <dir>     where sandboxed files go (default %%LOCALAPPDATA%%\\WinBox\\sessions\\<time>)\n");
 }
 
@@ -84,14 +86,6 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
             o.session.console = ConsoleMode::Verbose;
         } else if (a == L"-q" || a == L"--quiet") {
             o.session.console = ConsoleMode::Quiet;
-        } else if (a == L"--net") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            std::wstring p = v;
-            if (p == L"allow") o.session.netPolicy = WB_NET_ALLOW;
-            else if (p == L"loopback") o.session.netPolicy = WB_NET_LOOPBACK;
-            else if (p == L"none") o.session.netPolicy = WB_NET_NONE;
-            else return false;
         } else if (a == L"--session-dir") {
             const wchar_t* v = next();
             if (!v) return false;
@@ -216,6 +210,37 @@ std::wstring Win32Error(DWORD e)
     return s;
 }
 
+// Processes in the job other than `ignore` (the fake internet).
+std::vector<DWORD> JobProcesses(HANDLE job, DWORD ignore)
+{
+    struct {
+        JOBOBJECT_BASIC_PROCESS_ID_LIST list;
+        ULONG_PTR more[255];
+    } ids{};
+    std::vector<DWORD> out;
+    if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, &ids, sizeof(ids), nullptr))
+        return out;
+    for (DWORD i = 0; i < ids.list.NumberOfProcessIdsInList; ++i)
+        if ((DWORD)ids.list.ProcessIdList[i] != ignore)
+            out.push_back((DWORD)ids.list.ProcessIdList[i]);
+    return out;
+}
+
+std::wstring ProcessName(DWORD pid)
+{
+    std::wstring name = L"?";
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t path[MAX_PATH];
+        DWORD size = MAX_PATH;
+        if (QueryFullProcessImageNameW(h, 0, path, &size)) {
+            name = path;
+            name = name.substr(name.find_last_of(L'\\') + 1);
+        }
+        CloseHandle(h);
+    }
+    return name;
+}
+
 // ---- AppContainer ----------------------------------------------------------------------
 
 // "WinBox." + 16 random bytes in hex: a new, unpredictable container for every run.
@@ -314,7 +339,8 @@ int wmain(int argc, wchar_t** argv)
 {
     Options o;
     o.session.configFlags |= WB_CFG_ISOLATE_FS | WB_CFG_ISOLATE_REG;
-    o.session.netPolicy = WB_NET_NONE;
+    o.session.netPolicy = WB_NET_SIMULATE;
+    o.session.dnsPolicy = WB_DNS_FAKE;
     if (!ParseArgs(argc, argv, o)) {
         Usage();
         return 2;
@@ -447,20 +473,8 @@ int wmain(int argc, wchar_t** argv)
 
     std::vector<BYTE> attrBuf;
     SECURITY_CAPABILITIES caps{};
-    // Network capabilities only when the policy lets traffic through. Without them the
-    // AppContainer has no network access at all - enforced by Windows, not just the sensor.
-    PSID capSids[3] = {};
-    SID_AND_ATTRIBUTES capAttrs[3] = {};
-    DWORD capCount = 0;
-    if (o.session.netPolicy != WB_NET_NONE) {
-        for (const wchar_t* sidText : {L"S-1-15-3-1" /*internetClient*/, L"S-1-15-3-2" /*internetClientServer*/,
-                                       L"S-1-15-3-3" /*privateNetworkClientServer*/}) {
-            if (ConvertStringSidToSidW(sidText, &capSids[capCount])) {
-                capAttrs[capCount] = {capSids[capCount], SE_GROUP_ENABLED};
-                ++capCount;
-            }
-        }
-    }
+    // No capabilities: the container has no network access of its own. Everything it sends goes
+    // to winbox_fakenet, which lives in the same container (same-container loopback is allowed).
     {
         SIZE_T size = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
@@ -468,11 +482,28 @@ int wmain(int argc, wchar_t** argv)
         si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
         InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         caps.AppContainerSid = acSid;
-        caps.Capabilities = capCount ? capAttrs : nullptr;
-        caps.CapabilityCount = capCount;
         UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps), nullptr, nullptr);
         si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
         flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+
+    // ---- the fake internet, inside the same container, started before the sample
+    PROCESS_INFORMATION fn{};
+    {
+        const std::wstring fakenet = ExeDir() + L"\\winbox_fakenet.exe";
+        GrantAppContainerRead(fakenet);
+        GrantAppContainerRead(ExeDir() + L"\\winbox_fakepayload.exe");
+        std::wstring fnCmd = Quote(fakenet);
+        if (CreateProcessW(fakenet.c_str(), fnCmd.data(), nullptr, nullptr, FALSE,
+                           CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, workDir.c_str(),
+                           &si.StartupInfo, &fn)) {
+            AssignProcessToJobObject(job, fn.hProcess);
+            ResumeThread(fn.hThread);
+            for (int i = 0; i < 100 && !session.FakeNetReady(); ++i)
+                Sleep(50);
+        }
+        if (!session.FakeNetReady())
+            session.Note(L"warning: fake internet did not start - outbound connections will be refused");
     }
 
     PROCESS_INFORMATION pi{};
@@ -488,10 +519,8 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
 
-    static const wchar_t* const kNet[] = {L"allow", L"loopback", L"none"};
     session.Note(L"launching " + cmd);
-    session.Note(L"AppContainer " + containerName + L"  network: " + kNet[o.session.netPolicy] +
-                 L"  files: " + o.session.sessionDir);
+    session.Note(L"AppContainer " + containerName + L"  network: simulated  files: " + o.session.sessionDir);
     session.Note(L"working directory " + workDir);
     DWORD injErr = WbInjectDll(pi.hProcess, dll.c_str(), 15000);
     if (injErr != ERROR_SUCCESS) {
@@ -512,18 +541,20 @@ int wmain(int argc, wchar_t** argv)
             killed = true;
             break;
         }
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct{};
-        QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acct, sizeof(acct), nullptr);
-        if (acct.ActiveProcesses == 0)
+        // done when nothing but the fake internet is left in the job
+        const std::vector<DWORD> running = JobProcesses(job, fn.dwProcessId);
+        if (running.empty())
             break;
         if (o.timeoutSec && GetTickCount64() - start > o.timeoutSec * 1000ull) {
-            session.Note(L"timeout reached - terminating process tree");
+            std::wstring names;
+            for (DWORD pid : running)
+                names += L" " + std::to_wstring(pid) + L"(" + ProcessName(pid) + L")";
+            session.Note(L"timeout reached - terminating process tree; still running:" + names);
             killed = true;
             break;
         }
     }
-    if (killed)
-        TerminateJobObject(job, 0xDEAD);
+    TerminateJobObject(job, killed ? 0xDEAD : 0);  // also stops the fake internet
 
     // let the sensors' last messages drain
     for (int i = 0; i < 40 && session.ConnectedSensors() > 0; ++i)
@@ -538,8 +569,10 @@ int wmain(int argc, wchar_t** argv)
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(job);
+    if (fn.hProcess) {
+        CloseHandle(fn.hThread);
+        CloseHandle(fn.hProcess);
+    }
     FreeSid(acSid);
-    for (DWORD i = 0; i < capCount; ++i)
-        LocalFree(capSids[i]);
     return (int)exitCode;
 }

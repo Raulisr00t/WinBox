@@ -13,6 +13,12 @@ static VOID CALLBACK OnDllNotification(ULONG reason, const WB_LDR_DLL_NOTIFICATI
 {
     if (reason == LDR_DLL_NOTIFICATION_REASON_LOADED) {
         WbModulesOnLoad((uintptr_t)data->DllBase, data->SizeOfImage, data->BaseDllName);
+        if (g_active) {
+            // resolver DLLs: hook their exports before anyone binds to them
+            wchar_t base[64];
+            WbSafeCopyUS(data->BaseDllName, base, _countof(base));
+            WbDnsOnModule((HMODULE)data->DllBase, base);
+        }
         WbGuard g;
         if (g) {
             WbEv ev;
@@ -84,6 +90,7 @@ static BOOL Attach(HMODULE self)
         WbInfo(L"sensor active: %d syscall hooks installed; not hooked:%ls", installed, failed);
     else
         WbInfo(L"sensor active: %d syscall hooks installed", installed);
+    WbDnsInit();
     return TRUE;
 }
 

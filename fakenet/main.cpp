@@ -1,0 +1,498 @@
+// winbox_fakenet.exe - the simulated internet of a WinBox session.
+//
+// Runs inside the sample's own AppContainer (loopback between processes of the same container
+// is allowed without exemptions or capabilities). It keeps pools of loopback listeners; the
+// sensor rewrites every outbound connection / datagram to one of them, and the controller tells
+// us (MAP messages) which original destination each listener stands for. We then play the
+// server: HTTP, DNS, mail/FTP/IRC greetings, TLS ClientHello capture, raw capture.
+#define FD_SETSIZE 512
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <stdio.h>
+#include <string>
+#include <vector>
+#include <mutex>
+#include <thread>
+#include "../common/wb_protocol.h"
+#include "../common/wb_fakeip.h"
+
+#pragma comment(lib, "ws2_32.lib")
+
+namespace {
+
+struct Mapping {
+    bool         valid = false;
+    uint32_t     requesterPid = 0;
+    uint16_t     family = 0;
+    uint16_t     port = 0;
+    uint8_t      addr[16] = {};
+    std::wstring host;
+};
+
+SOCKET                g_socks[WB_FN_KINDS][WB_FAKENET_POOL];
+Mapping               g_map[WB_FN_KINDS][WB_FAKENET_POOL];
+std::mutex            g_mapMu, g_logMu;
+HANDLE                g_logPipe = INVALID_HANDLE_VALUE;
+std::vector<char>     g_payload;  // harmless stand-in for downloaded executables
+
+HANDLE ConnectPipe()
+{
+    for (int i = 0; i < 50; ++i) {
+        HANDLE h = CreateFileW(WB_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_MESSAGE;
+            SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
+            return h;
+        }
+        if (GetLastError() != ERROR_PIPE_BUSY)
+            return INVALID_HANDLE_VALUE;
+        WaitNamedPipeW(WB_PIPE_NAME, 200);
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+std::wstring Endpoint(const Mapping& m)
+{
+    wchar_t b[96];
+    if (m.family == AF_INET)
+        swprintf_s(b, L"%u.%u.%u.%u:%u", m.addr[0], m.addr[1], m.addr[2], m.addr[3], m.port);
+    else
+        swprintf_s(b, L"[%x:%x:%x:%x:%x:%x:%x:%x]:%u", (m.addr[0] << 8) | m.addr[1], (m.addr[2] << 8) | m.addr[3],
+                   (m.addr[4] << 8) | m.addr[5], (m.addr[6] << 8) | m.addr[7], (m.addr[8] << 8) | m.addr[9],
+                   (m.addr[10] << 8) | m.addr[11], (m.addr[12] << 8) | m.addr[13], (m.addr[14] << 8) | m.addr[15], m.port);
+    std::wstring s = b;
+    if (!m.host.empty())
+        s = m.host + L" (" + s + L")";
+    return s;
+}
+
+void Log(const Mapping& m, const char* api, const std::wstring& text, uint32_t flags = WB_F_MODIFIED)
+{
+    WbFakeNetLog msg{};
+    msg.h = {sizeof(msg), WB_MSG_FAKENET_LOG, WB_PROTOCOL_VERSION};
+    msg.requesterPid = m.requesterPid;
+    msg.flags = flags;
+    strncpy_s(msg.api, api, _TRUNCATE);
+    wcsncpy_s(msg.text, (Endpoint(m) + L"  " + text).c_str(), _TRUNCATE);
+    std::lock_guard<std::mutex> lock(g_logMu);
+    DWORD w;
+    WriteFile(g_logPipe, &msg, sizeof(msg), &w, nullptr);
+}
+
+std::wstring Printable(const char* p, size_t n, size_t max = 200)
+{
+    std::wstring s;
+    for (size_t i = 0; i < n && i < max; ++i) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '\r')
+            s += L"\\r";
+        else if (c == '\n')
+            s += L"\\n";
+        else
+            s += (c >= 0x20 && c < 0x7F) ? (wchar_t)c : L'.';
+    }
+    if (n > max)
+        s += L"...";
+    return s;
+}
+
+std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+Mapping WaitMapping(int kind, int index)
+{
+    for (int i = 0; i < 40; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(g_mapMu);
+            if (g_map[kind][index].valid)
+                return g_map[kind][index];
+        }
+        Sleep(50);
+    }
+    return Mapping{};
+}
+
+void SendAll(SOCKET s, const std::string& data)
+{
+    size_t off = 0;
+    while (off < data.size()) {
+        int n = send(s, data.data() + off, (int)(data.size() - off), 0);
+        if (n <= 0)
+            break;
+        off += (size_t)n;
+    }
+}
+
+// ===================================================================== HTTP
+
+std::string HeaderValue(const std::string& headers, const char* name)
+{
+    std::string lower = headers;
+    for (char& c : lower)
+        c = (char)tolower((unsigned char)c);
+    std::string key = std::string("\r\n") + name + ":";
+    size_t p = lower.find(key);
+    if (p == std::string::npos)
+        return {};
+    p += key.size();
+    size_t e = headers.find("\r\n", p);
+    std::string v = headers.substr(p, e == std::string::npos ? std::string::npos : e - p);
+    while (!v.empty() && v[0] == ' ')
+        v.erase(0, 1);
+    return v;
+}
+
+bool EndsWithI(const std::string& s, const char* suffix)
+{
+    size_t n = strlen(suffix);
+    return s.size() >= n && _stricmp(s.c_str() + s.size() - n, suffix) == 0;
+}
+
+void ServeHttp(SOCKET s, const Mapping& m, std::string data)
+{
+    // read until end of headers
+    while (data.find("\r\n\r\n") == std::string::npos && data.size() < 64 * 1024) {
+        char buf[4096];
+        int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0)
+            break;
+        data.append(buf, n);
+    }
+    const size_t hdrEnd = data.find("\r\n\r\n");
+    const std::string head = data.substr(0, hdrEnd == std::string::npos ? data.size() : hdrEnd);
+    std::string body = hdrEnd == std::string::npos ? std::string() : data.substr(hdrEnd + 4);
+    const size_t contentLength = (size_t)atoll(HeaderValue(head, "content-length").c_str());
+    while (body.size() < contentLength && body.size() < 1024 * 1024) {
+        char buf[8192];
+        int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0)
+            break;
+        body.append(buf, n);
+    }
+
+    const size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1);
+    const std::string method = head.substr(0, sp1);
+    std::string path = sp2 == std::string::npos ? "/" : head.substr(sp1 + 1, sp2 - sp1 - 1);
+    std::string pathOnly = path.substr(0, path.find('?'));
+    const std::string host = HeaderValue(head, "host");
+    const std::string agent = HeaderValue(head, "user-agent");
+
+    std::wstring text = Widen(method) + L" http://" + Widen(host.empty() ? "?" : host) + Widen(path);
+    if (!agent.empty())
+        text += L"  UA=\"" + Widen(agent) + L"\"";
+    if (!body.empty())
+        text += L"  body(" + std::to_wstring(body.size()) + L")=\"" + Printable(body.data(), body.size(), 160) + L"\"";
+
+    // Pick a plausible answer for what the client asked for.
+    std::string type = "text/html", content;
+    const char* served = "html page";
+    if (EndsWithI(pathOnly, ".exe") || EndsWithI(pathOnly, ".dll") || EndsWithI(pathOnly, ".scr") ||
+        EndsWithI(pathOnly, ".bin") || EndsWithI(pathOnly, ".dat") || EndsWithI(pathOnly, ".msi")) {
+        type = "application/octet-stream";
+        content.assign(g_payload.begin(), g_payload.end());
+        served = "WinBox stand-in executable";
+    } else if (EndsWithI(pathOnly, ".ps1") || EndsWithI(pathOnly, ".bat") || EndsWithI(pathOnly, ".cmd") ||
+               EndsWithI(pathOnly, ".vbs") || EndsWithI(pathOnly, ".js")) {
+        type = "text/plain";
+        content = EndsWithI(pathOnly, ".vbs") ? "WScript.Echo \"WinBox stand-in script\"\r\n"
+                  : EndsWithI(pathOnly, ".js") ? "WScript.Echo(\"WinBox stand-in script\");\r\n"
+                                                 : "echo WinBox stand-in script\r\n";
+        served = "stand-in script";
+    } else if (EndsWithI(pathOnly, ".json") || HeaderValue(head, "accept").find("json") != std::string::npos) {
+        type = "application/json";
+        content = "{\"status\":\"ok\"}";
+        served = "json";
+    } else if (EndsWithI(pathOnly, ".txt")) {
+        type = "text/plain";
+        content = "ok\r\n";
+        served = "text";
+    } else {
+        content = "<html><head><title>OK</title></head><body>OK</body></html>";
+    }
+    if (method == "HEAD")
+        content.clear();
+
+    std::string reply = "HTTP/1.1 200 OK\r\nServer: Apache\r\nContent-Type: " + type +
+                        "\r\nContent-Length: " + std::to_string(method == "HEAD" ? 0 : content.size()) +
+                        "\r\nConnection: close\r\n\r\n" + content;
+    SendAll(s, reply);
+    text += L"  -> 200 " + Widen(served) + L" (" + std::to_wstring(content.size()) + L" bytes)";
+    Log(m, "FakeNet.HTTP", text);
+}
+
+// ===================================================================== TLS
+
+std::wstring TlsSni(const std::string& d)
+{
+    // record(5) handshake(4) version(2) random(32) session_id(1+n) ciphers(2+n) comp(1+n) ext(2+..)
+    size_t p = 5 + 4 + 2 + 32;
+    auto u8 = [&](size_t at) { return at < d.size() ? (unsigned char)d[at] : 0u; };
+    auto u16 = [&](size_t at) { return (u8(at) << 8) | u8(at + 1); };
+    if (p >= d.size()) return {};
+    p += 1 + u8(p);
+    p += 2 + u16(p);
+    p += 1 + u8(p);
+    const size_t extEnd = p + 2 + u16(p);
+    p += 2;
+    while (p + 4 <= extEnd && p + 4 <= d.size()) {
+        const unsigned type = u16(p), len = u16(p + 2);
+        if (type == 0 && p + 9 <= d.size()) {  // server_name: list(2) type(1) len(2) name
+            const unsigned nameLen = u16(p + 7);
+            if (p + 9 + nameLen <= d.size())
+                return Widen(d.substr(p + 9, nameLen));
+        }
+        p += 4 + len;
+    }
+    return {};
+}
+
+// ===================================================================== TCP
+
+void ServeTcp(SOCKET s, int kind, int index)
+{
+    const Mapping m = WaitMapping(kind, index);
+    DWORD timeout = 4000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+
+    // Server-speaks-first protocols get a greeting.
+    const char* banner = nullptr;
+    switch (m.port) {
+    case 21: banner = "220 FTP server ready\r\n"; break;
+    case 25: case 587: banner = "220 mail.example.com ESMTP\r\n"; break;
+    case 110: banner = "+OK POP3 ready\r\n"; break;
+    case 143: banner = "* OK IMAP4rev1 ready\r\n"; break;
+    case 6667: banner = ":irc.example.com NOTICE * :*** Looking up your hostname\r\n"; break;
+    }
+    if (banner)
+        SendAll(s, banner);
+
+    char buf[8192];
+    int n = recv(s, buf, sizeof(buf), 0);
+    if (n <= 0) {
+        Log(m, "FakeNet.TCP", L"connected, client sent nothing");
+        closesocket(s);
+        return;
+    }
+    std::string first(buf, n);
+    static const char* const kMethods[] = {"GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "CONNECT "};
+    for (const char* meth : kMethods)
+        if (first.rfind(meth, 0) == 0) {
+            ServeHttp(s, m, first);
+            closesocket(s);
+            return;
+        }
+    if (n >= 6 && (unsigned char)first[0] == 0x16 && first[1] == 0x03) {
+        std::wstring sni = TlsSni(first);
+        Log(m, "FakeNet.TLS", L"ClientHello SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) +
+                                  L" (TLS is not terminated; connection closed)");
+        closesocket(s);
+        return;
+    }
+
+    // Line protocols (SMTP & co.): acknowledge every line so clients keep talking; log all of it.
+    std::string all = first;
+    const bool smtp = m.port == 25 || m.port == 587;
+    for (int rounds = 0; rounds < 64 && all.size() < 64 * 1024; ++rounds) {
+        if (smtp) {
+            const bool data = all.find("DATA\r\n") != std::string::npos && all.find("\r\n.\r\n") == std::string::npos;
+            SendAll(s, data && first.find("DATA\r\n") != std::string::npos ? "354 go ahead\r\n" : "250 OK\r\n");
+        } else if (banner) {
+            SendAll(s, m.port == 110 ? "+OK\r\n" : m.port == 21 ? "230 OK\r\n" : "OK\r\n");
+        }
+        n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0)
+            break;
+        first.assign(buf, n);
+        all.append(buf, n);
+    }
+    Log(m, "FakeNet.TCP", std::to_wstring(all.size()) + L" bytes: \"" + Printable(all.data(), all.size(), 300) + L"\"");
+    closesocket(s);
+}
+
+// ===================================================================== UDP / DNS
+
+std::string DnsAnswer(const char* q, int n, std::wstring* name)
+{
+    if (n < 12)
+        return {};
+    std::string qname;
+    int p = 12;
+    while (p < n && q[p]) {
+        int len = (unsigned char)q[p];
+        if (p + 1 + len > n)
+            return {};
+        if (!qname.empty())
+            qname += '.';
+        qname.append(q + p + 1, len);
+        p += 1 + len;
+    }
+    if (p + 5 > n)
+        return {};
+    const int qend = p + 5;  // zero byte + type + class
+    const unsigned qtype = ((unsigned char)q[p + 1] << 8) | (unsigned char)q[p + 2];
+    *name = Widen(qname);
+
+    std::string r(q, qend);
+    r[2] = (char)0x81;  // QR, RD
+    r[3] = (char)0x80;  // RA, NOERROR
+    r[4] = 0; r[5] = 1;                       // QDCOUNT
+    r[6] = 0; r[7] = qtype == 1 ? 1 : 0;      // ANCOUNT (A only)
+    r[8] = r[9] = r[10] = r[11] = 0;
+    if (qtype == 1) {
+        uint8_t ip[4];
+        WbFakeIpForName(name->c_str(), ip);
+        const char ans[] = {(char)0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4};  // ptr, A, IN, TTL 300, len 4
+        r.append(ans, sizeof(ans));
+        r.append((const char*)ip, 4);
+    }
+    return r;
+}
+
+void ServeUdp(int kind, int index)
+{
+    char buf[2048];
+    sockaddr_storage from{};
+    int fromLen = sizeof(from);
+    int n = recvfrom(g_socks[kind][index], buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
+    if (n <= 0)
+        return;
+    const Mapping m = WaitMapping(kind, index);
+    if (m.port == 53) {
+        std::wstring name;
+        std::string reply = DnsAnswer(buf, n, &name);
+        if (!reply.empty()) {
+            sendto(g_socks[kind][index], reply.data(), (int)reply.size(), 0, (sockaddr*)&from, fromLen);
+            uint8_t ip[4];
+            WbFakeIpForName(name.c_str(), ip);
+            wchar_t ipText[32];
+            swprintf_s(ipText, L"%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+            Log(m, "FakeNet.DNS", L"query " + name + L" -> " + ipText);
+            return;
+        }
+    }
+    Log(m, "FakeNet.UDP", std::to_wstring(n) + L" bytes: \"" + Printable(buf, (size_t)n) + L"\"");
+}
+
+// ===================================================================== control channel
+
+void ControlLoop(HANDLE pipe)
+{
+    for (;;) {
+        WbFakeNetMap msg{};
+        DWORD n = 0;
+        if (!ReadFile(pipe, &msg, sizeof(msg), &n, nullptr))
+            break;
+        if (n != sizeof(msg) || msg.h.kind != WB_MSG_FAKENET_MAP || msg.kind >= WB_FN_KINDS || msg.index >= WB_FAKENET_POOL)
+            continue;
+        Mapping m;
+        m.valid = true;
+        m.requesterPid = msg.requesterPid;
+        m.family = msg.family;
+        m.port = msg.port;
+        memcpy(m.addr, msg.addr, sizeof(m.addr));
+        m.host = msg.host;
+        std::lock_guard<std::mutex> lock(g_mapMu);
+        g_map[msg.kind][msg.index] = m;
+    }
+    ExitProcess(0);  // controller gone: the session is over
+}
+
+void LoadPayload()
+{
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring p = path;
+    p = p.substr(0, p.find_last_of(L'\\')) + L"\\winbox_fakepayload.exe";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, p.c_str(), L"rb") == 0 && f) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+            g_payload.insert(g_payload.end(), buf, buf + n);
+        fclose(f);
+    }
+    if (g_payload.empty()) {
+        const char mz[] = "MZ WinBox stand-in payload";
+        g_payload.assign(mz, mz + sizeof(mz) - 1);
+    }
+}
+
+}  // namespace
+
+int wmain()
+{
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+        return 1;
+    LoadPayload();
+
+    WbFakeNetHello hello{};
+    hello.h = {sizeof(hello), WB_MSG_FAKENET_HELLO, WB_PROTOCOL_VERSION};
+    hello.pid = GetCurrentProcessId();
+    for (int kind = 0; kind < WB_FN_KINDS; ++kind) {
+        const bool v6 = kind == WB_FN_TCP6 || kind == WB_FN_UDP6;
+        const bool udp = kind == WB_FN_UDP4 || kind == WB_FN_UDP6;
+        for (int i = 0; i < WB_FAKENET_POOL; ++i) {
+            g_socks[kind][i] = INVALID_SOCKET;
+            SOCKET s = socket(v6 ? AF_INET6 : AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, udp ? IPPROTO_UDP : IPPROTO_TCP);
+            if (s == INVALID_SOCKET)
+                continue;
+            sockaddr_storage a{};
+            int len;
+            if (v6) {
+                auto* a6 = (sockaddr_in6*)&a;
+                a6->sin6_family = AF_INET6;
+                a6->sin6_addr = in6addr_loopback;
+                len = sizeof(*a6);
+            } else {
+                auto* a4 = (sockaddr_in*)&a;
+                a4->sin_family = AF_INET;
+                a4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                len = sizeof(*a4);
+            }
+            if (bind(s, (sockaddr*)&a, len) || (!udp && listen(s, SOMAXCONN))) {
+                closesocket(s);
+                continue;
+            }
+            getsockname(s, (sockaddr*)&a, &len);
+            hello.ports[kind][i] = ntohs(v6 ? ((sockaddr_in6*)&a)->sin6_port : ((sockaddr_in*)&a)->sin_port);
+            g_socks[kind][i] = s;
+        }
+    }
+
+    g_logPipe = ConnectPipe();
+    HANDLE ctrl = ConnectPipe();
+    if (g_logPipe == INVALID_HANDLE_VALUE || ctrl == INVALID_HANDLE_VALUE)
+        return 2;
+    DWORD w;
+    WbHeader ctrlHello{sizeof(WbHeader), WB_MSG_FAKENET_CTRL, WB_PROTOCOL_VERSION};
+    WriteFile(ctrl, &ctrlHello, sizeof(ctrlHello), &w, nullptr);
+    std::thread(ControlLoop, ctrl).detach();
+    WriteFile(g_logPipe, &hello, sizeof(hello), &w, nullptr);
+
+    for (;;) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        for (int kind = 0; kind < WB_FN_KINDS; ++kind)
+            for (int i = 0; i < WB_FAKENET_POOL; ++i)
+                if (g_socks[kind][i] != INVALID_SOCKET)
+                    FD_SET(g_socks[kind][i], &readable);
+        timeval tv{1, 0};
+        if (select(0, &readable, nullptr, nullptr, &tv) <= 0)
+            continue;
+        for (int kind = 0; kind < WB_FN_KINDS; ++kind) {
+            for (int i = 0; i < WB_FAKENET_POOL; ++i) {
+                SOCKET s = g_socks[kind][i];
+                if (s == INVALID_SOCKET || !FD_ISSET(s, &readable))
+                    continue;
+                if (kind == WB_FN_UDP4 || kind == WB_FN_UDP6) {
+                    ServeUdp(kind, i);
+                } else {
+                    SOCKET c = accept(s, nullptr, nullptr);
+                    if (c != INVALID_SOCKET)
+                        std::thread(ServeTcp, c, kind, i).detach();
+                }
+            }
+        }
+    }
+}

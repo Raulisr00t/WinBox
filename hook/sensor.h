@@ -95,6 +95,11 @@ void WbFsPrepare(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, ULONG disposition, U
 // The container was denied a read-only directory open (e.g. the drive root): point the open at
 // the sandbox mirror of that directory instead.
 bool WbFsDeniedDirectoryFallback(POBJECT_ATTRIBUTES oa, WbRedirect* r);
+// Directory listing for a real directory that has sandbox content: real + sandbox entries,
+// sandbox wins, deleted entries hidden. Returns false when the call should go to the system.
+bool WbFsQueryDirectory(HANDLE dir, PIO_STATUS_BLOCK iosb, PVOID info, ULONG length, ULONG infoClass,
+                        bool single, PUNICODE_STRING pattern, bool restart, NTSTATUS* status);
+void WbFsDirectoryClosed(HANDLE dir);
 void WbFsMarkDeleted(const wchar_t* virt);
 void WbFsUnmarkDeleted(const wchar_t* virt);
 bool WbFsTranslate(const wchar_t* virt, wchar_t* out, size_t cch);   // virtual NT path -> sandbox NT path
@@ -109,6 +114,8 @@ bool   WbRegEnumerateMerged(HANDLE key, ULONG index, ULONG infoClass, PVOID info
 // ---------------------------------------------------------------- ipc
 bool WbIpcConnect(const WbHello& hello);   // connects, sends HELLO, receives g_cfg
 void WbIpcSend(const void* msg, DWORD size);
+// One request/reply exchange on a separate, short-lived connection (guard must be held).
+bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD replySize);
 
 // ---------------------------------------------------------------- hook engine
 // Hooks an ntdll syscall stub. *original receives a trampoline that performs the real syscall.
@@ -133,6 +140,15 @@ struct WbEv {
 
 // Emits a sandbox/info event outside of any detour.
 void WbInfo(const wchar_t* fmt, ...);
+
+// ---------------------------------------------------------------- DNS (dns.cpp)
+void WbDnsInit();                                          // hooks resolvers already loaded
+void WbDnsOnModule(HMODULE module, const wchar_t* baseName);  // from the DLL load notification
+// Name a fake address was handed out for (simulated DNS), if any.
+bool WbFakeNameForIp(const uint8_t ip[4], wchar_t* out, size_t cch);
+// ws2_32!getsockopt once ws2_32 is loaded (used to tell TCP from UDP sockets), else null.
+typedef int(__stdcall* WbGetSockOpt_t)(uintptr_t s, int level, int optname, char* optval, int* optlen);
+extern WbGetSockOpt_t g_getsockopt;
 
 // ---------------------------------------------------------------- detours
 int WbInstallDetours(wchar_t* failed, size_t cch);  // returns hooks installed; failed names appended

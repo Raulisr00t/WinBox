@@ -30,6 +30,7 @@ public:
     bool Start(const SessionOptions& opts, SECURITY_ATTRIBUTES* pipeSa, std::wstring* error);
 
     int  ConnectedSensors() const { return connected_.load(); }
+    bool FakeNetReady() const { return fakenetReady_.load(); }
     bool AnySensorSeen() const { return seen_.load() > 0; }
     void Note(const std::wstring& text);   // controller message: console + log
     void PrintSummary();
@@ -54,6 +55,17 @@ private:
     void OnHello(const WbHello& hello);
     void OnEvent(const WbEvent& ev);
     void OnDisconnect(uint32_t pid);
+    WbNetReply OnNetRequest(const WbNetRequest& req);
+    void OnFakeNetLog(const WbFakeNetLog& log);
+
+    // fake internet (winbox_fakenet.exe)
+    std::atomic<bool>          fakenetReady_{false};
+    std::mutex                 netMu_;
+    HANDLE                     fakenetCtrl_ = INVALID_HANDLE_VALUE;
+    uint16_t                   fnPorts_[WB_FN_KINDS][WB_FAKENET_POOL] = {};
+    int                        fnNext_[WB_FN_KINDS] = {};
+    std::map<std::string, int> fnAssigned_;  // destination key -> listener index
+    std::string                fnOwner_[WB_FN_KINDS][WB_FAKENET_POOL];  // listener -> destination key
 
     void WriteConsoleLine(const std::wstring& line, const char* color);
     void WriteJson(const std::string& line);
@@ -75,7 +87,7 @@ private:
     std::map<std::string, uint64_t>      apiCounts_;
     std::set<std::wstring>               filesWritten_, filesDeleted_, filesRenamed_;
     std::set<std::wstring>               regSet_, regDeleted_;
-    std::set<std::wstring>               network_, mutexes_;
+    std::set<std::wstring>               network_, mutexes_, dns_, simulated_;
     std::vector<Indicator>               indicators_;
     std::map<std::wstring, size_t>       indicatorIndex_;
 };

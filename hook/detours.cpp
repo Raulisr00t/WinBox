@@ -1224,31 +1224,55 @@ WB_HOOK(NTSTATUS, NtOpenMutant, (PHANDLE MutantHandle, ACCESS_MASK DesiredAccess
 
 // ======================================================================= network (AFD)
 
-// Formats an IPv4/IPv6 endpoint; port is in host order. Sets *loopback.
-static void FormatEndpoint(USHORT family, const BYTE* a, USHORT port, wchar_t* out, size_t cch, bool* loopback)
+// A destination found inside an AFD request, with pointers to where it lives in the caller's
+// buffer so it can be rewritten.
+struct NetDest {
+    bool    parsed = false;
+    bool    loopback = false;
+    USHORT  family = 0;   // 2 / 23
+    USHORT  port = 0;     // host order
+    BYTE    addr[16] = {};
+    BYTE*   portPtr = nullptr;  // big-endian port in caller memory
+    BYTE*   addrPtr = nullptr;  // address bytes in caller memory
+    wchar_t text[64] = L"";
+};
+
+static void FillDest(NetDest& d, USHORT family, const BYTE* addr, USHORT port, BYTE* portPtr, BYTE* addrPtr)
 {
+    d.parsed = true;
+    d.family = family;
+    d.port = port;
+    memcpy(d.addr, addr, family == 2 ? 4 : 16);
+    d.portPtr = portPtr;
+    d.addrPtr = addrPtr;
+    const BYTE* a = d.addr;
     if (family == 2) {
-        *loopback = a[0] == 127;
-        _snwprintf_s(out, cch, _TRUNCATE, L"%u.%u.%u.%u:%u", a[0], a[1], a[2], a[3], port);
-        return;
+        d.loopback = a[0] == 127;
+        _snwprintf_s(d.text, _TRUNCATE, L"%u.%u.%u.%u:%u", a[0], a[1], a[2], a[3], port);
+    } else {
+        static const BYTE kLoop6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        const bool mapped = memcmp(a, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0;
+        d.loopback = memcmp(a, kLoop6, 16) == 0 || (mapped && a[12] == 127);
+        if (mapped)
+            _snwprintf_s(d.text, _TRUNCATE, L"[::ffff:%u.%u.%u.%u]:%u", a[12], a[13], a[14], a[15], port);
+        else
+            _snwprintf_s(d.text, _TRUNCATE, L"[%x:%x:%x:%x:%x:%x:%x:%x]:%u", (a[0] << 8) | a[1], (a[2] << 8) | a[3],
+                         (a[4] << 8) | a[5], (a[6] << 8) | a[7], (a[8] << 8) | a[9], (a[10] << 8) | a[11],
+                         (a[12] << 8) | a[13], (a[14] << 8) | a[15], port);
     }
-    static const BYTE kLoop6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-    const bool mapped = memcmp(a, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0;
-    *loopback = memcmp(a, kLoop6, 16) == 0 || (mapped && a[12] == 127);
-    _snwprintf_s(out, cch, _TRUNCATE, L"[%x:%x:%x:%x:%x:%x:%x:%x]:%u", (a[0] << 8) | a[1], (a[2] << 8) | a[3],
-                 (a[4] << 8) | a[5], (a[6] << 8) | a[7], (a[8] << 8) | a[9], (a[10] << 8) | a[11],
-                 (a[12] << 8) | a[13], (a[14] << 8) | a[15], port);
 }
 
-// Finds a sockaddr inside an AFD connect/bind request. The AFD structures are undocumented and
-// differ between IOCTLs, so we scan for a plausible inline AF_INET / AF_INET6 address.
-static bool FindSockaddr(const BYTE* buf, ULONG len, wchar_t* out, size_t cch, bool* loopback)
+// Inline sockaddr inside an AFD connect/bind request. The AFD structures are undocumented and
+// differ between IOCTLs, so we scan for a plausible AF_INET / AF_INET6 address.
+static void FindSockaddr(BYTE* buf, ULONG len, NetDest& d)
 {
     BYTE local[128];
     ULONG take = len < sizeof(local) ? len : sizeof(local);
     if (take < 16 || !WbSafeCopy(local, buf, take))
-        return false;
-    for (ULONG off = 0; off + 8 <= take; off += 4) {
+        return;
+    // 2-byte steps: ConnectEx (IOCTL_AFD_SUPER_CONNECT) carries a TDI TRANSPORT_ADDRESS whose
+    // AddressType field (2 / 23) sits at offset 10 - same family/port/address order as a sockaddr.
+    for (ULONG off = 0; off + 8 <= take; off += 2) {
         USHORT family = *(USHORT*)(local + off);
         USHORT port = (USHORT)((local[off + 2] << 8) | local[off + 3]);
         if (!port)
@@ -1257,67 +1281,104 @@ static bool FindSockaddr(const BYTE* buf, ULONG len, wchar_t* out, size_t cch, b
             const BYTE* a = local + off + 4;
             if (!(a[0] | a[1] | a[2] | a[3]))
                 continue;
-            FormatEndpoint(2, a, port, out, cch, loopback);
-            return true;
+            FillDest(d, 2, a, port, buf + off + 2, buf + off + 4);
+            return;
         }
         if (family == 23 && off + 24 <= take) {
-            FormatEndpoint(23, local + off + 8, port, out, cch, loopback);
-            return true;
+            FillDest(d, 23, local + off + 8, port, buf + off + 2, buf + off + 8);
+            return;
         }
     }
-    return false;
 }
 
 // UDP sendto: AFD_SEND_INFO_UDP ends with an inline TDI_CONNECTION_INFORMATION whose
-// RemoteAddress points at the destination. On current Windows that is a plain SOCKADDR
-// (RemoteAddressLength 16 / 28); older stacks used a TDI TRANSPORT_ADDRESS. Accept both,
-// trying every pointer-sized field so small layout changes do not break decoding.
-static bool FindDatagramTarget(const BYTE* buf, ULONG len, wchar_t* out, size_t cch, bool* loopback)
+// RemoteAddress points at the destination - a plain SOCKADDR (RemoteAddressLength 16 / 28) on
+// current Windows, a TDI TRANSPORT_ADDRESS on older stacks. Accept both.
+static void FindDatagramTarget(const BYTE* buf, ULONG len, NetDest& d)
 {
     BYTE local[0x80];
     ULONG take = len < sizeof(local) ? len : sizeof(local);
-    if (take < 8 || !WbSafeCopy(local, buf, take))
-        return false;
+    if (take < 16 || !WbSafeCopy(local, buf, take))
+        return;
     for (ULONG off = 8; off + 8 <= take; off += 8) {
-        const BYTE* p = *(const BYTE* const*)(local + off);
+        BYTE* p = *(BYTE* const*)(local + off);
         const LONG declaredLen = *(const LONG*)(local + off - 8);
         if ((uintptr_t)p < 0x10000)
             continue;
-        if (declaredLen == 16 || declaredLen == 28) {  // SOCKADDR_IN / SOCKADDR_IN6
+        if (declaredLen == 16 || declaredLen == 28) {
             BYTE sa[28];
             if (WbSafeCopy(sa, p, (size_t)declaredLen)) {
                 const USHORT family = *(USHORT*)sa;
                 const USHORT port = (USHORT)((sa[2] << 8) | sa[3]);
                 if (family == 2 && declaredLen == 16) {
-                    FormatEndpoint(2, sa + 4, port, out, cch, loopback);
-                    return true;
+                    FillDest(d, 2, sa + 4, port, p + 2, p + 4);
+                    return;
                 }
                 if (family == 23 && declaredLen == 28) {
-                    FormatEndpoint(23, sa + 8, port, out, cch, loopback);
-                    return true;
+                    FillDest(d, 23, sa + 8, port, p + 2, p + 8);
+                    return;
                 }
             }
         }
-        // TRANSPORT_ADDRESS { LONG TAAddressCount; TA_ADDRESS { USHORT AddressLength; USHORT AddressType; UCHAR Address[] } }
+        // TRANSPORT_ADDRESS { LONG count; TA_ADDRESS { USHORT len; USHORT type; TDI_ADDRESS_IP(6) } }
         BYTE ta[8 + 26];
         if (!WbSafeCopy(ta, p, sizeof(ta)))
             continue;
         const LONG count = *(LONG*)ta;
         const USHORT alen = *(USHORT*)(ta + 4), type = *(USHORT*)(ta + 6);
-        const BYTE* addr = ta + 8;  // TDI_ADDRESS_IP { USHORT sin_port; ULONG in_addr; ... }
-        const USHORT port = (USHORT)((addr[0] << 8) | addr[1]);
+        const BYTE* a = ta + 8;
+        const USHORT port = (USHORT)((a[0] << 8) | a[1]);
         if (count != 1 || !port)
             continue;
         if (type == 2 && alen == 14) {
-            FormatEndpoint(2, addr + 2, port, out, cch, loopback);
-            return true;
+            FillDest(d, 2, a + 2, port, p + 8, p + 10);
+            return;
         }
-        if (type == 23 && alen == 24) {  // TDI_ADDRESS_IP6 { port; flowinfo; addr[16]; scope }
-            FormatEndpoint(23, addr + 6, port, out, cch, loopback);
-            return true;
+        if (type == 23 && alen == 24) {
+            FillDest(d, 23, a + 6, port, p + 8, p + 14);
+            return;
         }
     }
-    return false;
+}
+
+// Asks the controller for a fakenet listener standing in for the destination and rewrites the
+// caller's request to point at it. Must be called with the guard held.
+static bool RedirectToFakeNet(NetDest& d, USHORT proto, wchar_t* host, size_t hostCch)
+{
+    host[0] = 0;
+    const BYTE* v4 = d.family == 2 ? d.addr : d.addr + 12;  // v4-mapped IPv6 carries the IPv4 at the end
+    if (d.family == 2 || memcmp(d.addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0)
+        WbFakeNameForIp(v4, host, hostCch);
+
+    WbNetRequest req{};
+    req.h = {sizeof(req), WB_MSG_NETREQ, WB_PROTOCOL_VERSION};
+    req.pid = GetCurrentProcessId();
+    req.family = d.family;
+    req.proto = proto;
+    req.port = d.port;
+    memcpy(req.addr, d.addr, sizeof(req.addr));
+    wcsncpy_s(req.host, host, _TRUNCATE);
+    WbNetReply reply{};
+    if (!WbIpcRequest(&req, sizeof(req), &reply, sizeof(reply)) || !reply.ok || !reply.port)
+        return false;
+
+    const BYTE port[2] = {(BYTE)(reply.port >> 8), (BYTE)reply.port};
+    static const BYTE kLoop4[4] = {127, 0, 0, 1};
+    static const BYTE kLoop6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    return WbSafeCopy(d.addrPtr, d.family == 2 ? kLoop4 : kLoop6, d.family == 2 ? 4 : 16) &&
+           WbSafeCopy(d.portPtr, port, 2);
+}
+
+WbGetSockOpt_t g_getsockopt = nullptr;
+
+static USHORT SocketProtocol(HANDLE socket)
+{
+    if (!g_getsockopt)
+        return 6;
+    int type = 0, len = sizeof(type);
+    if (g_getsockopt((uintptr_t)socket, 0xFFFF /*SOL_SOCKET*/, 0x1008 /*SO_TYPE*/, (char*)&type, &len) == 0 && type == 2 /*SOCK_DGRAM*/)
+        return 17;
+    return 6;
 }
 
 WB_HOOK(NTSTATUS, NtDeviceIoControlFile, (HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
@@ -1331,17 +1392,26 @@ WB_HOOK(NTSTATUS, NtDeviceIoControlFile, (HANDLE FileHandle, HANDLE Event, PVOID
         return O_NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, IoControlCode,
                                        InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength);
 
-    wchar_t addr[64] = L"";
-    bool parsed = false, loopback = false;
+    NetDest d;
     if (connect || code == WB_IOCTL_AFD_BIND)
-        parsed = FindSockaddr((const BYTE*)InputBuffer, InputBufferLength, addr, _countof(addr), &loopback);
+        FindSockaddr((BYTE*)InputBuffer, InputBufferLength, d);
     else if (sendTo)
-        parsed = FindDatagramTarget((const BYTE*)InputBuffer, InputBufferLength, addr, _countof(addr), &loopback);
+        FindDatagramTarget((const BYTE*)InputBuffer, InputBufferLength, d);
 
-    // Policy is enforced whether or not we can log. Unparsed destinations fail closed.
-    bool blocked = false;
-    if ((connect || sendTo) && g_active && g_cfg.netPolicy != WB_NET_ALLOW)
-        blocked = g_cfg.netPolicy == WB_NET_NONE || !parsed || !loopback;
+    WbGuard g;  // held across the call: the request to the controller must not be logged
+    bool blocked = false, simulated = false;
+    wchar_t host[128] = L"";
+    if ((connect || sendTo) && g_active && !(d.parsed && d.loopback)) {
+        if (g_cfg.netPolicy == WB_NET_SIMULATE) {
+            // Every outbound connection goes to the fake internet; anything we cannot rewrite
+            // (unparsed, or no guard to talk to the controller) is refused, never let through.
+            const USHORT proto = sendTo ? 17 : (g ? SocketProtocol(FileHandle) : 6);
+            simulated = d.parsed && g && RedirectToFakeNet(d, proto, host, _countof(host));
+            blocked = !simulated;
+        } else if (g_cfg.netPolicy != WB_NET_ALLOW) {
+            blocked = g_cfg.netPolicy == WB_NET_NONE || !d.parsed || !d.loopback;
+        }
+    }
 
     NTSTATUS st;
     if (blocked) {
@@ -1353,25 +1423,26 @@ WB_HOOK(NTSTATUS, NtDeviceIoControlFile, (HANDLE FileHandle, HANDLE Event, PVOID
         st = O_NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, IoControlCode,
                                      InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength);
     }
-
-    WbGuard g;
     if (!g)
         return st;
+
     WbEv ev;
+    const wchar_t* where = d.parsed ? d.text : L"<unparsed>";
     if (connect) {
         ev.Begin("AFD.Connect", WB_CAT_NET, st, RET_ADDR);
-        ev.AddStr(parsed ? addr : L"<unparsed>");
+        ev.AddStr(where);
+        if (!d.parsed) {  // keep the raw request so the layout can be decoded offline
+            ev.Add(L" ioctl=0x%X len=%lu in=", code, InputBufferLength);
+            ev.AddHex(InputBuffer, InputBufferLength, 48);
+        }
     } else if (code == WB_IOCTL_AFD_BIND) {
-        if (!parsed)
+        if (!d.parsed)
             return st;  // bind to port 0 (before ConnectEx) is noise
         ev.Begin("AFD.Bind", WB_CAT_NET, st, RET_ADDR);
-        ev.AddStr(addr);
+        ev.AddStr(where);
     } else if (sendTo) {
         ev.Begin("AFD.SendTo", WB_CAT_NET, st, RET_ADDR);
-        ev.Add(L"udp %ls", parsed ? addr : L"<unparsed>");
-        if (!parsed) {  // keep the raw request so the layout can be decoded offline
-            ev.Add(L" len=%lu", InputBufferLength);
-        }
+        ev.Add(L"udp %ls", where);
     } else {
         // AFD_SEND_INFO { AFD_WSABUF* BufferArray; ULONG BufferCount; ... }, AFD_WSABUF { ULONG len; PCHAR buf; }
         struct WsaBuf { ULONG len; ULONG pad; const BYTE* buf; };
@@ -1394,6 +1465,10 @@ WB_HOOK(NTSTATUS, NtDeviceIoControlFile, (HANDLE FileHandle, HANDLE Event, PVOID
         ev.Add(L"%lu bytes ", total);
         ev.AddAscii(first.buf, first.len, 64);
     }
+    if (host[0])
+        ev.Add(L" (%ls)", host);
+    if (simulated)
+        ev.Flag(WB_F_MODIFIED, L"simulated by fakenet");
     if (blocked)
         ev.Flag(WB_F_BLOCKED | WB_F_MODIFIED, L"blocked by network policy");
     ev.Send();
@@ -1402,8 +1477,52 @@ WB_HOOK(NTSTATUS, NtDeviceIoControlFile, (HANDLE FileHandle, HANDLE Event, PVOID
 
 // ======================================================================= handle bookkeeping
 
+WB_HOOK(NTSTATUS, NtQueryDirectoryFile, (HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
+                                         PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
+                                         ULONG FileInformationClass, BOOLEAN ReturnSingleEntry, PUNICODE_STRING FileName,
+                                         BOOLEAN RestartScan))
+{
+    if (!ApcRoutine) {  // APC completion cannot be emulated: those calls go to the system
+        WbGuard g;
+        NTSTATUS st;
+        if (g && WbFsQueryDirectory(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass,
+                                    ReturnSingleEntry != 0, FileName, RestartScan != 0, &st)) {
+            if (Event)
+                SetEvent(Event);
+            return st;
+        }
+    }
+    return O_NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
+                                  FileInformationClass, ReturnSingleEntry, FileName, RestartScan);
+}
+
+WB_HOOK(NTSTATUS, NtQueryDirectoryFileEx, (HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
+                                           PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
+                                           ULONG FileInformationClass, ULONG QueryFlags, PUNICODE_STRING FileName))
+{
+    if (!ApcRoutine && !(QueryFlags & WB_SL_INDEX_SPECIFIED)) {
+        WbGuard g;
+        NTSTATUS st;
+        if (g && WbFsQueryDirectory(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass,
+                                    (QueryFlags & WB_SL_RETURN_SINGLE_ENTRY) != 0, FileName,
+                                    (QueryFlags & WB_SL_RESTART_SCAN) != 0, &st)) {
+            if (Event)
+                SetEvent(Event);
+            return st;
+        }
+    }
+    return O_NtQueryDirectoryFileEx(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
+                                    FileInformationClass, QueryFlags, FileName);
+}
+
 WB_HOOK(NTSTATUS, NtClose, (HANDLE Handle))
 {
+    {
+        // Only the program's own closes: the merge engine closes its handles under its lock.
+        WbGuard g;
+        if (g)
+            WbFsDirectoryClosed(Handle);
+    }
     WbHandleDel(Handle);  // before closing: afterwards the value may be reused by another thread
     return O_NtClose(Handle);
 }
@@ -1428,7 +1547,7 @@ int WbInstallDetours(wchar_t* failed, size_t cch)
         DEF(NtAllocateVirtualMemory), DEF(NtProtectVirtualMemory), DEF(NtWriteVirtualMemory),
         DEF(NtReadVirtualMemory), DEF(NtMapViewOfSection), DEF(NtUnmapViewOfSection),
         DEF(NtDelayExecution), DEF(NtQuerySystemInformation), DEF(NtQueryInformationProcess), DEF(NtLoadDriver),
-        DEF(NtCreateMutant), DEF(NtOpenMutant), DEF(NtDeviceIoControlFile), DEF(NtClose),
+        DEF(NtCreateMutant), DEF(NtOpenMutant), DEF(NtDeviceIoControlFile), DEF(NtQueryDirectoryFile), DEF(NtQueryDirectoryFileEx), DEF(NtClose),
     };
 #undef DEF
     failed[0] = 0;

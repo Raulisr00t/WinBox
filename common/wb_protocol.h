@@ -10,7 +10,17 @@ enum WbMsgKind : uint16_t {
     WB_MSG_HELLO  = 1,   // sensor -> controller, first message on a connection
     WB_MSG_CONFIG = 2,   // controller -> sensor, reply to HELLO
     WB_MSG_EVENT  = 3,   // sensor -> controller, one observed operation
+    WB_MSG_NETREQ = 4,   // sensor -> controller (own short connection): fake endpoint for a destination
+    WB_MSG_NETREPLY = 5, // controller -> sensor
+    WB_MSG_FAKENET_HELLO = 6,  // fakenet -> controller: its listener ports
+    WB_MSG_FAKENET_CTRL  = 7,  // fakenet -> controller: this connection receives MAP messages
+    WB_MSG_FAKENET_MAP   = 8,  // controller -> fakenet: listener N now stands for destination D
+    WB_MSG_FAKENET_LOG   = 9,  // fakenet -> controller: what a simulated server saw / answered
 };
+
+// Fake internet: listener pools of winbox_fakenet.exe.
+#define WB_FAKENET_POOL 48
+enum WbFakeNetKind : uint32_t { WB_FN_TCP4 = 0, WB_FN_TCP6 = 1, WB_FN_UDP4 = 2, WB_FN_UDP6 = 3, WB_FN_KINDS = 4 };
 
 enum WbCategory : uint16_t {
     WB_CAT_SANDBOX = 0,  // messages from the sensor itself
@@ -51,12 +61,14 @@ enum WbNetPolicy : uint32_t {
     WB_NET_ALLOW    = 0,
     WB_NET_LOOPBACK = 1,  // only 127.0.0.0/8 and ::1
     WB_NET_NONE     = 2,  // no connections at all
+    WB_NET_SIMULATE = 3,  // every connection is served by winbox_fakenet (default)
 };
 
 enum WbDnsPolicy : uint32_t {
     WB_DNS_PASS     = 0,
     WB_DNS_SINKHOLE = 1,  // every name resolves to localhost
     WB_DNS_BLOCK    = 2,  // every lookup fails
+    WB_DNS_FAKE     = 3,  // every name resolves to a stable fake address in 198.18.0.0/15 (default)
 };
 
 #pragma pack(push, 8)
@@ -100,6 +112,50 @@ struct WbEvent {
     char     api[40];      // e.g. "NtCreateFile"
     wchar_t  origin[96];   // first non-system frame, e.g. "app.exe+0x1a2b" or "unbacked:0x..."
     wchar_t  detail[640];  // human readable arguments
+};
+
+struct WbNetRequest {
+    WbHeader h;
+    uint32_t pid;
+    uint16_t family;    // 2 = AF_INET, 23 = AF_INET6
+    uint16_t proto;     // 6 = TCP, 17 = UDP
+    uint16_t port;      // destination port, host order
+    uint16_t reserved;
+    uint8_t  addr[16];  // destination address (4 or 16 bytes used)
+    wchar_t  host[128]; // name it was resolved from, if known
+};
+
+struct WbNetReply {
+    WbHeader h;
+    int32_t  ok;
+    uint16_t port;      // fakenet listener port on loopback (host order)
+    uint16_t reserved;
+};
+
+struct WbFakeNetHello {
+    WbHeader h;
+    uint32_t pid;
+    uint32_t reserved;
+    uint16_t ports[WB_FN_KINDS][WB_FAKENET_POOL];  // 0 = listener not available
+};
+
+struct WbFakeNetMap {
+    WbHeader h;
+    uint32_t kind;      // WbFakeNetKind
+    uint32_t index;     // listener index in the pool
+    uint32_t requesterPid;
+    uint16_t family;
+    uint16_t port;      // original destination port
+    uint8_t  addr[16];  // original destination address
+    wchar_t  host[128];
+};
+
+struct WbFakeNetLog {
+    WbHeader h;
+    uint32_t requesterPid;
+    uint32_t flags;     // WbEventFlags
+    char     api[40];
+    wchar_t  text[1024];
 };
 
 #pragma pack(pop)
