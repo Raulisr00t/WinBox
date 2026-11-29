@@ -46,6 +46,7 @@ void Usage()
              L"  --no-children           do not follow child processes\n"
              L"  --no-stack              disable call-stack origin attribution (faster)\n"
              L"  --log-reads             also log NtReadFile\n"
+             L"  --no-syscall-monitor    do not watch for syscalls that bypass ntdll\n"
              L"  -v, --verbose           print every event (default hides noisy reads/lookups)\n"
              L"  -q, --quiet             print only flagged events and the summary\n"
              L"  --same-console          run console programs in this console\n\n"
@@ -80,6 +81,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
             o.session.configFlags &= ~WB_CFG_FOLLOW_CHILDREN;
         } else if (a == L"--no-stack") {
             o.session.configFlags &= ~WB_CFG_STACKWALK;
+        } else if (a == L"--no-syscall-monitor") {
+            o.session.configFlags &= ~WB_CFG_SYSCALL_MONITOR;
         } else if (a == L"--log-reads") {
             o.session.configFlags |= WB_CFG_LOG_READS;
         } else if (a == L"-v" || a == L"--verbose") {

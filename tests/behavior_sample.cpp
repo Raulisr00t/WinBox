@@ -70,6 +70,40 @@ int main()
         VirtualFree(code, 0, MEM_RELEASE);
     }
 
+    // ---- syscall-monitor detection tests (all harmless)
+    {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        BYTE* page = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (page) {
+            Step("monitor: private-memory code calls ntdll!NtYieldExecution directly");
+            // sub rsp,28h ; mov rax,imm64 ; call rax ; add rsp,28h ; ret
+            BYTE call[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3};
+            void* yield = (void*)GetProcAddress(ntdll, "NtYieldExecution");
+            memcpy(call + 6, &yield, sizeof(yield));
+            memcpy(page, call, sizeof(call));
+            ((void (*)())page)();
+
+            Step("monitor: syscall instruction outside ntdll (invalid service number -> harmless error)");
+            // mov r10,rcx ; mov eax,0FFFFh ; syscall ; ret
+            const BYTE direct[] = {0x4C, 0x8B, 0xD1, 0xB8, 0xFF, 0xFF, 0x00, 0x00, 0x0F, 0x05, 0xC3};
+            memcpy(page + 64, direct, sizeof(direct));
+            LONG st = ((LONG(*)())(page + 64))();
+            printf("[sample]   status 0x%08lX\n", (unsigned long)st);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+
+        Step("monitor: overwrite the start of ntdll!NtLoadDriver (simulated unhooking), wait for the watchdog");
+        BYTE* stub = (BYTE*)GetProcAddress(ntdll, "NtLoadDriver");
+        DWORD old;
+        if (stub && VirtualProtect(stub, 16, PAGE_EXECUTE_READWRITE, &old)) {
+            const BYTE pristineLooking[] = {0x4C, 0x8B, 0xD1, 0xB8, 0x00, 0x00, 0x00, 0x00};
+            memcpy(stub, pristineLooking, sizeof(pristineLooking));
+            VirtualProtect(stub, 16, old, &old);
+            Sleep(1500);
+            printf("[sample]   NtLoadDriver now starts with %02X %02X (FF 25 = hook restored)\n", stub[0], stub[1]);
+        }
+    }
+
     Step("evasion: long sleep (try --sleep-cap 100)");
     Sleep(3000);
 

@@ -1214,6 +1214,50 @@ WB_HOOK(NTSTATUS, NtQueryInformationProcess, (HANDLE ProcessHandle, ULONG Proces
     return st;
 }
 
+WB_HOOK(NTSTATUS, NtSetInformationProcess, (HANDLE ProcessHandle, ULONG ProcessInformationClass,
+                                            PVOID ProcessInformation, ULONG Length))
+{
+    WbGuard g;
+    const ULONG c = ProcessInformationClass;
+    if (g && c == 40 /*ProcessInstrumentationCallback*/) {
+        // The program tries to install or clear an instrumentation callback - the usual way to
+        // blind syscall monitoring. Report it and keep ours (the call "succeeds").
+        DWORD pid = 0;
+        const bool remote = IsRemoteProcess(ProcessHandle, &pid);
+        WbEv ev;
+        ev.Begin("NtSetInformationProcess", WB_CAT_SYS, 0, RET_ADDR);
+        ev.e.targetPid = pid;
+        ev.Add(L"ProcessInstrumentationCallback");
+        if (remote)
+            ev.AddProcess(pid);
+        ev.Flag(WB_F_SUSPICIOUS | WB_F_MODIFIED, L"anti-monitoring: instrumentation callback replaced (ignored)");
+        ev.Send();
+        return WB_STATUS_SUCCESS;
+    }
+    NTSTATUS st = O_NtSetInformationProcess(ProcessHandle, c, ProcessInformation, Length);
+    if (g && (c == 29 /*BreakOnTermination*/ || c == 52 /*MitigationPolicy*/ || c == 12 /*DefaultHardErrorMode*/)) {
+        DWORD pid = 0;
+        const bool remote = IsRemoteProcess(ProcessHandle, &pid);
+        WbEv ev;
+        ev.Begin("NtSetInformationProcess", WB_CAT_SYS, st, RET_ADDR);
+        ev.e.targetPid = pid;
+        ev.Add(L"%ls", c == 29 ? L"ProcessBreakOnTermination" : c == 52 ? L"ProcessMitigationPolicy" : L"ProcessDefaultHardErrorMode");
+        if (c == 52 && Length >= 8) {
+            ULONG policy[2] = {};
+            WbSafeCopy(policy, ProcessInformation, sizeof(policy));
+            ev.Add(L" policy=%lu flags=0x%X", policy[0], policy[1]);
+        }
+        if (remote)
+            ev.AddProcess(pid);
+        if (c == 29)
+            ev.Flag(WB_F_SUSPICIOUS, L"marks process critical (BSOD on kill)");
+        else if (c == 52)
+            ev.Flag(WB_F_SUSPICIOUS, L"mitigation policy change (e.g. blocking non-Microsoft DLLs)");
+        ev.Send();
+    }
+    return st;
+}
+
 WB_HOOK(NTSTATUS, NtLoadDriver, (PUNICODE_STRING DriverServiceName))
 {
     NTSTATUS st = O_NtLoadDriver(DriverServiceName);
@@ -1581,7 +1625,7 @@ int WbInstallDetours(wchar_t* failed, size_t cch)
         DEF(NtCreateThreadEx), DEF(NtQueueApcThread), DEF(NtSetContextThread), DEF(NtSetInformationThread),
         DEF(NtAllocateVirtualMemory), DEF(NtProtectVirtualMemory), DEF(NtWriteVirtualMemory),
         DEF(NtReadVirtualMemory), DEF(NtMapViewOfSection), DEF(NtUnmapViewOfSection),
-        DEF(NtDelayExecution), DEF(NtQuerySystemInformation), DEF(NtQueryInformationProcess), DEF(NtLoadDriver),
+        DEF(NtDelayExecution), DEF(NtQuerySystemInformation), DEF(NtQueryInformationProcess), DEF(NtLoadDriver), DEF(NtSetInformationProcess),
         DEF(NtCreateMutant), DEF(NtOpenMutant), DEF(NtDeviceIoControlFile), DEF(NtQueryDirectoryFile), DEF(NtQueryDirectoryFileEx), DEF(NtClose),
     };
 #undef DEF

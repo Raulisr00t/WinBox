@@ -18,6 +18,7 @@ static VOID CALLBACK OnDllNotification(ULONG reason, const WB_LDR_DLL_NOTIFICATI
             wchar_t base[64];
             WbSafeCopyUS(data->BaseDllName, base, _countof(base));
             WbDnsOnModule((HMODULE)data->DllBase, base);
+            WbSyscallMonitorOnModule(base, (HMODULE)data->DllBase);
         }
         WbGuard g;
         if (g) {
@@ -82,6 +83,7 @@ static BOOL Attach(HMODULE self)
     if (reg)
         reg(0, OnDllNotification, nullptr, &g_dllCookie);
 
+    WbSyscallTableInit();  // must read ntdll before the stubs are patched
     wchar_t failed[512];
     int installed = WbInstallDetours(failed, _countof(failed));
     InterlockedExchange(&g_active, 1);
@@ -91,6 +93,7 @@ static BOOL Attach(HMODULE self)
     else
         WbInfo(L"sensor active: %d syscall hooks installed", installed);
     WbDnsInit();
+    WbSyscallMonitorInit();
     return TRUE;
 }
 

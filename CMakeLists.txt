@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(WinBox LANGUAGES CXX)
+project(WinBox LANGUAGES CXX ASM_MASM)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "WinBox currently builds for x64 only")
@@ -26,6 +26,8 @@ add_library(winbox_hook SHARED
     hook/isolation.cpp
     hook/dirmerge.cpp
     hook/dns.cpp
+    hook/monitor.cpp
+    hook/monitor_thunk.asm
 )
 target_link_libraries(winbox_hook PRIVATE ntdll)
 target_link_options(winbox_hook PRIVATE /INCREMENTAL:NO)

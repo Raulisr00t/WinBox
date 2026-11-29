@@ -19,11 +19,12 @@
 namespace {
 
 struct Pending {
-    BYTE* stub;
-    void* detour;
+    BYTE*       stub;
+    void*       detour;
+    const char* name;
 };
 
-constexpr size_t kPoolSize = 0x2000;
+constexpr size_t kPoolSize = 0x10000;
 constexpr size_t kSlot = 64;
 constexpr int    kMaxHooks = kPoolSize / kSlot;
 
@@ -31,6 +32,8 @@ BYTE*   g_pool = nullptr;
 int     g_used = 0;
 Pending g_pending[kMaxHooks];
 int     g_pendingCount = 0;
+Pending g_installed[kMaxHooks];  // committed patches, verified by the watchdog
+int     g_installedCount = 0;
 
 void EmitAbsJmp(BYTE* at, const void* target)
 {
@@ -76,7 +79,7 @@ bool WbHookPrepare(const char* name, void* detour, void** original)
     EmitAbsJmp(t + i, stub + 0x15);  i += 14;   // -> int 2Eh ; ret
 
     *original = t;
-    g_pending[g_pendingCount++] = {stub, detour};
+    g_pending[g_pendingCount++] = {stub, detour, name};
     ++g_used;
     return true;
 }
@@ -99,8 +102,30 @@ int WbHookCommit()
         memcpy(stub, patch, sizeof(patch));
         VirtualProtect(stub, 14, old, &old);
         FlushInstructionCache(GetCurrentProcess(), stub, 14);
+        g_installed[g_installedCount++] = g_pending[i];
         ++installed;
     }
     g_pendingCount = 0;
     return installed;
+}
+
+int WbHookVerify(void (*onTampered)(const char* name))
+{
+    int restored = 0;
+    for (int i = 0; i < g_installedCount; ++i) {
+        BYTE expected[14], current[14];
+        EmitAbsJmp(expected, g_installed[i].detour);
+        if (!WbSafeCopy(current, g_installed[i].stub, sizeof(current)) || memcmp(current, expected, sizeof(expected)) == 0)
+            continue;
+        if (onTampered)
+            onTampered(g_installed[i].name);
+        DWORD old;
+        if (VirtualProtect(g_installed[i].stub, 14, PAGE_EXECUTE_READWRITE, &old)) {
+            memcpy(g_installed[i].stub, expected, sizeof(expected));
+            VirtualProtect(g_installed[i].stub, 14, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), g_installed[i].stub, 14);
+            ++restored;
+        }
+    }
+    return restored;
 }

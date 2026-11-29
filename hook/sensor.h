@@ -121,6 +121,14 @@ bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD rep
 // Hooks an ntdll syscall stub. *original receives a trampoline that performs the real syscall.
 bool WbHookPrepare(const char* name, void* detour, void** original);
 int  WbHookCommit();   // patches all prepared stubs, returns number installed
+// Re-checks every committed patch; calls onTampered for each overwritten one and restores it.
+int  WbHookVerify(void (*onTampered)(const char* name));
+
+// ---------------------------------------------------------------- syscall monitor (monitor.cpp)
+void WbSyscallTableInit();     // before hooks are committed: reads the pristine ntdll stubs
+void WbSyscallMonitorInit();   // instrumentation callback + watchdog thread
+void WbSyscallMonitorOnModule(const wchar_t* baseName, HMODULE module);
+const char* WbSyscallNameForStub(const void* stub);
 
 // ---------------------------------------------------------------- event builder
 struct WbEv {
