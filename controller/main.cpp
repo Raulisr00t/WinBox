@@ -210,7 +210,9 @@ std::wstring Win32Error(DWORD e)
     return s;
 }
 
-// Processes in the job other than `ignore` (the fake internet).
+std::wstring ProcessName(DWORD pid);
+
+// Processes in the job other than `ignore` (the fake internet) and console hosts.
 std::vector<DWORD> JobProcesses(HANDLE job, DWORD ignore)
 {
     struct {
@@ -220,9 +222,11 @@ std::vector<DWORD> JobProcesses(HANDLE job, DWORD ignore)
     std::vector<DWORD> out;
     if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, &ids, sizeof(ids), nullptr))
         return out;
-    for (DWORD i = 0; i < ids.list.NumberOfProcessIdsInList; ++i)
-        if ((DWORD)ids.list.ProcessIdList[i] != ignore)
-            out.push_back((DWORD)ids.list.ProcessIdList[i]);
+    for (DWORD i = 0; i < ids.list.NumberOfProcessIdsInList; ++i) {
+        const DWORD pid = (DWORD)ids.list.ProcessIdList[i];
+        if (pid != ignore && _wcsicmp(ProcessName(pid).c_str(), L"conhost.exe") != 0)  // console hosts are helpers
+            out.push_back(pid);
+    }
     return out;
 }
 

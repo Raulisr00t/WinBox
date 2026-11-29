@@ -700,9 +700,42 @@ WB_HOOK(NTSTATUS, NtCreateUserProcess, (PHANDLE ProcessHandle, PHANDLE ThreadHan
     const bool callerSuspended = (ThreadFlags & WB_THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
     const ULONG flags = follow ? (ThreadFlags | WB_THREAD_CREATE_FLAGS_CREATE_SUSPENDED) : ThreadFlags;
 
+    // The kernel opens the image itself from PS_ATTRIBUTE_IMAGE_NAME, bypassing our file
+    // redirection: point it at the sandbox copy (e.g. a dropped second stage) when one exists.
+    struct PsAttribute { ULONG_PTR Attribute; SIZE_T Size; PVOID ValuePtr; PSIZE_T ReturnLength; };
+    PsAttribute* imageAttr = nullptr;
+    PsAttribute savedAttr{};
+    WbRedirect imageRedirect;
+    bool imageSandboxed = false;
+    if (g && WbFsActive() && AttributeList) {
+        SIZE_T total = 0;
+        WbSafeRead((const SIZE_T*)AttributeList, total);
+        auto* attrs = (PsAttribute*)((BYTE*)AttributeList + sizeof(SIZE_T));
+        for (SIZE_T i = 0; total >= sizeof(SIZE_T) && i < (total - sizeof(SIZE_T)) / sizeof(PsAttribute) && i < 32; ++i) {
+            PsAttribute a{};
+            if (!WbSafeRead(attrs + i, a) || a.Attribute != 0x20005 /*PS_ATTRIBUTE_IMAGE_NAME*/)
+                continue;
+            UNICODE_STRING name{(USHORT)a.Size, (USHORT)a.Size, (PWSTR)a.ValuePtr};
+            OBJECT_ATTRIBUTES oa;
+            InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+            WbFsPrepare(&oa, 0, FILE_OPEN, 0, &imageRedirect);
+            if (imageRedirect.redirect && !imageRedirect.toReal) {
+                imageAttr = attrs + i;
+                savedAttr = a;
+                PsAttribute patched = a;
+                patched.ValuePtr = imageRedirect.target;
+                patched.Size = wcslen(imageRedirect.target) * sizeof(wchar_t);
+                imageSandboxed = WbSafeCopy(imageAttr, &patched, sizeof(patched));
+            }
+            break;
+        }
+    }
+
     NTSTATUS st = O_NtCreateUserProcess(ProcessHandle, ThreadHandle, ProcessDesiredAccess, ThreadDesiredAccess,
                                         ProcessObjectAttributes, ThreadObjectAttributes, ProcessFlags, flags,
                                         ProcessParameters, CreateInfo, AttributeList);
+    if (imageSandboxed)
+        WbSafeCopy(imageAttr, &savedAttr, sizeof(savedAttr));  // the caller's list is theirs again
     if (!g)
         return st;
 
@@ -724,6 +757,8 @@ WB_HOOK(NTSTATUS, NtCreateUserProcess, (PHANDLE ProcessHandle, PHANDLE ThreadHan
         ev.Add(L"\"");
     }
     ev.Add(L" child=%lu", pid);
+    if (imageSandboxed)
+        ev.Flag(WB_F_MODIFIED | WB_F_SUSPICIOUS, L"runs a file dropped in the sandbox");
     if (callerSuspended)
         ev.Add(L" suspended");
     ev.Send();
