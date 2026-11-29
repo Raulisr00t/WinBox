@@ -84,8 +84,10 @@ int main()
             ((void (*)())page)();
 
             Step("monitor: syscall instruction outside ntdll (invalid service number -> harmless error)");
-            // mov r10,rcx ; mov eax,0FFFFh ; syscall ; ret
-            const BYTE direct[] = {0x4C, 0x8B, 0xD1, 0xB8, 0xFF, 0xFF, 0x00, 0x00, 0x0F, 0x05, 0xC3};
+            // mov r10,rcx ; mov eax,0FFFh ; syscall ; ret
+            // (0x0FFF: past the end of the NT service table, bit 12 clear so the kernel does not
+            //  treat it as a win32k call and try to make this a GUI thread)
+            const BYTE direct[] = {0x4C, 0x8B, 0xD1, 0xB8, 0xFF, 0x0F, 0x00, 0x00, 0x0F, 0x05, 0xC3};
             memcpy(page + 64, direct, sizeof(direct));
             LONG st = ((LONG(*)())(page + 64))();
             printf("[sample]   status 0x%08lX\n", (unsigned long)st);
@@ -181,9 +183,9 @@ int main()
             PROCESS_INFORMATION p2{};
             if (CreateProcessW(stage2, nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &s2, &p2)) {
                 WaitForSingleObject(p2.hProcess, 10000);
-                DWORD code = 0;
-                GetExitCodeProcess(p2.hProcess, &code);
-                printf("[sample]   stage 2 ran, exit code %lu\n", code);
+                DWORD stageExit = 0;
+                GetExitCodeProcess(p2.hProcess, &stageExit);
+                printf("[sample]   stage 2 ran, exit code %lu\n", stageExit);
                 CloseHandle(p2.hThread);
                 CloseHandle(p2.hProcess);
             } else {
