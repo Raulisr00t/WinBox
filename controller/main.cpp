@@ -3,6 +3,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <userenv.h>
+#include <bcrypt.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -11,12 +12,12 @@
 
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 namespace {
 
 struct Options {
     SessionOptions session;
-    std::wstring   appContainer;   // empty = no AppContainer
     DWORD          timeoutSec = 0;
     bool           sameConsole = false;
     std::wstring   program;
@@ -42,18 +43,15 @@ void Usage()
              L"  -o, --out <file>        JSONL event log (default: winbox_<timestamp>.jsonl)\n"
              L"  --timeout <sec>         kill the whole process tree after <sec> seconds\n"
              L"  --sleep-cap <ms>        shorten sleeps longer than <ms> (defeats sleep-based evasion)\n"
-             L"  --appcontainer <name>   run inside a low-privilege AppContainer\n"
              L"  --no-children           do not follow child processes\n"
              L"  --no-stack              disable call-stack origin attribution (faster)\n"
              L"  --log-reads             also log NtReadFile\n"
              L"  -v, --verbose           print every event (default hides noisy reads/lookups)\n"
              L"  -q, --quiet             print only flagged events and the summary\n"
              L"  --same-console          run console programs in this console\n\n"
-             L"isolation:\n"
-             L"  --isolate               copy-on-write file system + registry (real system untouched)\n"
-             L"  --isolate-fs            file system only\n"
-             L"  --isolate-reg           registry only\n"
-             L"  --net <policy>          allow (default) | loopback (only 127.0.0.1 / ::1) | none\n"
+             L"isolation (always on): every run gets a fresh AppContainer with a random name and\n"
+             L"copy-on-write file system + registry, so the real system is never modified.\n"
+             L"  --net <policy>          none (default) | loopback (only 127.0.0.1 / ::1) | allow\n"
              L"  --session-dir <dir>     where sandboxed files go (default %%LOCALAPPDATA%%\\WinBox\\sessions\\<time>)\n");
 }
 
@@ -76,10 +74,6 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
             const wchar_t* v = next();
             if (!v) return false;
             o.session.sleepCapMs = wcstoul(v, nullptr, 10);
-        } else if (a == L"--appcontainer") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            o.appContainer = v;
         } else if (a == L"--no-children") {
             o.session.configFlags &= ~WB_CFG_FOLLOW_CHILDREN;
         } else if (a == L"--no-stack") {
@@ -90,12 +84,6 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
             o.session.console = ConsoleMode::Verbose;
         } else if (a == L"-q" || a == L"--quiet") {
             o.session.console = ConsoleMode::Quiet;
-        } else if (a == L"--isolate") {
-            o.session.configFlags |= WB_CFG_ISOLATE_FS | WB_CFG_ISOLATE_REG;
-        } else if (a == L"--isolate-fs") {
-            o.session.configFlags |= WB_CFG_ISOLATE_FS;
-        } else if (a == L"--isolate-reg") {
-            o.session.configFlags |= WB_CFG_ISOLATE_REG;
         } else if (a == L"--net") {
             const wchar_t* v = next();
             if (!v) return false;
@@ -230,29 +218,48 @@ std::wstring Win32Error(DWORD e)
 
 // ---- AppContainer ----------------------------------------------------------------------
 
-PSID GetAppContainerSid(const std::wstring& name)
+// "WinBox." + 16 random bytes in hex: a new, unpredictable container for every run.
+std::wstring RandomContainerName()
+{
+    BYTE raw[16];
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, raw, sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+        return {};
+    std::wstring name = L"WinBox.";
+    wchar_t hex[3];
+    for (BYTE b : raw) {
+        swprintf_s(hex, L"%02x", b);
+        name += hex;
+    }
+    return name;
+}
+
+PSID CreateAppContainer(const std::wstring& name)
 {
     PSID sid = nullptr;
     HRESULT hr = CreateAppContainerProfile(name.c_str(), name.c_str(), L"WinBox analysis container", nullptr, 0, &sid);
-    if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
-        hr = DeriveAppContainerSidFromAppContainerName(name.c_str(), &sid);
     return SUCCEEDED(hr) ? sid : nullptr;
 }
 
-bool GrantAppContainer(const std::wstring& path, DWORD rights, DWORD inheritance);
+bool GrantAppContainer(const std::wstring& path, SE_OBJECT_TYPE type, DWORD rights, DWORD inheritance);
 
 // AppContainer processes can only read files that grant ALL APPLICATION PACKAGES access.
 bool GrantAppContainerRead(const std::wstring& path)
 {
-    return GrantAppContainer(path, GENERIC_READ | GENERIC_EXECUTE, NO_INHERITANCE);
+    return GrantAppContainer(path, SE_FILE_OBJECT, GENERIC_READ | GENERIC_EXECUTE, NO_INHERITANCE);
 }
 
 bool GrantAppContainerWrite(const std::wstring& path)
 {
-    return GrantAppContainer(path, GENERIC_ALL, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+    return GrantAppContainer(path, SE_FILE_OBJECT, GENERIC_ALL, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
 }
 
-bool GrantAppContainer(const std::wstring& path, DWORD rights, DWORD inheritance)
+// path in SetNamedSecurityInfo form, e.g. CURRENT_USER\Software\WinBox\Sessions\<id>
+bool GrantAppContainerKey(const std::wstring& path)
+{
+    return GrantAppContainer(path, SE_REGISTRY_KEY, KEY_ALL_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+}
+
+bool GrantAppContainer(const std::wstring& path, SE_OBJECT_TYPE type, DWORD rights, DWORD inheritance)
 {
     PSID allPackages = nullptr;
     if (!ConvertStringSidToSidW(L"S-1-15-2-1", &allPackages))
@@ -260,7 +267,7 @@ bool GrantAppContainer(const std::wstring& path, DWORD rights, DWORD inheritance
     PACL oldDacl = nullptr, newDacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
     bool ok = false;
-    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &oldDacl,
+    if (GetNamedSecurityInfoW(path.c_str(), type, DACL_SECURITY_INFORMATION, nullptr, nullptr, &oldDacl,
                               nullptr, &sd) == ERROR_SUCCESS) {
         EXPLICIT_ACCESSW ea{};
         ea.grfAccessPermissions = rights;
@@ -270,7 +277,7 @@ bool GrantAppContainer(const std::wstring& path, DWORD rights, DWORD inheritance
         ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
         ea.Trustee.ptstrName = (LPWSTR)allPackages;
         if (SetEntriesInAclW(1, &ea, oldDacl, &newDacl) == ERROR_SUCCESS)
-            ok = SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+            ok = SetNamedSecurityInfoW((LPWSTR)path.c_str(), type, DACL_SECURITY_INFORMATION, nullptr,
                                        nullptr, newDacl, nullptr) == ERROR_SUCCESS;
     }
     if (newDacl) LocalFree(newDacl);
@@ -306,6 +313,8 @@ bool BuildPipeSecurity(SECURITY_ATTRIBUTES& sa)
 int wmain(int argc, wchar_t** argv)
 {
     Options o;
+    o.session.configFlags |= WB_CFG_ISOLATE_FS | WB_CFG_ISOLATE_REG;
+    o.session.netPolicy = WB_NET_NONE;
     if (!ParseArgs(argc, argv, o)) {
         Usage();
         return 2;
@@ -321,9 +330,9 @@ int wmain(int argc, wchar_t** argv)
     }
     const std::wstring program = ResolveProgram(o.program);
 
-    // ---- isolation session
+    // ---- isolation session (always on)
     const std::wstring stamp = Stamp();
-    if (o.session.configFlags & (WB_CFG_ISOLATE_FS | WB_CFG_ISOLATE_REG)) {
+    {
         if (o.session.sessionDir.empty()) {
             wchar_t local[MAX_PATH] = L"";
             GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
@@ -340,14 +349,33 @@ int wmain(int argc, wchar_t** argv)
             return 1;
         }
         o.session.regRoot = L"\\REGISTRY\\USER\\" + sid + L"\\Software\\WinBox\\Sessions\\" + stamp;
+        // Pre-create the shadow root and open it to the container: the sandboxed process
+        // cannot create keys anywhere else in HKCU.
+        HKEY root;
+        const std::wstring rel = L"Software\\WinBox\\Sessions\\" + stamp;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, rel.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &root, nullptr) != ERROR_SUCCESS) {
+            fwprintf(stderr, L"winbox: cannot create registry shadow root HKCU\\%ls\n", rel.c_str());
+            return 1;
+        }
+        RegCloseKey(root);
+        GrantAppContainerKey(L"CURRENT_USER\\" + rel);
     }
 
-    // ---- optional AppContainer
-    PSID acSid = nullptr;
-    if (!o.appContainer.empty()) {
-        acSid = GetAppContainerSid(o.appContainer);
+    // ---- AppContainer (always on, fresh random name per run, profile removed afterwards)
+    const std::wstring containerName = RandomContainerName();
+    PSID acSid = containerName.empty() ? nullptr : CreateAppContainer(containerName);
+    struct ProfileCleanup {  // one-shot container: removed on every exit path
+        const std::wstring& name;
+        ~ProfileCleanup()
+        {
+            HRESULT hr = DeleteAppContainerProfile(name.c_str());
+            if (FAILED(hr))
+                fwprintf(stderr, L"winbox: warning: could not delete AppContainer profile %ls (0x%08X)\n", name.c_str(), (unsigned)hr);
+        }
+    } profileCleanup{containerName};
+    {
         if (!acSid) {
-            fwprintf(stderr, L"winbox: cannot create AppContainer profile '%ls'\n", o.appContainer.c_str());
+            fwprintf(stderr, L"winbox: cannot create AppContainer profile\n");
             return 1;
         }
         if (!GrantAppContainerRead(dll))
@@ -356,6 +384,36 @@ int wmain(int argc, wchar_t** argv)
         if (!o.session.sessionDir.empty())
             GrantAppContainerWrite(o.session.sessionDir);
     }
+
+    // ---- working directory: <SystemDrive>\<AppContainer SID>\WinBox, open to the container.
+    // Inheriting the caller's directory would fail ("The current directory is invalid"),
+    // since the container may not access it. Writes in here are still copy-on-write.
+    std::wstring workDir, workParent;
+    {
+        wchar_t* sidText = nullptr;
+        wchar_t drive[8] = L"C:";
+        GetEnvironmentVariableW(L"SystemDrive", drive, _countof(drive));
+        if (ConvertSidToStringSidW(acSid, &sidText)) {
+            workParent = std::wstring(drive) + L"\\" + sidText;
+            workDir = workParent + L"\\WinBox";
+            LocalFree(sidText);
+        }
+        if (workDir.empty() || (!CreateDirectoryW(workParent.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) ||
+            (!CreateDirectoryW(workDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)) {
+            fwprintf(stderr, L"winbox: cannot create working directory %ls\n", workDir.c_str());
+            return 1;
+        }
+        GrantAppContainerWrite(workParent);
+    }
+    struct WorkDirCleanup {  // removed again when empty (sandboxed writes never land here)
+        const std::wstring& dir;
+        const std::wstring& parent;
+        ~WorkDirCleanup()
+        {
+            RemoveDirectoryW(dir.c_str());
+            RemoveDirectoryW(parent.c_str());
+        }
+    } workDirCleanup{workDir, workParent};
 
     // ---- start the session (pipe server)
     SECURITY_ATTRIBUTES sa{};
@@ -389,20 +447,36 @@ int wmain(int argc, wchar_t** argv)
 
     std::vector<BYTE> attrBuf;
     SECURITY_CAPABILITIES caps{};
-    if (acSid) {
+    // Network capabilities only when the policy lets traffic through. Without them the
+    // AppContainer has no network access at all - enforced by Windows, not just the sensor.
+    PSID capSids[3] = {};
+    SID_AND_ATTRIBUTES capAttrs[3] = {};
+    DWORD capCount = 0;
+    if (o.session.netPolicy != WB_NET_NONE) {
+        for (const wchar_t* sidText : {L"S-1-15-3-1" /*internetClient*/, L"S-1-15-3-2" /*internetClientServer*/,
+                                       L"S-1-15-3-3" /*privateNetworkClientServer*/}) {
+            if (ConvertStringSidToSidW(sidText, &capSids[capCount])) {
+                capAttrs[capCount] = {capSids[capCount], SE_GROUP_ENABLED};
+                ++capCount;
+            }
+        }
+    }
+    {
         SIZE_T size = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
         attrBuf.resize(size);
         si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
         InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         caps.AppContainerSid = acSid;
+        caps.Capabilities = capCount ? capAttrs : nullptr;
+        caps.CapabilityCount = capCount;
         UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps), nullptr, nullptr);
         si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
         flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
 
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si.StartupInfo, &pi)) {
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, flags, nullptr, workDir.c_str(), &si.StartupInfo, &pi)) {
         fwprintf(stderr, L"winbox: CreateProcess failed (%ls)\n  command: %ls\n", Win32Error(GetLastError()).c_str(), cmd.c_str());
         return 1;
     }
@@ -414,7 +488,11 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
 
-    session.Note(L"launching " + cmd + (acSid ? L"  [AppContainer: " + o.appContainer + L"]" : L""));
+    static const wchar_t* const kNet[] = {L"allow", L"loopback", L"none"};
+    session.Note(L"launching " + cmd);
+    session.Note(L"AppContainer " + containerName + L"  network: " + kNet[o.session.netPolicy] +
+                 L"  files: " + o.session.sessionDir);
+    session.Note(L"working directory " + workDir);
     DWORD injErr = WbInjectDll(pi.hProcess, dll.c_str(), 15000);
     if (injErr != ERROR_SUCCESS) {
         fwprintf(stderr, L"winbox: sensor injection failed (%ls)\n", Win32Error(injErr).c_str());
@@ -460,7 +538,8 @@ int wmain(int argc, wchar_t** argv)
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(job);
-    if (acSid)
-        FreeSid(acSid);
+    FreeSid(acSid);
+    for (DWORD i = 0; i < capCount; ++i)
+        LocalFree(capSids[i]);
     return (int)exitCode;
 }

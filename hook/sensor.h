@@ -92,6 +92,9 @@ bool WbFsActive();
 bool WbRegActive();
 // Files: disposition uses FILE_* create dispositions (FILE_OPEN for NtOpenFile / queries).
 void WbFsPrepare(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, ULONG disposition, ULONG options, WbRedirect* r);
+// The container was denied a read-only directory open (e.g. the drive root): point the open at
+// the sandbox mirror of that directory instead.
+bool WbFsDeniedDirectoryFallback(POBJECT_ATTRIBUTES oa, WbRedirect* r);
 void WbFsMarkDeleted(const wchar_t* virt);
 void WbFsUnmarkDeleted(const wchar_t* virt);
 bool WbFsTranslate(const wchar_t* virt, wchar_t* out, size_t cch);   // virtual NT path -> sandbox NT path

@@ -192,6 +192,16 @@ static const wchar_t* RedirectTag(const WbRedirect& r, ACCESS_MASK requested)
     return nullptr;
 }
 
+// A read-only directory open the AppContainer was refused (typically the drive root, which
+// cmd's `dir` opens for the volume label): retry against the sandbox mirror directory.
+static bool NeedsDeniedFallback(NTSTATUS st, const WbRedirect& r, ACCESS_MASK access, ULONG options, ULONG disp)
+{
+    const ACCESS_MASK writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
+                               FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    return st == (NTSTATUS)0xC0000022 /*ACCESS_DENIED*/ && WbFsActive() && !r.redirect &&
+           (options & FILE_DIRECTORY_FILE) && !(access & writes) && disp == FILE_OPEN;
+}
+
 // Logs an open of a file or key and records the handle under the name the program used.
 static void LogOpen(const char* api, uint16_t cat, NTSTATUS st, void* ret, PHANDLE ph, ACCESS_MASK access,
                     POBJECT_ATTRIBUTES oa, ULONG disp, ULONG opts, PULONG keyDisposition, const WbRedirect& r)
@@ -236,11 +246,20 @@ WB_HOOK(NTSTATUS, NtCreateFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, 
                              : O_NtCreateFile(FileHandle, r.access, r.redirect ? &r.oa : ObjectAttributes, IoStatusBlock,
                                               AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
                                               CreateOptions, EaBuffer, EaLength);
+    WbRedirect fallback;
+    const WbRedirect* used = &r;
+    if (g && NeedsDeniedFallback(st, r, DesiredAccess, CreateOptions, CreateDisposition) &&
+        WbFsDeniedDirectoryFallback(ObjectAttributes, &fallback)) {
+        NTSTATUS st2 = O_NtCreateFile(FileHandle, DesiredAccess, &fallback.oa, IoStatusBlock, AllocationSize,
+                                      FileAttributes, ShareAccess, CreateDisposition, CreateOptions, EaBuffer, EaLength);
+        if (NT_SUCCESS(st2))
+            st = st2, used = &fallback;
+    }
     if (g) {
-        if (r.redirect && !r.toReal && NT_SUCCESS(st) && (CreateOptions & FILE_DELETE_ON_CLOSE))
-            WbFsMarkDeleted(r.virt);
+        if (used->redirect && !used->toReal && NT_SUCCESS(st) && (CreateOptions & FILE_DELETE_ON_CLOSE))
+            WbFsMarkDeleted(used->virt);
         LogOpen("NtCreateFile", WB_CAT_FILE, st, RET_ADDR, FileHandle, DesiredAccess, ObjectAttributes,
-                CreateDisposition, CreateOptions, nullptr, r);
+                CreateDisposition, CreateOptions, nullptr, *used);
     }
     return st;
 }
@@ -256,11 +275,19 @@ WB_HOOK(NTSTATUS, NtOpenFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, PO
     NTSTATUS st = r.notFound ? STATUS_OBJECT_NAME_NOT_FOUND
                              : O_NtOpenFile(FileHandle, r.access, r.redirect ? &r.oa : ObjectAttributes, IoStatusBlock,
                                             ShareAccess, OpenOptions);
+    WbRedirect fallback;
+    const WbRedirect* used = &r;
+    if (g && NeedsDeniedFallback(st, r, DesiredAccess, OpenOptions, FILE_OPEN) &&
+        WbFsDeniedDirectoryFallback(ObjectAttributes, &fallback)) {
+        NTSTATUS st2 = O_NtOpenFile(FileHandle, DesiredAccess, &fallback.oa, IoStatusBlock, ShareAccess, OpenOptions);
+        if (NT_SUCCESS(st2))
+            st = st2, used = &fallback;
+    }
     if (g) {
-        if (r.redirect && !r.toReal && NT_SUCCESS(st) && (OpenOptions & FILE_DELETE_ON_CLOSE))
-            WbFsMarkDeleted(r.virt);
+        if (used->redirect && !used->toReal && NT_SUCCESS(st) && (OpenOptions & FILE_DELETE_ON_CLOSE))
+            WbFsMarkDeleted(used->virt);
         LogOpen("NtOpenFile", WB_CAT_FILE, st, RET_ADDR, FileHandle, DesiredAccess, ObjectAttributes, ~0u,
-                OpenOptions, nullptr, r);
+                OpenOptions, nullptr, *used);
     }
     return st;
 }

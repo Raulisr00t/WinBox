@@ -86,7 +86,7 @@ void FixRelativeToSandbox(WbRedirect* r, POBJECT_ATTRIBUTES oa)
 bool ToDosPath(const wchar_t* in, wchar_t* out, size_t cch)
 {
     const wchar_t* rest = nullptr;
-    if (StartsWithI(in, L"\\??\\", 4))
+    if (StartsWithI(in, L"\\??\\", 4) || StartsWithI(in, L"\\\\?\\", 4))  // NT form, or Win32 long-path form
         rest = in + 4;
     else if (StartsWithI(in, L"\\DosDevices\\", 12))
         rest = in + 12;
@@ -199,8 +199,12 @@ bool CreateKeyChain(const wchar_t* path, bool includeLeaf)
     wchar_t buf[700];
     wcsncpy_s(buf, path, _TRUNCATE);
     const size_t len = wcslen(buf);
-    // start after "\REGISTRY\USER\" - those always exist
-    for (size_t i = 15; i <= len; ++i) {
+    // Start below the shadow root (pre-created by the controller; an AppContainer may not create
+    // keys above it), otherwise after "\REGISTRY\USER\".
+    size_t first = 15;
+    if (_wcsnicmp(buf, g_regRoot, g_regRootLen) == 0 && (buf[g_regRootLen] == L'\\' || buf[g_regRootLen] == 0))
+        first = g_regRootLen + 1;
+    for (size_t i = first; i <= len; ++i) {
         if (buf[i] != L'\\' && buf[i] != 0)
             continue;
         if (buf[i] == 0 && !includeLeaf)
@@ -402,6 +406,25 @@ void WbFsPrepare(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, ULONG disp, ULONG op
 {
     FsPrepareImpl(oa, access, disp, options, r);
     FixRelativeToSandbox(r, oa);
+}
+
+bool WbFsDeniedDirectoryFallback(POBJECT_ATTRIBUTES oa, WbRedirect* r)
+{
+    wchar_t raw[600], dos[600];
+    if (!g_fs)
+        return false;
+    WbFormatObjectPath(oa, raw, _countof(raw));
+    if (!ToDosPath(raw, dos, _countof(dos)))
+        return false;
+    wcsncpy_s(r->virt, dos, _TRUNCATE);
+    MapUnder(g_fsRoot, dos, r->target, _countof(r->target));
+    EnsureParents(r->target);
+    wchar_t w[720];
+    ToWin32(r->target, w, _countof(w));
+    CreateDirectoryW(w, nullptr);
+    SetTarget(r, oa);
+    r->toReal = false;
+    return true;
 }
 
 // ===================================================================== public: registry

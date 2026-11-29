@@ -338,6 +338,8 @@ bool WbResolveHandle(HANDLE h, wchar_t* out, size_t cch)
         case FILE_TYPE_DISK:
             if (!GetFinalPathNameByHandleW(h, out, (DWORD)cch, FILE_NAME_NORMALIZED))
                 return false;
+            if (wcsncmp(out, L"\\\\?\\", 4) == 0)  // "\\?\C:\x" -> NT form "\??\C:\x"
+                out[1] = L'?';
             break;
         default:
             return false;
