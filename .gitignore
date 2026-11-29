@@ -1,0 +1,19 @@
+# build output
+build/
+out/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+*.exp
+
+# IDE
+.vs/
+.vscode/
+*.user
+CMakeSettings.json
+
+# analysis logs
+*.jsonl
