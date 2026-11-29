@@ -1028,7 +1028,9 @@ WB_HOOK(NTSTATUS, NtProtectVirtualMemory, (HANDLE ProcessHandle, PVOID* BaseAddr
 WB_HOOK(NTSTATUS, NtWriteVirtualMemory, (HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer, SIZE_T Size, PSIZE_T Written))
 {
     NTSTATUS st = O_NtWriteVirtualMemory(ProcessHandle, BaseAddress, Buffer, Size, Written);
+    
     WbGuard g;
+    
     if (g) {
         DWORD pid = 0;
         bool remote = IsRemoteProcess(ProcessHandle, &pid);
