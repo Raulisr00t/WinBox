@@ -1,4 +1,4 @@
-// dns.cpp - visibility and policy for name resolution.
+﻿// dns.cpp - visibility and policy for name resolution.
 //
 // Lookups are performed by the DNS Client service, so they never show up as AFD traffic in the
 // program. We hook the resolver entry points instead. They are ordinary exports (not syscall
@@ -18,120 +18,6 @@
 
 namespace {
 
-// ===================================================================== export / import patching
-
-struct StubPool {
-    uintptr_t moduleBase = 0;
-    BYTE*     mem = nullptr;
-    size_t    used = 0;
-};
-StubPool g_pools[4];
-
-// A 4 KB page above the module (within 4 GB of its base, so it can be expressed as an RVA).
-BYTE* AllocStub(uintptr_t base, size_t imageSize, const void* target)
-{
-    StubPool* pool = nullptr;
-    for (StubPool& p : g_pools)
-        if (p.moduleBase == base || !p.moduleBase) {
-            pool = &p;
-            break;
-        }
-    if (!pool)
-        return nullptr;
-    if (!pool->mem) {
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        const uintptr_t gran = si.dwAllocationGranularity;
-        for (uintptr_t a = (base + imageSize + gran - 1) & ~(gran - 1); a < base + 0xF0000000ull; a += gran) {
-            pool->mem = (BYTE*)VirtualAlloc((void*)a, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (pool->mem)
-                break;
-        }
-        if (!pool->mem)
-            return nullptr;
-        pool->moduleBase = base;
-    }
-    if (pool->used + 16 > 4096)
-        return nullptr;
-    BYTE* stub = pool->mem + pool->used;
-    pool->used += 16;
-    DWORD old;
-    VirtualProtect(pool->mem, 4096, PAGE_READWRITE, &old);
-    stub[0] = 0xFF;  // jmp qword ptr [rip+0]
-    stub[1] = 0x25;
-    *(UINT32*)(stub + 2) = 0;
-    *(UINT64*)(stub + 6) = (UINT64)target;
-    VirtualProtect(pool->mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    return stub;
-}
-
-IMAGE_NT_HEADERS64* NtHeaders(uintptr_t base)
-{
-    auto* dos = (IMAGE_DOS_HEADER*)base;
-    return (IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
-}
-
-bool PatchExport(HMODULE module, const char* name, void* detour, void** original)
-{
-    const uintptr_t base = (uintptr_t)module;
-    auto* nt = NtHeaders(base);
-    const IMAGE_DATA_DIRECTORY& dirEntry = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (!dirEntry.VirtualAddress)
-        return false;
-    auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + dirEntry.VirtualAddress);
-    auto* names = (DWORD*)(base + exp->AddressOfNames);
-    auto* ordinals = (WORD*)(base + exp->AddressOfNameOrdinals);
-    auto* functions = (DWORD*)(base + exp->AddressOfFunctions);
-    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
-        if (strcmp((const char*)(base + names[i]), name) != 0)
-            continue;
-        DWORD* slot = &functions[ordinals[i]];
-        const DWORD rva = *slot;
-        if (rva >= dirEntry.VirtualAddress && rva < dirEntry.VirtualAddress + dirEntry.Size)
-            return false;  // forwarder
-        BYTE* stub = AllocStub(base, nt->OptionalHeader.SizeOfImage, detour);
-        if (!stub)
-            return false;
-        *original = (void*)(base + rva);
-        DWORD old;
-        if (!VirtualProtect(slot, sizeof(DWORD), PAGE_READWRITE, &old))
-            return false;
-        *slot = (DWORD)((uintptr_t)stub - base);
-        VirtualProtect(slot, sizeof(DWORD), old, &old);
-        return true;
-    }
-    return false;
-}
-
-// Rewrites IAT slots holding `original` in every loaded module.
-void PatchImports(void* original, void* detour)
-{
-    PEB* peb = NtCurrentTeb()->ProcessEnvironmentBlock;
-    LIST_ENTRY* head = &peb->Ldr->InMemoryOrderModuleList;
-    for (LIST_ENTRY* e = head->Flink; e != head; e = e->Flink) {
-        auto* m = CONTAINING_RECORD(e, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
-        const uintptr_t base = (uintptr_t)m->DllBase;
-        if (!base || base == (uintptr_t)g_self)
-            continue;
-        auto* nt = NtHeaders(base);
-        const IMAGE_DATA_DIRECTORY& imp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-        if (!imp.VirtualAddress)
-            continue;
-        for (auto* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + imp.VirtualAddress); d->Name; ++d) {
-            for (auto* t = (IMAGE_THUNK_DATA64*)(base + d->FirstThunk); t->u1.Function; ++t) {
-                if ((void*)t->u1.Function != original)
-                    continue;
-                DWORD old;
-                if (VirtualProtect(&t->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &old)) {
-                    t->u1.Function = (ULONGLONG)detour;
-                    VirtualProtect(&t->u1.Function, sizeof(ULONGLONG), old, &old);
-                }
-            }
-        }
-    }
-}
-
 // ===================================================================== policy + logging
 
 bool IsLiteral(const wchar_t* name)
@@ -148,7 +34,7 @@ bool IsLiteral(const wchar_t* name)
     return digitsDots;
 }
 
-enum class Verdict { Pass, Sinkhole, Block, Fake, Nested };
+enum class Verdict { Pass, Sinkhole, Block, Fake, NxRandom, Nested };
 
 // Resolver calls made *inside* one of our hooks (ws2_32 implementing getaddrinfo with
 // DnsQueryEx, or resolving the literal we substituted) belong to the outer lookup:
@@ -166,6 +52,10 @@ Verdict Decide(const wchar_t* name)
         return Verdict::Nested;
     if (!g_active || IsLiteral(name))
         return Verdict::Pass;
+    // A real resolver answers NXDOMAIN for machine-generated names. Answering them is the
+    // classic tell ("does a random name resolve?") and also trips malware kill switches.
+    if (g_cfg.dnsPolicy == WB_DNS_FAKE && (g_cfg.flags & WB_CFG_DNS_NX_RANDOM) && WbLooksRandomName(name))
+        return Verdict::NxRandom;
     switch (g_cfg.dnsPolicy) {
     case WB_DNS_BLOCK:    return Verdict::Block;
     case WB_DNS_SINKHOLE: return Verdict::Sinkhole;
@@ -252,6 +142,8 @@ void Tag(WbEv& ev, Verdict v)
         ev.Flag(WB_F_MODIFIED, L"fake answer");
     else if (v == Verdict::Block)
         ev.Flag(WB_F_BLOCKED | WB_F_MODIFIED, L"blocked by DNS policy");
+    else if (v == Verdict::NxRandom)
+        ev.Flag(WB_F_SUSPICIOUS | WB_F_MODIFIED, L"random-looking name: NXDOMAIN (DGA / kill switch / sandbox check?)", "T1568.002");
 }
 
 void Log(const char* api, const wchar_t* name, Verdict v, int status, void* ret, const void* results, bool ex)
@@ -327,7 +219,7 @@ INT WSAAPI H_GetAddrInfoW(PCWSTR node, PCWSTR service, const ADDRINFOW* hints, P
     ADDRINFOW h{};
     const bool v6 = hints && WbSafeRead(hints, h) && h.ai_family == AF_INET6;
     INT rc;
-    if (v == Verdict::Block) {
+    if (v == Verdict::Block || v == Verdict::NxRandom) {
         rc = WSAHOST_NOT_FOUND;
         SetLastError(rc);
     } else {
@@ -352,7 +244,7 @@ INT WSAAPI H_getaddrinfo(PCSTR node, PCSTR service, const ADDRINFOA* hints, PADD
     ADDRINFOA h{};
     const bool v6 = hints && WbSafeRead(hints, h) && h.ai_family == AF_INET6;
     INT rc;
-    if (v == Verdict::Block) {
+    if (v == Verdict::Block || v == Verdict::NxRandom) {
         rc = WSAHOST_NOT_FOUND;
         SetLastError(rc);
     } else {
@@ -382,7 +274,7 @@ INT WSAAPI H_GetAddrInfoExW(PCWSTR node, PCWSTR service, DWORD ns, LPGUID nspId,
     ADDRINFOEXW h{};
     const bool v6 = hints && WbSafeRead(hints, h) && h.ai_family == AF_INET6;
     INT rc;
-    if (v == Verdict::Block) {
+    if (v == Verdict::Block || v == Verdict::NxRandom) {
         rc = WSAHOST_NOT_FOUND;  // synchronous failure, also valid for overlapped requests
         SetLastError(rc);
     } else {
@@ -406,7 +298,7 @@ hostent* WSAAPI H_gethostbyname(const char* node)
     Widen(node, name, _countof(name));
     const Verdict v = Decide(node ? name : nullptr);
     hostent* h = nullptr;
-    if (v == Verdict::Block) {
+    if (v == Verdict::Block || v == Verdict::NxRandom) {
         SetLastError(WSAHOST_NOT_FOUND);
     } else {
         const char* use = node;
@@ -437,7 +329,7 @@ DNS_STATUS DnsQueryCommon(const char* api, Fn original, Str rawName, const wchar
         st = rec ? ERROR_SUCCESS : DNS_INFO_NO_RECORDS;
         if (results)
             *results = rec;
-    } else if (v == Verdict::Sinkhole || v == Verdict::Block) {
+    } else if (v == Verdict::Sinkhole || v == Verdict::Block || v == Verdict::NxRandom) {
         st = DNS_ERROR_RCODE_NAME_ERROR;  // DnsQuery has no "localhost" shortcut
     } else {
         DnsScope scope;
@@ -499,7 +391,7 @@ DNS_STATUS WINAPI H_DnsQueryEx(PDNS_QUERY_REQUEST request, PDNS_QUERY_RESULT res
             result->QueryStatus = st;
             result->pQueryRecords = rec;
         }
-    } else if (v == Verdict::Sinkhole || v == Verdict::Block) {
+    } else if (v == Verdict::Sinkhole || v == Verdict::Block || v == Verdict::NxRandom) {
         st = DNS_ERROR_RCODE_NAME_ERROR;
     } else {
         DnsScope scope;
@@ -517,6 +409,64 @@ DNS_STATUS WINAPI H_DnsQueryEx(PDNS_QUERY_REQUEST request, PDNS_QUERY_RESULT res
     return st;
 }
 
+
+// ===================================================================== getpeername
+
+// Socket -> original destination of a connection that was rewritten to fakenet, so that
+// getpeername reports the address the program connected to instead of loopback.
+struct Peer {
+    uintptr_t sock;
+    uint16_t  family;
+    uint16_t  port;    // host order
+    uint8_t   addr[16];
+};
+Peer    g_peers[512];
+int     g_peerNext = 0;
+SRWLOCK g_peerLock = SRWLOCK_INIT;
+
+typedef int(WSAAPI* getpeername_t)(SOCKET, sockaddr*, int*);
+getpeername_t O_getpeername = nullptr;
+
+int WSAAPI H_getpeername(SOCKET s, sockaddr* name, int* namelen)
+{
+    const int rc = O_getpeername(s, name, namelen);
+    if (rc != 0 || !name || !namelen)
+        return rc;
+    Peer p{};
+    bool found = false;
+    AcquireSRWLockShared(&g_peerLock);
+    for (const Peer& e : g_peers)
+        if (e.sock == (uintptr_t)s && e.family) {
+            p = e;
+            found = true;
+            break;
+        }
+    ReleaseSRWLockShared(&g_peerLock);
+    if (!found)
+        return rc;
+    __try {
+        if (p.family == AF_INET && name->sa_family == AF_INET && *namelen >= (int)sizeof(sockaddr_in)) {
+            auto* sin = (sockaddr_in*)name;
+            memcpy(&sin->sin_addr, p.addr, 4);
+            sin->sin_port = (USHORT)((p.port >> 8) | (p.port << 8));  // no ws2_32 import in the sensor
+        } else if (name->sa_family == AF_INET6 && *namelen >= (int)sizeof(sockaddr_in6)) {
+            auto* sin6 = (sockaddr_in6*)name;
+            if (p.family == AF_INET6) {
+                memcpy(&sin6->sin6_addr, p.addr, 16);
+            } else {  // IPv4 destination on a dual-stack socket: v4-mapped
+                static const uint8_t prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+                memcpy(&sin6->sin6_addr, prefix, 12);
+                memcpy((uint8_t*)&sin6->sin6_addr + 12, p.addr, 4);
+            }
+            sin6->sin6_port = (USHORT)((p.port >> 8) | (p.port << 8));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return rc;
+}
+
+// ===================================================================== installation
+
 struct Hook {
     const wchar_t* module;
     const char*    name;
@@ -528,6 +478,7 @@ const Hook kHooks[] = {
     {L"ws2_32.dll", "getaddrinfo", (void*)H_getaddrinfo, (void**)&O_getaddrinfo},
     {L"ws2_32.dll", "GetAddrInfoExW", (void*)H_GetAddrInfoExW, (void**)&O_GetAddrInfoExW},
     {L"ws2_32.dll", "gethostbyname", (void*)H_gethostbyname, (void**)&O_gethostbyname},
+    {L"ws2_32.dll", "getpeername", (void*)H_getpeername, (void**)&O_getpeername},
     {L"dnsapi.dll", "DnsQuery_W", (void*)H_DnsQuery_W, (void**)&O_DnsQuery_W},
     {L"dnsapi.dll", "DnsQuery_A", (void*)H_DnsQuery_A, (void**)&O_DnsQuery_A},
     {L"dnsapi.dll", "DnsQuery_UTF8", (void*)H_DnsQuery_UTF8, (void**)&O_DnsQuery_UTF8},
@@ -541,19 +492,32 @@ void InstallFor(HMODULE module, const wchar_t* baseName)
     if (_wcsicmp(baseName, L"dnsapi.dll") == 0 && !g_DnsRecordCopyEx)
         g_DnsRecordCopyEx = (DnsRecordCopyEx_t)GetProcAddress(module, "DnsRecordCopyEx");
     int installed = 0;
-    for (const Hook& h : kHooks) {
-        if (_wcsicmp(h.module, baseName) != 0 || *h.original)
-            continue;
-        if (PatchExport(module, h.name, h.detour, h.original)) {
-            PatchImports(*h.original, h.detour);
+    for (const Hook& h : kHooks)
+        if (_wcsicmp(h.module, baseName) == 0 && WbHookExport(module, h.name, h.detour, h.original))
             ++installed;
-        }
-    }
     if (installed)
-        WbInfo(L"DNS hooks: %d resolver functions hooked in %ls", installed, baseName);
+        WbInfo(L"network hooks: %d resolver/socket functions hooked in %ls", installed, baseName);
 }
 
 }  // namespace
+
+void WbNetRememberPeer(uintptr_t sock, uint16_t family, const uint8_t* addr, uint16_t port)
+{
+    AcquireSRWLockExclusive(&g_peerLock);
+    Peer* slot = nullptr;
+    for (Peer& e : g_peers)
+        if (e.sock == sock) {
+            slot = &e;
+            break;
+        }
+    if (!slot)
+        slot = &g_peers[g_peerNext++ % _countof(g_peers)];
+    slot->sock = sock;
+    slot->family = family;
+    slot->port = port;
+    memcpy(slot->addr, addr, family == AF_INET ? 4 : 16);
+    ReleaseSRWLockExclusive(&g_peerLock);
+}
 
 bool WbFakeNameForIp(const uint8_t ip[4], wchar_t* out, size_t cch)
 {
@@ -572,11 +536,8 @@ bool WbFakeNameForIp(const uint8_t ip[4], wchar_t* out, size_t cch)
 // Called once at start-up (for modules already loaded) and from the DLL load notification.
 void WbDnsOnModule(HMODULE module, const wchar_t* baseName)
 {
-    for (const Hook& h : kHooks)
-        if (_wcsicmp(h.module, baseName) == 0) {
-            InstallFor(module, baseName);
-            return;
-        }
+    if (_wcsicmp(baseName, L"ws2_32.dll") == 0 || _wcsicmp(baseName, L"dnsapi.dll") == 0)
+        InstallFor(module, baseName);
 }
 
 void WbDnsInit()

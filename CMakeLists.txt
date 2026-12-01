@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+﻿cmake_minimum_required(VERSION 3.20)
 project(WinBox LANGUAGES CXX ASM_MASM)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -25,6 +25,14 @@ add_library(winbox_hook SHARED
     hook/runtime.cpp
     hook/isolation.cpp
     hook/dirmerge.cpp
+    hook/exports.cpp
+    hook/extras.cpp
+    hook/memory.cpp
+    hook/timewarp.cpp
+    hook/amsi.cpp
+    hook/rpc.cpp
+    hook/precall_thunk.asm
+    hook/ui.cpp
     hook/dns.cpp
     hook/monitor.cpp
     hook/monitor_thunk.asm
@@ -34,20 +42,38 @@ add_library(winbox_hook SHARED
 target_link_libraries(winbox_hook PRIVATE ntdll)
 target_link_options(winbox_hook PRIVATE /INCREMENTAL:NO)
 
-# ---- controller
+# ---- controller: parses untrusted input from the sandbox, so it gets the extra checks
 add_executable(winbox
     controller/main.cpp
     controller/session.cpp
+    controller/evidence.cpp
+    controller/rules.cpp
+    controller/report.cpp
+    controller/util.cpp
 )
-target_link_libraries(winbox PRIVATE userenv advapi32)
+target_compile_options(winbox PRIVATE /sdl /guard:cf)
+target_link_options(winbox PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT)
+target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32)
 add_dependencies(winbox winbox_hook)
 
 # ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload
 add_executable(winbox_fakenet fakenet/main.cpp)
+target_compile_options(winbox_fakenet PRIVATE /sdl /guard:cf)
+target_link_options(winbox_fakenet PRIVATE /guard:cf)
 target_link_libraries(winbox_fakenet PRIVATE ws2_32)
 add_executable(winbox_fakepayload fakenet/payload.cpp)
 add_dependencies(winbox winbox_fakenet winbox_fakepayload)
 
-# ---- test sample
+# ---- detection rules next to winbox.exe
+add_custom_target(winbox_rules ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin/rules
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/rules/default.rules ${CMAKE_BINARY_DIR}/bin/rules/default.rules
+    DEPENDS ${CMAKE_SOURCE_DIR}/rules/default.rules)
+
+# ---- tests: a benign sample that exercises every detection, an evasion-technique suite and a
+# protocol fuzzer for the controller
 add_executable(behavior_sample tests/behavior_sample.cpp)
 target_link_libraries(behavior_sample PRIVATE ws2_32)
+add_executable(evasion_tests tests/evasion_tests.cpp)
+target_link_libraries(evasion_tests PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
+add_executable(proto_fuzz tests/proto_fuzz.cpp)

@@ -1,0 +1,224 @@
+﻿# WinBox default detection rules
+#
+# Evaluated by the controller on every event, in addition to the sensor's built-in heuristics.
+# Format: see controller/rules.h. Matching is case-insensitive on the event's detail text.
+# Add your own rules here or pass another file with --rules.
+
+# ---------------------------------------------------------------- impact
+
+rule:     Shadow copies or backups deleted
+api:      NtCreateUserProcess
+contains: delete shadows | shadowcopy delete | resize shadowstorage | delete catalog | wbadmin delete | delete systemstatebackup
+severity: high
+attack:   T1490
+
+rule:     Boot recovery disabled
+api:      NtCreateUserProcess
+contains: recoveryenabled no | bootstatuspolicy ignoreallfailures
+severity: high
+attack:   T1490
+
+rule:     Ransom note written
+origin:   program
+api:      NtWriteFile
+contains: readme | decrypt | recover | restore_files | how_to | _instructions
+all:      .txt
+not:      \appdata\local\microsoft\
+severity: medium
+attack:   T1486
+
+rule:     Event logs cleared
+api:      NtCreateUserProcess
+contains: wevtutil cl | wevtutil.exe cl | clear-eventlog
+severity: high
+attack:   T1070.001
+
+# ---------------------------------------------------------------- execution (LOLBins)
+
+rule:     PowerShell with encoded or hidden command
+api:      NtCreateUserProcess
+contains: -enc | -encodedcommand | -e jab | frombase64string | -w hidden | -windowstyle hidden
+all:      powershell
+severity: high
+attack:   T1059.001,T1027
+
+rule:     PowerShell download cradle
+category: script
+contains: downloadstring | downloadfile | invoke-webrequest | iwr | net.webclient | start-bitstransfer
+severity: high
+attack:   T1105
+
+rule:     Script content invokes in-memory code
+category: script
+contains: invoke-expression | iex( | [reflection.assembly]::load | virtualalloc | createthread | add-type
+severity: high
+attack:   T1620,T1059
+
+rule:     AMSI bypass in script content
+category: script
+contains: amsiutils | amsiinitfailed | amsiscanbuffer | amsicontext
+severity: high
+attack:   T1562.001
+
+rule:     LOLBin download or execution proxy
+api:      NtCreateUserProcess
+contains: certutil -urlcache | certutil.exe -urlcache | certutil -decode | bitsadmin /transfer | mshta http | mshta.exe http | mshta vbscript | regsvr32 /i:http | regsvr32 /s /n /u /i: | rundll32 javascript | rundll32.exe javascript | msiexec /q /i http | installutil | regasm | regsvcs | odbcconf /a
+severity: high
+attack:   T1218
+
+rule:     Script host started
+api:      NtCreateUserProcess
+contains: wscript.exe | cscript.exe | mshta.exe | hh.exe
+severity: medium
+attack:   T1059.005
+
+rule:     Command shell or PowerShell started
+api:      NtCreateUserProcess
+contains: cmd.exe | powershell.exe | pwsh.exe
+severity: low
+attack:   T1059
+
+rule:     WMI process creation
+api:      NtCreateUserProcess
+contains: wmic process call create | wmic.exe process call create
+severity: high
+attack:   T1047
+
+# ---------------------------------------------------------------- persistence / privilege
+
+rule:     Scheduled task created
+api:      NtCreateUserProcess
+contains: schtasks /create | schtasks.exe /create | register-scheduledtask
+severity: high
+attack:   T1053.005
+
+rule:     Service created
+api:      NtCreateUserProcess
+contains: sc create | sc.exe create | new-service
+severity: high
+attack:   T1543.003
+
+rule:     Run key written from the command line
+api:      NtCreateUserProcess
+contains: currentversion\run
+all:      reg
+severity: high
+attack:   T1547.001
+
+rule:     Startup folder used
+origin:   program
+api:      NtCreateFile, NtSetInformationFile.Rename, NtWriteFile
+contains: \start menu\programs\startup\
+severity: high
+attack:   T1547.001
+
+rule:     UAC bypass registry hijack
+api:      NtSetValueKey, NtCreateKey
+contains: \ms-settings\shell\open\command | \mscfile\shell\open\command | \exefile\shell\open\command | \folder\shell\open\command | delegateexecute
+severity: high
+attack:   T1548.002
+
+rule:     COM hijack (per-user CLSID)
+api:      NtSetValueKey
+contains: \classes\clsid\
+all:      inprocserver32 | value=""
+severity: medium
+attack:   T1546.015
+
+rule:     Windows Defender settings changed
+api:      NtSetValueKey, NtCreateUserProcess
+contains: \windows defender\ | set-mppreference | add-mppreference | disablerealtimemonitoring | exclusionpath
+severity: high
+attack:   T1562.001
+
+rule:     Firewall changed
+api:      NtCreateUserProcess
+contains: netsh advfirewall | netsh firewall | set-netfirewallprofile
+severity: medium
+attack:   T1562.004
+
+# ---------------------------------------------------------------- credential access / collection
+
+rule:     Browser credential or cookie store accessed
+origin:   program
+api:      NtCreateFile, NtOpenFile
+contains: \login data | \cookies | \web data | \logins.json | \key4.db | \key3.db | \signons.sqlite | \local state
+not:      \winbox\
+severity: high
+attack:   T1555.003
+
+rule:     Crypto wallet accessed
+origin:   program
+api:      NtCreateFile, NtOpenFile, NtQueryAttributesFile
+contains: \wallet.dat | \electrum\ | \exodus\ | \ethereum\keystore | \metamask | nkbihfbeogaeaoehlefnkodbefgpgknn | \atomic\local storage
+severity: high
+attack:   T1005
+
+rule:     Credential files (SAM / NTDS / Credential Manager)
+origin:   program
+api:      NtCreateFile, NtOpenFile
+contains: \config\sam | \config\security | \ntds.dit | \microsoft\credentials\ | \microsoft\protect\ | \microsoft\vault\
+severity: high
+attack:   T1003
+
+rule:     Email client data accessed
+origin:   program
+api:      NtCreateFile, NtOpenFile, NtOpenKeyEx, NtOpenKey
+contains: \outlook\profiles | \thunderbird\profiles | \windows mail\
+severity: medium
+attack:   T1114.001
+
+# ---------------------------------------------------------------- discovery
+
+rule:     System discovery commands
+api:      NtCreateUserProcess
+contains: whoami | systeminfo | ipconfig /all | net user | net group | net localgroup | nltest | tasklist | quser | arp -a | netstat -
+severity: medium
+attack:   T1082,T1033
+
+rule:     Security product discovery
+origin:   program
+api:      NtOpenKeyEx, NtOpenKey, NtQueryAttributesFile, NtCreateFile
+contains: \windows defender | \kaspersky | \eset\ | \avast | \avg\ | \bitdefender | \sophos | \crowdstrike | \sentinelone | \carbon black | \symantec | \mcafee
+not:      \windows defender\platform\
+severity: low
+attack:   T1518.001
+
+rule:     Keyboard layout / language check (geofencing)
+origin:   program
+api:      NtOpenKeyEx, NtOpenKey, NtQueryValueKey
+contains: \keyboard layout\preload | \control\nls\language
+severity: low
+attack:   T1614.001
+
+# ---------------------------------------------------------------- network
+
+rule:     Pastebin / file-sharing / tunnelling host contacted
+api:      DNS.*, FakeNet.*
+contains: pastebin.com | paste.ee | hastebin | transfer.sh | anonfiles | gofile.io | mega.nz | discord.com/api/webhooks | cdn.discordapp.com | api.telegram.org | ngrok | trycloudflare.com | raw.githubusercontent.com | file.io
+severity: medium
+attack:   T1102,T1567
+
+rule:     Public IP lookup (victim reconnaissance)
+api:      DNS.*, FakeNet.*
+contains: api.ipify.org | ipinfo.io | ip-api.com | checkip.amazonaws.com | icanhazip.com | ifconfig.me | myexternalip | wtfismyip
+severity: medium
+attack:   T1016
+
+rule:     Data sent by e-mail (SMTP)
+api:      FakeNet.TCP
+contains: mail from: | rcpt to:
+severity: high
+attack:   T1048.003
+
+rule:     IRC command channel
+api:      FakeNet.TCP
+contains: nick  | join #
+severity: high
+attack:   T1071
+
+rule:     Tor / onion address
+api:      DNS.*, FakeNet.*
+contains: .onion
+severity: high
+attack:   T1090.003

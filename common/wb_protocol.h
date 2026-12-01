@@ -1,21 +1,30 @@
-// wb_protocol.h - wire protocol between the in-process sensor (winbox_hook.dll)
-// and the controller (winbox.exe). Message-mode named pipe, one struct per message.
+﻿// wb_protocol.h - wire protocol between the in-process sensor (winbox_hook.dll), the fake
+// internet (winbox_fakenet.exe) and the controller (winbox.exe).
+//
+// Transport: a message-mode named pipe whose name is random per session (WbBoot::pipe), so
+// several sessions can run side by side and the name is not a fixed sandbox fingerprint.
+//
+// Trust: everything arriving on the pipe comes from inside the AppContainer and is treated as
+// untrusted by the controller. The sender's pid is taken from the pipe (never from the message),
+// strings are force-terminated, and fakenet messages are accepted from the fakenet pid only.
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
-#define WB_PIPE_NAME        L"\\\\.\\pipe\\winbox_events"
-#define WB_PROTOCOL_VERSION 2
+#define WB_PROTOCOL_VERSION 3
 
 enum WbMsgKind : uint16_t {
-    WB_MSG_HELLO  = 1,   // sensor -> controller, first message on a connection
-    WB_MSG_CONFIG = 2,   // controller -> sensor, reply to HELLO
-    WB_MSG_EVENT  = 3,   // sensor -> controller, one observed operation
-    WB_MSG_NETREQ = 4,   // sensor -> controller (own short connection): fake endpoint for a destination
-    WB_MSG_NETREPLY = 5, // controller -> sensor
-    WB_MSG_FAKENET_HELLO = 6,  // fakenet -> controller: its listener ports
-    WB_MSG_FAKENET_CTRL  = 7,  // fakenet -> controller: this connection receives MAP messages
-    WB_MSG_FAKENET_MAP   = 8,  // controller -> fakenet: listener N now stands for destination D
-    WB_MSG_FAKENET_LOG   = 9,  // fakenet -> controller: what a simulated server saw / answered
+    WB_MSG_HELLO         = 1,   // sensor -> controller, first message on its event connection
+    WB_MSG_CONFIG        = 2,   // controller -> sensor, reply to HELLO
+    WB_MSG_EVENTS        = 3,   // sensor -> controller, one or more packed WbEvent records
+    WB_MSG_NETREQ        = 4,   // sensor -> controller (own short connection): fake endpoint for a destination
+    WB_MSG_NETREPLY      = 5,   // controller -> sensor
+    WB_MSG_FAKENET_HELLO = 6,   // fakenet -> controller: its listener ports
+    WB_MSG_FAKENET_CTRL  = 7,   // fakenet -> controller: this connection receives MAP messages
+    WB_MSG_FAKENET_MAP   = 8,   // controller -> fakenet: listener N now stands for destination D
+    WB_MSG_FAKENET_LOG   = 9,   // fakenet -> controller: what a simulated server saw / answered
+    WB_MSG_CAPTURE       = 10,  // sensor -> controller (own short connection): collect evidence from my memory
+    WB_MSG_CAPTURE_REPLY = 11,  // controller -> sensor
 };
 
 // Fake internet: listener pools of winbox_fakenet.exe.
@@ -23,7 +32,7 @@ enum WbMsgKind : uint16_t {
 enum WbFakeNetKind : uint32_t { WB_FN_TCP4 = 0, WB_FN_TCP6 = 1, WB_FN_UDP4 = 2, WB_FN_UDP6 = 3, WB_FN_KINDS = 4 };
 
 enum WbCategory : uint16_t {
-    WB_CAT_SANDBOX = 0,  // messages from the sensor itself
+    WB_CAT_SANDBOX = 0,  // messages from the sensor / controller itself
     WB_CAT_FILE    = 1,
     WB_CAT_REG     = 2,
     WB_CAT_PROC    = 3,
@@ -31,6 +40,10 @@ enum WbCategory : uint16_t {
     WB_CAT_NET     = 5,
     WB_CAT_SYS     = 6,
     WB_CAT_IMAGE   = 7,
+    WB_CAT_UI      = 8,   // keyboard, clipboard, screen, windows (win32u)
+    WB_CAT_RPC     = 9,   // RPC interfaces and COM classes
+    WB_CAT_SCRIPT  = 10,  // AMSI content (scripts, macros, in-memory .NET)
+    WB_CAT_COUNT
 };
 
 // Event flags - the "interesting" bits an analyst filters on.
@@ -45,6 +58,9 @@ enum WbEventFlags : uint32_t {
                              // writing the child's parameters) - recorded, but not an indicator
     WB_F_BLOCKED    = 0x80,  // the sandbox refused the operation (network / DNS policy)
     WB_F_TRACE      = 0x100, // log-only trace of a syscall without a dedicated decoder
+    WB_F_EVIDENCE   = 0x200, // evidence was saved for this event (memory dump, script content)
+    WB_F_SYSORIGIN  = 0x400, // the code that made the call is a Windows system DLL (e.g. amsi.dll reading
+                             // Defender settings inside AmsiInitialize), not the program's own code
 };
 
 // Config flags sent by the controller.
@@ -52,10 +68,16 @@ enum WbConfigFlags : uint32_t {
     WB_CFG_FOLLOW_CHILDREN = 0x01,
     WB_CFG_STACKWALK       = 0x02,
     WB_CFG_LOG_READS       = 0x04,
-    WB_CFG_ISOLATE_FS      = 0x08,  // copy-on-write file system redirection into the session dir
-    WB_CFG_ISOLATE_REG     = 0x10,  // copy-on-write registry redirection into a shadow key
-    WB_CFG_SYSCALL_MONITOR = 0x20,  // detect syscalls that do not come through ntdll's stubs
-    WB_CFG_TRACE_ALL       = 0x40,  // log-only hooks on every remaining Nt* syscall
+    WB_CFG_ISOLATE_FS      = 0x08,   // copy-on-write file system redirection into the session dir
+    WB_CFG_ISOLATE_REG     = 0x10,   // copy-on-write registry redirection into a shadow key
+    WB_CFG_SYSCALL_MONITOR = 0x20,   // detect syscalls that do not come through ntdll's stubs
+    WB_CFG_TRACE_ALL       = 0x40,   // log-only hooks on every remaining Nt* syscall
+    WB_CFG_DUMPS           = 0x80,   // dump suspicious executable memory (unpacking)
+    WB_CFG_AMSI            = 0x100,  // capture content scanned by AMSI
+    WB_CFG_TIMEWARP        = 0x200,  // keep clocks consistent with capped sleeps
+    WB_CFG_DNS_NX_RANDOM   = 0x400,  // random-looking names get NXDOMAIN (kill-switch / sandbox checks)
+    WB_CFG_UI              = 0x800,  // win32u hooks: keyboard, clipboard, screen capture, window probing
+    WB_CFG_RPC             = 0x1000, // RPC interface / COM class logging
 };
 
 enum WbNetPolicy : uint32_t {
@@ -69,7 +91,15 @@ enum WbDnsPolicy : uint32_t {
     WB_DNS_PASS     = 0,
     WB_DNS_SINKHOLE = 1,  // every name resolves to localhost
     WB_DNS_BLOCK    = 2,  // every lookup fails
-    WB_DNS_FAKE     = 3,  // every name resolves to a stable fake address in 198.18.0.0/15 (default)
+    WB_DNS_FAKE     = 3,  // every name resolves to a stable fake address (default)
+};
+
+enum WbCaptureKind : uint32_t {
+    WB_CAP_REGION    = 1,  // dump the allocation containing addr
+    WB_CAP_BLOB      = 2,  // save [addr, addr+size) as a file (AMSI content)
+    WB_CAP_EXIT_SCAN = 3,  // the process is exiting: scan all of its memory
+    WB_CAP_OWN_REGIONS = 4,  // addr -> uint64_t[size]: the sensor's own executable allocations
+                             // (hook trampolines, stubs), excluded from memory scans
 };
 
 #pragma pack(push, 8)
@@ -80,9 +110,24 @@ struct WbHeader {
     uint16_t version;   // WB_PROTOCOL_VERSION
 };
 
+// Bootstrap block written into a new process by the injector, next to the import descriptor
+// that makes the loader load the sensor. The sensor reads it, restores the original import
+// directory and frees the block.
+#define WB_BOOT_MAGIC 0x544F4257u  // "WBOT"
+struct WbBoot {
+    uint32_t magic;
+    uint32_t version;
+    wchar_t  pipe[64];          // full pipe path, \\.\pipe\<random>
+    uint32_t origImportRva;     // the image's own import directory, restored by the sensor
+    uint32_t origImportSize;
+    uint32_t origBoundRva;
+    uint32_t origBoundSize;
+    uint64_t blockBase;         // allocation holding this block (freed by the sensor)
+};
+
 struct WbHello {
     WbHeader h;
-    uint32_t pid;
+    uint32_t pid;       // informational; the controller uses the pipe's client pid
     uint32_t ppid;
     wchar_t  image[260];
     wchar_t  cmdline[1024];
@@ -91,13 +136,20 @@ struct WbHello {
 struct WbConfig {
     WbHeader h;
     uint32_t flags;        // WbConfigFlags
-    uint32_t sleepCapMs;   // 0 = do not cap NtDelayExecution
+    uint32_t sleepCapMs;   // 0 = do not cap sleeps / waits
     uint32_t netPolicy;    // WbNetPolicy
     uint32_t dnsPolicy;    // WbDnsPolicy
+    uint32_t fakenetPid;   // hidden from process listings
+    uint32_t reserved;
     wchar_t  sessionDir[260];  // Win32 path; files go to <dir>\fs, deletions to <dir>\deleted
     wchar_t  regRoot[300];     // NT path of the registry shadow root
+    // Drive letter -> volume device ("\Device\HarddiskVolume3"), resolved by the controller:
+    // QueryDosDevice is restricted inside an AppContainer. Empty entry = no such drive.
+    wchar_t  volumes[26][48];
 };
 
+// One observed operation. Sent with a variable size: the record ends after detail[detailLen]
+// (the terminating zero is included), see WbEventSize.
 struct WbEvent {
     WbHeader h;
     uint32_t pid;
@@ -107,13 +159,19 @@ struct WbEvent {
     int32_t  status;       // NTSTATUS returned by the call
     uint32_t flags;        // WbEventFlags
     uint16_t category;     // WbCategory
-    uint16_t reserved;
+    uint16_t detailLen;    // characters in detail, without the terminating zero
     uint32_t targetPid;    // for cross-process operations, else 0
-    uint64_t caller;       // immediate return address of the Nt* call
+    uint64_t caller;       // immediate return address of the call
     char     api[40];      // e.g. "NtCreateFile"
+    char     attack[24];   // MITRE ATT&CK technique ids, comma separated (e.g. "T1055.012")
     wchar_t  origin[96];   // first non-system frame, e.g. "app.exe+0x1a2b" or "unbacked:0x..."
     wchar_t  detail[640];  // human readable arguments
 };
+inline uint32_t WbEventSize(uint16_t detailLen)
+{
+    return (uint32_t)(offsetof(WbEvent, detail) + ((size_t)detailLen + 1) * sizeof(wchar_t));
+}
+#define WB_EVENT_MIN_SIZE ((uint32_t)offsetof(WbEvent, detail) + 2)
 
 struct WbNetRequest {
     WbHeader h;
@@ -131,6 +189,23 @@ struct WbNetReply {
     int32_t  ok;
     uint16_t port;      // fakenet listener port on loopback (host order)
     uint16_t reserved;
+};
+
+struct WbCapture {
+    WbHeader h;
+    uint32_t kind;      // WbCaptureKind
+    uint32_t reserved;
+    uint64_t addr;
+    uint64_t size;      // WB_CAP_BLOB only
+    char     reason[48];
+    wchar_t  name[128]; // WB_CAP_BLOB: content name (e.g. script path); informational
+};
+
+struct WbCaptureReply {
+    WbHeader h;
+    int32_t  ok;
+    uint32_t files;     // files written
+    wchar_t  file[260]; // first file written (relative to the session dir)
 };
 
 struct WbFakeNetHello {
@@ -160,3 +235,6 @@ struct WbFakeNetLog {
 };
 
 #pragma pack(pop)
+
+// Largest message the controller accepts (a batch of events).
+#define WB_MAX_MESSAGE (64 * 1024)

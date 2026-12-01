@@ -1,4 +1,4 @@
-// detours.cpp - one detour per hooked syscall.
+﻿// detours.cpp - one detour per hooked syscall.
 //
 // Pattern: call the original first (with no guard held, so APCs delivered during the call are
 // still observed), then take the guard and log. Calls whose arguments we change, or that may
@@ -48,15 +48,20 @@ const wchar_t* DispStr(ULONG d)
     return d < _countof(k) ? k[d] : L"?";
 }
 
+typedef NTSTATUS(NTAPI* NtCompareObjects_t)(HANDLE, HANDLE);
+NtCompareObjects_t g_compareObjects = nullptr;  // Windows 10+, resolved at install time
+
 // Returns true if h refers to a process other than ours; *pid receives its id (0 if unknown).
+// A handle without query rights has no readable pid: NtCompareObjects still tells whether it
+// is our own process, so such handles are not misreported as cross-process.
 bool IsRemoteProcess(HANDLE h, DWORD* pid)
 {
-    if (h == kCurrentProcess || h == nullptr) {
+    if (h == kCurrentProcess || h == nullptr || (g_compareObjects && g_compareObjects(h, kCurrentProcess) == 0)) {
         *pid = GetCurrentProcessId();
         return false;
     }
     *pid = GetProcessId(h);
-    return *pid != GetCurrentProcessId();  // unknown (0) counts as remote
+    return *pid != GetCurrentProcessId();  // unknown (0) and not ourselves: remote
 }
 
 bool IsRemoteThread(HANDLE h, DWORD* pid)
@@ -116,8 +121,53 @@ bool MarkRemote(WbEv& ev, DWORD pid, const wchar_t* tag)
         ev.Add(L" (CreateProcess internals)");
         return true;
     }
-    ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, tag);
+    ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, tag, "T1055");
     return false;
+}
+
+// What was being patched in an image: names the well-known defence bypasses.
+void ClassifyCodePatch(WbEv& ev, const void* addr, const WbModInfo& mi)
+{
+    const uintptr_t a = (uintptr_t)addr;
+    auto inFn = [&](HMODULE m, const char* fn) {
+        const uintptr_t f = m ? (uintptr_t)GetProcAddress(m, fn) : 0;
+        return f && a + 0x1000 > f && a < f + 0x1000;  // the page holding the function
+    };
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (_wcsicmp(mi.name, L"amsi.dll") == 0)
+        ev.Flag(WB_F_SUSPICIOUS, L"AMSI bypass: amsi.dll code patched", "T1562.001");
+    else if (inFn(ntdll, "EtwEventWrite") || inFn(ntdll, "EtwEventWriteFull") || inFn(ntdll, "NtTraceEvent") ||
+             inFn(ntdll, "EtwEventWriteTransfer"))
+        ev.Flag(WB_F_SUSPICIOUS, L"ETW patching: event tracing disabled", "T1562.006");
+    else if (_wcsicmp(mi.name, L"ntdll.dll") == 0 || _wcsicmp(mi.name, L"win32u.dll") == 0)
+        ev.Flag(WB_F_SUSPICIOUS, L"system call stubs made writable (unhooking?)", "T1562.001");
+    else if (_wcsicmp(mi.name, L"wldp.dll") == 0)
+        ev.Flag(WB_F_SUSPICIOUS, L"WLDP patching (code-integrity / script policy bypass)", "T1562.001");
+    else if (_wcsicmp(mi.name, L"clr.dll") == 0 || _wcsicmp(mi.name, L"coreclr.dll") == 0)
+        ev.Flag(WB_F_SUSPICIOUS, L".NET runtime patched (AMSI / ETW bypass for managed code?)", "T1562.001");
+    else
+        ev.Flag(WB_F_SUSPICIOUS, L"code patch", "T1574");
+}
+
+// Unlinks one process from a SYSTEM_PROCESS_INFORMATION list (UniqueProcessId at +0x50 on x64).
+void HideProcess(PVOID info, ULONG length, DWORD pid)
+{
+    __try {
+        BYTE* prev = nullptr;
+        BYTE* cur = (BYTE*)info;
+        for (int guard = 0; guard < 100000; ++guard) {
+            const ULONG next = *(ULONG*)cur;
+            if ((DWORD)*(ULONG_PTR*)(cur + 0x50) == pid && prev) {
+                *(ULONG*)prev = next ? *(ULONG*)prev + next : 0;
+                return;
+            }
+            if (!next || (size_t)(cur - (BYTE*)info) + next >= length)
+                return;
+            prev = cur;
+            cur += next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 void AddFileName(WbEv& ev, HANDLE h)
@@ -168,15 +218,51 @@ bool TakePendingChild(DWORD tid, PendingChild* out)
     return found;
 }
 
+// ---- processes created with NtCreateProcessEx: injected when their first thread is created ----
+PendingChild  g_legacy[16];
+volatile LONG g_legacyCount = 0;
+
+void AddLegacyChild(DWORD pid, HANDLE process)
+{
+    HANDLE dup = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return;
+    AcquireSRWLockExclusive(&g_childLock);
+    if (g_legacyCount < (LONG)_countof(g_legacy))
+        g_legacy[g_legacyCount++] = {0, pid, dup};
+    else
+        CloseHandle(dup), dup = nullptr;
+    ReleaseSRWLockExclusive(&g_childLock);
+}
+
+bool TakeLegacyChild(DWORD pid, PendingChild* out)
+{
+    bool found = false;
+    AcquireSRWLockExclusive(&g_childLock);
+    for (LONG i = 0; i < g_legacyCount; ++i)
+        if (g_legacy[i].pid == pid) {
+            *out = g_legacy[i];
+            g_legacy[i] = g_legacy[--g_legacyCount];
+            found = true;
+            break;
+        }
+    ReleaseSRWLockExclusive(&g_childLock);
+    return found;
+}
+
 void InjectChild(HANDLE process, DWORD pid)
 {
     if (!WbIsX64Process(process)) {
         WbInfo(L"child pid=%lu is not x64 - not followed", pid);
         return;
     }
-    DWORD err = WbInjectDll(process, g_selfPath, 15000);
+    static DWORD startRva = 0;
+    if (!startRva)
+        startRva = (DWORD)((uintptr_t)GetProcAddress(g_self, "WbStartRemote") - (uintptr_t)g_self);
+    const wchar_t* method = L"?";
+    DWORD err = WbInjectSensor(process, g_selfPath, g_pipeName, startRva, 15000, &method);
     if (err != ERROR_SUCCESS)
-        WbInfo(L"injection into child pid=%lu failed, error=%lu", pid, err);
+        WbInfo(L"injection into child pid=%lu failed (%ls), error=%lu", pid, method, err);
 }
 
 }  // namespace
@@ -202,9 +288,22 @@ static bool NeedsDeniedFallback(NTSTATUS st, const WbRedirect& r, ACCESS_MASK ac
            (options & FILE_DIRECTORY_FILE) && !(access & writes) && disp == FILE_OPEN;
 }
 
+// Soft delete: files inside the sandbox are never really deleted by the program - they are
+// hidden behind a deletion marker and their content stays in the session as evidence (droppers
+// that delete their payloads after use, ransomware deleting originals, ...). Directories hold
+// no content and are deleted for real.
+static bool SoftDeleteApplies(bool redirected, HANDLE h)
+{
+    if (!redirected || !WbFsActive())
+        return false;
+    BY_HANDLE_FILE_INFORMATION fi;
+    return !h || !GetFileInformationByHandle(h, &fi) || !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 // Logs an open of a file or key and records the handle under the name the program used.
 static void LogOpen(const char* api, uint16_t cat, NTSTATUS st, void* ret, PHANDLE ph, ACCESS_MASK access,
-                    POBJECT_ATTRIBUTES oa, ULONG disp, ULONG opts, PULONG keyDisposition, const WbRedirect& r)
+                    POBJECT_ATTRIBUTES oa, ULONG disp, ULONG opts, PULONG keyDisposition, const WbRedirect& r,
+                    uint32_t extraFlags = 0)
 {
     wchar_t path[600];
     if (r.redirect || r.notFound)
@@ -213,7 +312,7 @@ static void LogOpen(const char* api, uint16_t cat, NTSTATUS st, void* ret, PHAND
         WbFormatObjectPath(oa, path, _countof(path));
     HANDLE h = nullptr;
     if (NT_SUCCESS(st) && WbSafeRead(ph, h) && h)
-        WbHandleSet(h, path, (r.redirect && !r.toReal) ? WB_H_REDIRECTED : 0);
+        WbHandleSet(h, path, ((r.redirect && !r.toReal) ? WB_H_REDIRECTED : 0) | extraFlags);
 
     WbEv ev;
     ev.Begin(api, cat, st, ret);
@@ -227,7 +326,7 @@ static void LogOpen(const char* api, uint16_t cat, NTSTATUS st, void* ret, PHAND
     if (NT_SUCCESS(st) && keyDisposition && WbSafeRead(keyDisposition, kd))
         ev.Add(kd == REG_CREATED_NEW_KEY ? L" (created)" : L" (existing)");
     if (LooksLikeVmCheck(path))
-        ev.Flag(WB_F_SUSPICIOUS, L"vm-artifact");
+        ev.Flag(WB_F_SUSPICIOUS, L"vm-artifact", "T1497.001");
     if (const wchar_t* tag = RedirectTag(r, access))
         ev.Flag(WB_F_MODIFIED, tag);
     ev.Send();
@@ -242,10 +341,13 @@ WB_HOOK(NTSTATUS, NtCreateFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, 
     r.access = DesiredAccess;
     if (g && WbFsActive())
         WbFsPrepare(ObjectAttributes, DesiredAccess, CreateDisposition, CreateOptions, &r);
+    // delete-on-close of a sandbox file becomes a soft delete when the handle is closed
+    const bool softDoc = r.redirect && !r.toReal && (CreateOptions & FILE_DELETE_ON_CLOSE) && !(CreateOptions & FILE_DIRECTORY_FILE);
+    const ULONG options = softDoc ? (CreateOptions & ~FILE_DELETE_ON_CLOSE) : CreateOptions;
     NTSTATUS st = r.notFound ? STATUS_OBJECT_NAME_NOT_FOUND
                              : O_NtCreateFile(FileHandle, r.access, r.redirect ? &r.oa : ObjectAttributes, IoStatusBlock,
                                               AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
-                                              CreateOptions, EaBuffer, EaLength);
+                                              options, EaBuffer, EaLength);
     WbRedirect fallback;
     const WbRedirect* used = &r;
     if (g && NeedsDeniedFallback(st, r, DesiredAccess, CreateOptions, CreateDisposition) &&
@@ -256,10 +358,10 @@ WB_HOOK(NTSTATUS, NtCreateFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, 
             st = st2, used = &fallback;
     }
     if (g) {
-        if (used->redirect && !used->toReal && NT_SUCCESS(st) && (CreateOptions & FILE_DELETE_ON_CLOSE))
+        if (used->redirect && !used->toReal && NT_SUCCESS(st) && (CreateOptions & FILE_DELETE_ON_CLOSE) && !softDoc)
             WbFsMarkDeleted(used->virt);
         LogOpen("NtCreateFile", WB_CAT_FILE, st, RET_ADDR, FileHandle, DesiredAccess, ObjectAttributes,
-                CreateDisposition, CreateOptions, nullptr, *used);
+                CreateDisposition, CreateOptions, nullptr, *used, softDoc ? WB_H_DELETE_ON_CLOSE : 0);
     }
     return st;
 }
@@ -272,9 +374,11 @@ WB_HOOK(NTSTATUS, NtOpenFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, PO
     r.access = DesiredAccess;
     if (g && WbFsActive())
         WbFsPrepare(ObjectAttributes, DesiredAccess, FILE_OPEN, OpenOptions, &r);
+    const bool softDoc = r.redirect && !r.toReal && (OpenOptions & FILE_DELETE_ON_CLOSE) && !(OpenOptions & FILE_DIRECTORY_FILE);
+    const ULONG options = softDoc ? (OpenOptions & ~FILE_DELETE_ON_CLOSE) : OpenOptions;
     NTSTATUS st = r.notFound ? STATUS_OBJECT_NAME_NOT_FOUND
                              : O_NtOpenFile(FileHandle, r.access, r.redirect ? &r.oa : ObjectAttributes, IoStatusBlock,
-                                            ShareAccess, OpenOptions);
+                                            ShareAccess, options);
     WbRedirect fallback;
     const WbRedirect* used = &r;
     if (g && NeedsDeniedFallback(st, r, DesiredAccess, OpenOptions, FILE_OPEN) &&
@@ -284,10 +388,10 @@ WB_HOOK(NTSTATUS, NtOpenFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, PO
             st = st2, used = &fallback;
     }
     if (g) {
-        if (used->redirect && !used->toReal && NT_SUCCESS(st) && (OpenOptions & FILE_DELETE_ON_CLOSE))
+        if (used->redirect && !used->toReal && NT_SUCCESS(st) && (OpenOptions & FILE_DELETE_ON_CLOSE) && !softDoc)
             WbFsMarkDeleted(used->virt);
         LogOpen("NtOpenFile", WB_CAT_FILE, st, RET_ADDR, FileHandle, DesiredAccess, ObjectAttributes, ~0u,
-                OpenOptions, nullptr, *used);
+                OpenOptions, nullptr, *used, softDoc ? WB_H_DELETE_ON_CLOSE : 0);
     }
     return st;
 }
@@ -310,7 +414,7 @@ static NTSTATUS QueryAttributes(const char* api, NTSTATUS(NTAPI* original)(POBJE
         ev.Begin(api, WB_CAT_FILE, st, ret);
         ev.AddStr(path);
         if (LooksLikeVmCheck(path))
-            ev.Flag(WB_F_SUSPICIOUS, L"vm-artifact");
+            ev.Flag(WB_F_SUSPICIOUS, L"vm-artifact", "T1497.001");
         if (const wchar_t* tag = RedirectTag(r, 0))
             ev.Flag(WB_F_MODIFIED, tag);
         ev.Send();
@@ -363,9 +467,11 @@ WB_HOOK(NTSTATUS, NtWriteFile, (HANDLE FileHandle, HANDLE Event, PVOID ApcRoutin
         ev.AddHex(Buffer, Length, 16);
         USHORT magic = 0;
         if (Length >= 2 && WbSafeRead((const USHORT*)Buffer, magic) && magic == IMAGE_DOS_SIGNATURE)
-            ev.Flag(WB_F_SUSPICIOUS, L"PE file written");
+            ev.Flag(WB_F_SUSPICIOUS, L"PE file written", "T1105");
         if (hflags & WB_H_REDIRECTED)
             ev.Flag(WB_F_MODIFIED, L"sandboxed");
+        if (hflags & WB_H_IMAGE_SECTION)
+            ev.Flag(WB_F_SUSPICIOUS, L"file changed after an image section was created from it (process herpaderping?)", "T1055");
         ev.Send();
     }
     return st;
@@ -377,7 +483,12 @@ WB_HOOK(NTSTATUS, NtDeleteFile, (POBJECT_ATTRIBUTES ObjectAttributes))
     WbRedirect r;
     if (g && WbFsActive())
         WbFsPrepare(ObjectAttributes, DELETE, FILE_OPEN, 0, &r);
-    NTSTATUS st = r.notFound ? STATUS_OBJECT_NAME_NOT_FOUND : O_NtDeleteFile(r.redirect ? &r.oa : ObjectAttributes);
+    const bool soft = g && r.redirect && !r.toReal && SoftDeleteApplies(true, nullptr) &&
+                      !(GetFileAttributesW(r.target) != INVALID_FILE_ATTRIBUTES &&
+                        (GetFileAttributesW(r.target) & FILE_ATTRIBUTE_DIRECTORY));
+    NTSTATUS st = r.notFound ? STATUS_OBJECT_NAME_NOT_FOUND
+                  : soft     ? WB_STATUS_SUCCESS
+                             : O_NtDeleteFile(r.redirect ? &r.oa : ObjectAttributes);
     if (g) {
         if (r.redirect && !r.toReal && NT_SUCCESS(st))
             WbFsMarkDeleted(r.virt);
@@ -462,7 +573,25 @@ WB_HOOK(NTSTATUS, NtSetInformationFile, (HANDLE FileHandle, PIO_STATUS_BLOCK IoS
         }
     }
 
-    NTSTATUS st = O_NtSetInformationFile(FileHandle, IoStatusBlock, useInfo, useLen, c);
+    // soft delete of a sandbox file: report success, keep the content, hide it with a marker
+    bool softDelete = false;
+    if (dispo) {
+        BOOLEAN del = FALSE;
+        ULONG dflags = 0;
+        if (c == WB_FileDispositionInformation)
+            WbSafeRead((const BOOLEAN*)info, del);
+        else if (WbSafeRead((const ULONG*)info, dflags))
+            del = (dflags & 1) != 0;
+        softDelete = del && SoftDeleteApplies(redirected, FileHandle);
+    }
+    NTSTATUS st;
+    if (softDelete) {
+        st = WB_STATUS_SUCCESS;
+        IO_STATUS_BLOCK iosb{};
+        WbSafeCopy(IoStatusBlock, &iosb, sizeof(iosb));
+    } else {
+        st = O_NtSetInformationFile(FileHandle, IoStatusBlock, useInfo, useLen, c);
+    }
 
     WbEv ev;
     if (rename) {
@@ -482,7 +611,7 @@ WB_HOOK(NTSTATUS, NtSetInformationFile, (HANDLE FileHandle, PIO_STATUS_BLOCK IoS
             return st;  // attribute-only changes are noise
         ev.Begin("NtSetInformationFile.Basic", WB_CAT_FILE, st, RET_ADDR);
         ev.AddStr(source);
-        ev.Flag(WB_F_SUSPICIOUS, L"timestamps changed");
+        ev.Flag(WB_F_SUSPICIOUS, L"timestamps changed", "T1070.006");
     } else {
         BOOLEAN del = FALSE;
         ULONG flags = 0;
@@ -494,8 +623,14 @@ WB_HOOK(NTSTATUS, NtSetInformationFile, (HANDLE FileHandle, PIO_STATUS_BLOCK IoS
             return st;
         if (NT_SUCCESS(st) && redirected)
             WbFsMarkDeleted(source);
+        if (softDelete)  // remembered for the ghosting check in NtCreateSection
+            WbHandleSet(FileHandle, source, hflags | WB_H_SOFT_DELETED);
         ev.Begin("NtSetInformationFile.Delete", WB_CAT_FILE, st, RET_ADDR);
         ev.AddStr(source);
+        if (softDelete)
+            ev.Add(L" [content preserved]");
+        if (WbContainsI(source, g_selfImage))
+            ev.Flag(WB_F_SUSPICIOUS, L"deletes its own executable", "T1070.004");
     }
     if (redirected)
         ev.Flag(WB_F_MODIFIED, L"sandboxed");
@@ -556,7 +691,7 @@ static void AddKeyValue(WbEv& ev, HANDLE key, PUNICODE_STRING valueName)
     ev.AddUS(valueName);
     ev.Add(L"\"");
     if (LooksLikePersistence(path))
-        ev.Flag(WB_F_SUSPICIOUS, L"persistence key");
+        ev.Flag(WB_F_SUSPICIOUS, L"persistence key", "T1547");
 }
 
 WB_HOOK(NTSTATUS, NtSetValueKey, (HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG TitleIndex, ULONG Type, PVOID Data, ULONG DataSize))
@@ -613,7 +748,7 @@ WB_HOOK(NTSTATUS, NtQueryValueKey, (HANDLE KeyHandle, PUNICODE_STRING ValueName,
         ev.AddUS(ValueName);
         ev.Add(L"\"");
         if (LooksLikeVmCheck(path))
-            ev.Flag(WB_F_SUSPICIOUS, L"vm-artifact");
+            ev.Flag(WB_F_SUSPICIOUS, L"vm-artifact", "T1497.001");
         ev.Send();
     }
     return st;
@@ -758,7 +893,7 @@ WB_HOOK(NTSTATUS, NtCreateUserProcess, (PHANDLE ProcessHandle, PHANDLE ThreadHan
     }
     ev.Add(L" child=%lu", pid);
     if (imageSandboxed)
-        ev.Flag(WB_F_MODIFIED | WB_F_SUSPICIOUS, L"runs a file dropped in the sandbox");
+        ev.Flag(WB_F_MODIFIED | WB_F_SUSPICIOUS, L"runs a file dropped in the sandbox", "T1204.002");
     if (callerSuspended)
         ev.Add(L" suspended");
     ev.Send();
@@ -822,7 +957,7 @@ WB_HOOK(NTSTATUS, NtOpenProcess, (PHANDLE ProcessHandle, ACCESS_MASK DesiredAcce
         if ((DesiredAccess & injectRights) == injectRights || (DesiredAccess & (PROCESS_ALL_ACCESS | MAXIMUM_ALLOWED)) == PROCESS_ALL_ACCESS)
             ev.Add(L" [inject-capable]");
         if (WbContainsI(ev.e.detail, L"(lsass.exe)") && (DesiredAccess & PROCESS_VM_READ))
-            ev.Flag(WB_F_SUSPICIOUS, L"credential access: lsass");
+            ev.Flag(WB_F_SUSPICIOUS, L"credential access: lsass", "T1003.001");
         ev.Send();
     }
     return st;
@@ -830,12 +965,17 @@ WB_HOOK(NTSTATUS, NtOpenProcess, (PHANDLE ProcessHandle, ACCESS_MASK DesiredAcce
 
 WB_HOOK(NTSTATUS, NtTerminateProcess, (HANDLE ProcessHandle, NTSTATUS ExitStatus))
 {
-    // NULL handle = "terminate all other threads" step of ExitProcess; not interesting.
-    if (ProcessHandle) {
-        WbGuard g;
-        if (g) {
-            DWORD pid = 0;
-            bool remote = IsRemoteProcess(ProcessHandle, &pid);
+    WbGuard g;
+    if (g) {
+        DWORD pid = 0;
+        const bool remote = ProcessHandle && IsRemoteProcess(ProcessHandle, &pid);
+        if (!remote) {
+            // Our own process is ending. NtTerminateProcess(NULL) (the first step of ExitProcess)
+            // kills every other thread, the event sender included: scan memory and flush now.
+            WbExitScan();
+            WbIpcDrain(ProcessHandle == nullptr || ProcessHandle == kCurrentProcess);
+        }
+        if (ProcessHandle) {  // NULL handle = "terminate all other threads" step; not logged
             WbEv ev;
             ev.Begin("NtTerminateProcess", WB_CAT_PROC, 0, RET_ADDR);
             ev.e.flags |= WB_F_PRECALL;
@@ -848,6 +988,8 @@ WB_HOOK(NTSTATUS, NtTerminateProcess, (HANDLE ProcessHandle, NTSTATUS ExitStatus
                 ev.Add(L" (self)");
             }
             ev.Send();
+            if (!remote)
+                WbIpcDrain(true);
         }
     }
     return O_NtTerminateProcess(ProcessHandle, ExitStatus);
@@ -857,9 +999,28 @@ WB_HOOK(NTSTATUS, NtCreateThreadEx, (PHANDLE ThreadHandle, ACCESS_MASK DesiredAc
                                      HANDLE ProcessHandle, PVOID StartRoutine, PVOID Argument, ULONG CreateFlags,
                                      SIZE_T ZeroBits, SIZE_T StackSize, SIZE_T MaximumStackSize, PVOID AttributeList))
 {
-    NTSTATUS st = O_NtCreateThreadEx(ThreadHandle, DesiredAccess, ObjectAttributes, ProcessHandle, StartRoutine,
-                                     Argument, CreateFlags, ZeroBits, StackSize, MaximumStackSize, AttributeList);
+    // First thread of a process made with NtCreateProcessEx (ghosting / doppelganging /
+    // herpaderping): create it suspended, inject the sensor, then let it go.
     WbGuard g;
+    PendingChild legacy{};
+    DWORD legacyPid = 0;
+    bool isLegacy = false;
+    if (g && g_legacyCount && ProcessHandle && ProcessHandle != kCurrentProcess) {
+        legacyPid = GetProcessId(ProcessHandle);
+        isLegacy = legacyPid && TakeLegacyChild(legacyPid, &legacy);
+    }
+    const ULONG flags = isLegacy ? (CreateFlags | WB_THREAD_CREATE_FLAGS_CREATE_SUSPENDED) : CreateFlags;
+    NTSTATUS st = O_NtCreateThreadEx(ThreadHandle, DesiredAccess, ObjectAttributes, ProcessHandle, StartRoutine,
+                                     Argument, flags, ZeroBits, StackSize, MaximumStackSize, AttributeList);
+    if (isLegacy) {
+        HANDLE th = nullptr;
+        if (NT_SUCCESS(st) && WbSafeRead(ThreadHandle, th) && th) {
+            InjectChild(legacy.process, legacyPid);
+            if (!(CreateFlags & WB_THREAD_CREATE_FLAGS_CREATE_SUSPENDED))
+                ResumeThread(th);
+        }
+        CloseHandle(legacy.process);
+    }
     if (g) {
         DWORD pid = 0;
         bool remote = IsRemoteProcess(ProcessHandle, &pid);
@@ -869,13 +1030,20 @@ WB_HOOK(NTSTATUS, NtCreateThreadEx, (PHANDLE ThreadHandle, ACCESS_MASK DesiredAc
         ev.Add(L"start=0x%p arg=0x%p flags=0x%X", StartRoutine, Argument, CreateFlags);
         if (remote) {
             ev.AddProcess(pid);
-            ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"remote thread");
+            if (isLegacy)
+                ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"first thread of a process built from a section", "T1055.013");
+            else
+                ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"remote thread", "T1055");
         } else {
             WbModInfo mi;
-            if (WbLookupAddress(StartRoutine, &mi))
+            if (WbLookupAddress(StartRoutine, &mi)) {
                 ev.Add(L" (%ls+0x%llx)", mi.name, (unsigned long long)((uintptr_t)StartRoutine - mi.base));
-            else
-                ev.Flag(WB_F_EXEC | WB_F_SUSPICIOUS, L"thread starts in private memory");
+            } else {
+                ev.Flag(WB_F_EXEC | WB_F_SUSPICIOUS, L"thread starts in private memory", "T1620");
+                wchar_t file[260];
+                if (NT_SUCCESS(st) && WbDumpRegion(StartRoutine, "thread start in private memory", file, _countof(file)))
+                    ev.Flag(WB_F_EVIDENCE, file);
+            }
         }
         ev.Send();
     }
@@ -895,11 +1063,15 @@ WB_HOOK(NTSTATUS, NtQueueApcThread, (HANDLE ThreadHandle, PVOID ApcRoutine, PVOI
         ev.Add(L"routine=0x%p arg=0x%p", ApcRoutine, Arg1);
         if (remote) {
             ev.AddProcess(pid);
-            ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"APC injection");
+            ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"APC injection", "T1055.004");
         } else {
             WbModInfo mi;
-            if (!WbLookupAddress(ApcRoutine, &mi))
-                ev.Flag(WB_F_EXEC | WB_F_SUSPICIOUS, L"APC to private memory");
+            if (!WbLookupAddress(ApcRoutine, &mi)) {
+                ev.Flag(WB_F_EXEC | WB_F_SUSPICIOUS, L"APC to private memory", "T1055.004");
+                wchar_t file[260];
+                if (NT_SUCCESS(st) && WbDumpRegion(ApcRoutine, "APC routine in private memory", file, _countof(file)))
+                    ev.Flag(WB_F_EVIDENCE, file);
+            }
         }
         ev.Send();
     }
@@ -924,10 +1096,10 @@ WB_HOOK(NTSTATUS, NtSetContextThread, (HANDLE ThreadHandle, PCONTEXT Context))
         ev.Add(L"flags=0x%X rip=0x%llx rcx=0x%llx", flags, rip, rcx);
         if (remote) {
             ev.AddProcess(pid);
-            ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"thread hijack");
+            ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"thread hijack", "T1055.003");
         }
         if ((flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS)
-            ev.Flag(WB_F_SUSPICIOUS, L"debug registers modified");
+            ev.Flag(WB_F_SUSPICIOUS, L"debug registers modified", "T1622");
         ev.Send();
     }
     return st;
@@ -942,7 +1114,7 @@ WB_HOOK(NTSTATUS, NtSetInformationThread, (HANDLE ThreadHandle, ULONG ThreadInfo
             WbEv ev;
             ev.Begin("NtSetInformationThread", WB_CAT_SYS, st, RET_ADDR);
             ev.Add(L"ThreadHideFromDebugger");
-            ev.Flag(WB_F_SUSPICIOUS, L"anti-debug");
+            ev.Flag(WB_F_SUSPICIOUS, L"anti-debug", "T1622");
             ev.Send();
         }
     }
@@ -973,8 +1145,15 @@ WB_HOOK(NTSTATUS, NtAllocateVirtualMemory, (HANDLE ProcessHandle, PVOID* BaseAdd
         ev.Add(L"base=0x%p size=0x%zx type=0x%X prot=%ls", base, size, AllocationType, ProtStr(Protect));
         if (IsExec(Protect))
             ev.e.flags |= WB_F_EXEC;
-        if ((Protect & 0xFF) == PAGE_EXECUTE_READWRITE)
-            ev.Flag(WB_F_SUSPICIOUS, L"RWX");
+        if (!remote && ev.systemOrigin) {
+            // JIT compilers (.NET, script engines) inside Windows DLLs: normal. Remember the
+            // region so memory scans do not dump JIT heaps as unpacked code.
+            ev.e.flags |= WB_F_TRACE;
+            if (NT_SUCCESS(st) && base)
+                WbOwnRegion(base);
+        } else if ((Protect & 0xFF) == PAGE_EXECUTE_READWRITE) {
+            ev.Flag(WB_F_SUSPICIOUS, L"RWX", "T1620");
+        }
         if (remote)
             MarkRemote(ev, pid, L"cross-process allocation");
         ev.Send();
@@ -1000,8 +1179,14 @@ WB_HOOK(NTSTATUS, NtProtectVirtualMemory, (HANDLE ProcessHandle, PVOID* BaseAddr
     const bool backed = !remote && WbLookupAddress(requested, &mi);
     // Code being made writable inside an image = in-memory patching (AMSI/ETW bypass, unhooking).
     const bool codePatch = backed && NT_SUCCESS(st) && IsExec(oldProt) && IsWritable(NewProtect);
-    const bool privExec = !remote && !backed && IsExec(NewProtect);
-    if (!remote && !codePatch && !privExec)
+    // GetProcAddress returns our export stub for hooked exports: making it writable is the
+    // program patching (what it believes is) the original function
+    const char* stubName = nullptr;
+    const wchar_t* stubModule = nullptr;
+    const bool onStub = !remote && !backed && WbExportStubAt(requested, &stubName, &stubModule);
+    const bool stubPatch = onStub && IsWritable(NewProtect);
+    const bool privExec = !remote && !backed && !onStub && IsExec(NewProtect);  // (restoring a stub page is not)
+    if (!remote && !codePatch && !privExec && !stubPatch)
         return st;
 
     SIZE_T size = 0;
@@ -1016,10 +1201,34 @@ WB_HOOK(NTSTATUS, NtProtectVirtualMemory, (HANDLE ProcessHandle, PVOID* BaseAddr
         MarkRemote(ev, pid, L"cross-process protect");
     } else if (codePatch) {
         ev.Add(L" in=%ls", mi.name);
-        ev.Flag(WB_F_SUSPICIOUS, L"code patch");
+        // Runtimes and system DLLs patch their own code all the time (the .NET JIT rewrites
+        // its stubs, the loader applies fixups): only the program doing it is an attack. A
+        // bypass made from a script goes through JIT-compiled (unbacked) code, so it still counts.
+        if (ev.systemOrigin) {
+            ev.Add(L" [code changed by system code]"), ev.e.flags |= WB_F_TRACE;
+            WbOwnRegion((const void*)mi.base);  // exit scan: this image patches itself
+        } else
+            ClassifyCodePatch(ev, requested, mi);
+    } else if (stubPatch) {
+        ev.Add(L" in=%ls!%hs", stubModule, stubName);
+        if (_wcsicmp(stubModule, L"amsi.dll") == 0)
+            ev.Flag(WB_F_SUSPICIOUS, L"AMSI bypass: AmsiScanBuffer/AmsiScanString patched", "T1562.001");
+        else
+            ev.Flag(WB_F_SUSPICIOUS, L"patches a monitored API (unhooking / defence bypass)", "T1562.001");
+    } else if (ev.systemOrigin) {
+        ev.Add(L" in=private [JIT / system code]");
+        ev.e.flags |= WB_F_TRACE;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery(requested, &mbi, sizeof(mbi)))
+            WbOwnRegion(mbi.AllocationBase);
     } else {
         ev.Add(L" in=private");
-        ev.Flag(WB_F_SUSPICIOUS, L"private memory made executable");
+        ev.Flag(WB_F_SUSPICIOUS, L"private memory made executable", "T1620");
+    }
+    if (!remote && privExec && NT_SUCCESS(st) && !ev.systemOrigin) {
+        wchar_t file[260];
+        if (WbDumpRegion(requested, "private memory made executable", file, _countof(file)))
+            ev.Flag(WB_F_EVIDENCE, file);
     }
     ev.Send();
     return st;
@@ -1041,11 +1250,18 @@ WB_HOOK(NTSTATUS, NtWriteVirtualMemory, (HANDLE ProcessHandle, PVOID BaseAddress
         ev.AddHex(Buffer, Size, 16);
         USHORT magic = 0;
         if (Size >= 2 && WbSafeRead((const USHORT*)Buffer, magic) && magic == IMAGE_DOS_SIGNATURE)
-            ev.Flag(WB_F_SUSPICIOUS, L"PE image written");
+            ev.Flag(WB_F_SUSPICIOUS, L"PE image written", "T1055");
         if (remote) {
             MarkRemote(ev, pid, L"cross-process write");
         } else {
             AddRegion(ev, BaseAddress);
+            // WriteProcessMemory(GetCurrentProcess(), ...) into image code: patching without
+            // VirtualProtect (the kernel makes the page writable for the call)
+            MEMORY_BASIC_INFORMATION mbi;
+            WbModInfo mi;
+            if (NT_SUCCESS(st) && VirtualQuery(BaseAddress, &mbi, sizeof(mbi)) && mbi.Type == MEM_IMAGE &&
+                IsExec(mbi.Protect) && WbLookupAddress(BaseAddress, &mi) && !ev.systemOrigin)
+                ClassifyCodePatch(ev, BaseAddress, mi);
         }
         ev.Send();
     }
@@ -1068,7 +1284,12 @@ WB_HOOK(NTSTATUS, NtReadVirtualMemory, (HANDLE ProcessHandle, PVOID BaseAddress,
             ev.Add(L"addr=0x%p size=0x%zx", BaseAddress, Size);
             ev.AddProcess(pid);
             if (WbContainsI(ev.e.detail, L"(lsass.exe)"))
-                ev.Flag(WB_F_SUSPICIOUS, L"credential access: lsass memory");
+                ev.Flag(WB_F_SUSPICIOUS, L"credential access: lsass memory", "T1003.001");
+            // ntdll is mapped at the same address in every process: reading it from another
+            // (typically freshly created, suspended) process yields an unhooked copy
+            WbModInfo mi;
+            if (WbLookupAddress(BaseAddress, &mi) && _wcsicmp(mi.name, L"ntdll.dll") == 0 && Size >= 0x1000)
+                ev.Flag(WB_F_SUSPICIOUS, L"copies ntdll from another process (unhooking)", "T1562.001");
             ev.Send();
         }
     }
@@ -1120,7 +1341,7 @@ WB_HOOK(NTSTATUS, NtUnmapViewOfSection, (HANDLE ProcessHandle, PVOID BaseAddress
             ev.e.targetPid = pid;
             ev.Add(L"base=0x%p", BaseAddress);
             ev.AddProcess(pid);
-            ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"process hollowing");
+            ev.Flag(WB_F_REMOTE | WB_F_SUSPICIOUS, L"process hollowing", "T1055.012");
             ev.Send();
         }
     }
@@ -1135,40 +1356,147 @@ WB_HOOK(NTSTATUS, NtDelayExecution, (BOOLEAN Alertable, PLARGE_INTEGER DelayInte
     const bool relative = WbSafeRead(DelayInterval, iv) && iv.QuadPart < 0;
     const LONGLONG ms = relative ? -iv.QuadPart / 10000 : -1;
 
-    PLARGE_INTEGER use = DelayInterval;
-    LARGE_INTEGER capped;
-    const bool cap = g_active && g_cfg.sleepCapMs && relative && ms > (LONGLONG)g_cfg.sleepCapMs;
-    if (cap) {
-        capped.QuadPart = -(LONGLONG)g_cfg.sleepCapMs * 10000;
-        use = &capped;
-    }
-    if (ms >= 500 || cap) {
-        WbGuard g;  // released before the wait so APCs run with logging enabled
+    LARGE_INTEGER capped{};
+    LONGLONG requested = 0;
+    bool cap = false;
+    {
+        WbGuard g;  // released before the wait so APCs run with logging enabled; the sensor's
+                    // own threads (guard already held) are never capped
         if (g) {
-            WbEv ev;
-            ev.Begin("NtDelayExecution", WB_CAT_SYS, 0, RET_ADDR);
-            ev.e.flags |= WB_F_PRECALL;
-            ev.Add(L"%lld ms alertable=%d", ms, (int)Alertable);
-            if (cap)
-                ev.Add(L" -> capped to %lu ms", g_cfg.sleepCapMs), ev.e.flags |= WB_F_MODIFIED;
-            if (ms >= 60000)
-                ev.Flag(WB_F_SUSPICIOUS, L"long sleep (sandbox evasion?)");
-            ev.Send();
+            cap = WbTimeCap(DelayInterval, &capped, &requested, 0);
+            if (ms >= 500 || cap) {
+                WbEv ev;
+                ev.Begin("NtDelayExecution", WB_CAT_SYS, 0, RET_ADDR);
+                ev.e.flags |= WB_F_PRECALL;
+                ev.Add(L"%lld ms alertable=%d", ms, (int)Alertable);
+                if (cap)
+                    ev.Add(L" -> capped to %lu ms (clocks advanced)", g_cfg.sleepCapMs), ev.e.flags |= WB_F_MODIFIED;
+                if (ms >= 60000 && !ev.systemOrigin && !ev.viaLibrary)  // system code (thread pools, ...) waits long legitimately
+                    ev.Flag(WB_F_SUSPICIOUS, L"long sleep (sandbox evasion?)", "T1497.003");
+                ev.Send();
+            }
         }
     }
-    return O_NtDelayExecution(Alertable, use);
+    const LONGLONG start = cap ? WbTimeVirtualNow() : 0;
+    const NTSTATUS st = O_NtDelayExecution(Alertable, cap ? &capped : DelayInterval);
+    if (cap && st == WB_STATUS_SUCCESS)  // not when an APC / alert cut the sleep short
+        WbTimeAdvance(start, requested);
+    return st;
+}
+
+// Long timeouts on waits and timers are the other way to "sleep" past a sandbox.
+static NTSTATUS CappedWait(const char* api, PLARGE_INTEGER timeout, void* ret,
+                           NTSTATUS (*call)(PLARGE_INTEGER, void*), void* ctx)
+{
+    LARGE_INTEGER capped{};
+    LONGLONG requested = 0;
+    bool cap = false;
+    {
+        WbGuard g;
+        if (g) {
+            cap = WbTimeCap(timeout, &capped, &requested, 5000);
+            if (cap) {
+                WbEv ev;
+                ev.Begin(api, WB_CAT_SYS, 0, ret);
+                ev.e.flags |= WB_F_PRECALL | WB_F_MODIFIED;
+                ev.Add(L"timeout %lld ms -> capped to %lu ms (clocks advanced)", requested / 10000, g_cfg.sleepCapMs);
+                if (requested / 10000 >= 60000 && !ev.systemOrigin && !ev.viaLibrary)
+                    ev.Flag(WB_F_SUSPICIOUS, L"long wait (sandbox evasion?)", "T1497.003");
+                ev.Send();
+            }
+        }
+    }
+    const LONGLONG start = cap ? WbTimeVirtualNow() : 0;
+    const NTSTATUS st = call(cap ? &capped : timeout, ctx);
+    if (cap && st == (NTSTATUS)0x102 /*STATUS_TIMEOUT*/)
+        WbTimeAdvance(start, requested);
+    return st;
+}
+
+WB_HOOK(NTSTATUS, NtWaitForSingleObject, (HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout))
+{
+    if (!Timeout || !g_cfg.sleepCapMs)
+        return O_NtWaitForSingleObject(Handle, Alertable, Timeout);
+    struct Ctx { HANDLE h; BOOLEAN a; } ctx{Handle, Alertable};
+    return CappedWait("NtWaitForSingleObject", Timeout, RET_ADDR,
+                      [](PLARGE_INTEGER t, void* p) { auto* c = (Ctx*)p; return O_NtWaitForSingleObject(c->h, c->a, t); }, &ctx);
+}
+
+WB_HOOK(NTSTATUS, NtWaitForMultipleObjects, (ULONG Count, PHANDLE Handles, ULONG WaitType, BOOLEAN Alertable, PLARGE_INTEGER Timeout))
+{
+    if (!Timeout || !g_cfg.sleepCapMs)
+        return O_NtWaitForMultipleObjects(Count, Handles, WaitType, Alertable, Timeout);
+    struct Ctx { ULONG n; PHANDLE h; ULONG type; BOOLEAN a; } ctx{Count, Handles, WaitType, Alertable};
+    return CappedWait("NtWaitForMultipleObjects", Timeout, RET_ADDR,
+                      [](PLARGE_INTEGER t, void* p) {
+                          auto* c = (Ctx*)p;
+                          return O_NtWaitForMultipleObjects(c->n, c->h, c->type, c->a, t);
+                      }, &ctx);
+}
+
+WB_HOOK(NTSTATUS, NtSignalAndWaitForSingleObject, (HANDLE Signal, HANDLE Wait, BOOLEAN Alertable, PLARGE_INTEGER Timeout))
+{
+    if (!Timeout || !g_cfg.sleepCapMs)
+        return O_NtSignalAndWaitForSingleObject(Signal, Wait, Alertable, Timeout);
+    struct Ctx { HANDLE s, w; BOOLEAN a; } ctx{Signal, Wait, Alertable};
+    return CappedWait("NtSignalAndWaitForSingleObject", Timeout, RET_ADDR,
+                      [](PLARGE_INTEGER t, void* p) {
+                          auto* c = (Ctx*)p;
+                          return O_NtSignalAndWaitForSingleObject(c->s, c->w, c->a, t);
+                      }, &ctx);
+}
+
+// Waitable / thread-pool timers: shorten long relative due times. The clock is advanced right
+// away to where it will be when the timer fires (minus the cap).
+static bool CapDueTime(const char* api, PLARGE_INTEGER due, LARGE_INTEGER* out, void* ret)
+{
+    if (!g_cfg.sleepCapMs)
+        return false;
+    WbGuard g;
+    LONGLONG requested = 0;
+    if (!g || !WbTimeCap(due, out, &requested, 5000))
+        return false;
+    WbTimeAdvance(WbTimeVirtualNow(), requested - (LONGLONG)g_cfg.sleepCapMs * 10000);
+    WbEv ev;
+    ev.Begin(api, WB_CAT_SYS, 0, ret);
+    ev.e.flags |= WB_F_PRECALL | WB_F_MODIFIED;
+    ev.Add(L"due in %lld ms -> capped to %lu ms (clocks advanced)", requested / 10000, g_cfg.sleepCapMs);
+    if (requested / 10000 >= 60000 && !ev.systemOrigin && !ev.viaLibrary)
+        ev.Flag(WB_F_SUSPICIOUS, L"long timer (sandbox evasion?)", "T1497.003");
+    ev.Send();
+    return true;
+}
+
+WB_HOOK(NTSTATUS, NtSetTimer, (HANDLE Timer, PLARGE_INTEGER DueTime, PVOID Apc, PVOID Ctx, BOOLEAN Resume, LONG Period, PBOOLEAN Previous))
+{
+    LARGE_INTEGER capped;
+    const bool cap = CapDueTime("NtSetTimer", DueTime, &capped, RET_ADDR);
+    return O_NtSetTimer(Timer, cap ? &capped : DueTime, Apc, Ctx, Resume, Period, Previous);
+}
+
+WB_HOOK(NTSTATUS, NtSetTimer2, (HANDLE Timer, PLARGE_INTEGER DueTime, PLARGE_INTEGER Period, PVOID Parameters))
+{
+    LARGE_INTEGER capped;
+    const bool cap = CapDueTime("NtSetTimer2", DueTime, &capped, RET_ADDR);
+    return O_NtSetTimer2(Timer, cap ? &capped : DueTime, Period, Parameters);
 }
 
 WB_HOOK(NTSTATUS, NtQuerySystemInformation, (ULONG SystemInformationClass, PVOID SystemInformation, ULONG Length, PULONG ReturnLength))
 {
     NTSTATUS st = O_NtQuerySystemInformation(SystemInformationClass, SystemInformation, Length, ReturnLength);
+    const ULONG c = SystemInformationClass;
+    // Process lists: the fake internet runs in the same container, hide it (a process called
+    // winbox_fakenet.exe next to the sample would give the sandbox away).
+    if (NT_SUCCESS(st) && g_cfg.fakenetPid && (c == WB_SystemProcessInformation || c == 57 /*Extended*/ || c == 148 /*Full*/))
+        HideProcess(SystemInformation, Length, g_cfg.fakenetPid);
     const wchar_t* what = nullptr;
     const wchar_t* tag = nullptr;
-    switch (SystemInformationClass) {
-    case WB_SystemProcessInformation:        what = L"SystemProcessInformation"; break;
-    case WB_SystemModuleInformation:         what = L"SystemModuleInformation"; tag = L"driver enumeration"; break;
-    case WB_SystemKernelDebuggerInformation: what = L"SystemKernelDebuggerInformation"; tag = L"anti-debug"; break;
-    case WB_SystemFirmwareTableInformation:  what = L"SystemFirmwareTableInformation"; tag = L"vm-check (firmware tables)"; break;
+    const char* attack = nullptr;
+    switch (c) {
+    case WB_SystemProcessInformation:        what = L"SystemProcessInformation"; attack = "T1057"; break;
+    case WB_SystemModuleInformation:         what = L"SystemModuleInformation"; tag = L"driver enumeration"; attack = "T1082"; break;
+    case WB_SystemKernelDebuggerInformation: what = L"SystemKernelDebuggerInformation"; tag = L"anti-debug"; attack = "T1622"; break;
+    case WB_SystemFirmwareTableInformation:  what = L"SystemFirmwareTableInformation"; tag = L"vm-check (firmware tables)"; attack = "T1497.001"; break;
     case WB_SystemCodeIntegrityInformation:  what = L"SystemCodeIntegrityInformation"; break;  // queried by Wldp in every process
     default: return st;
     }
@@ -1178,7 +1506,9 @@ WB_HOOK(NTSTATUS, NtQuerySystemInformation, (ULONG SystemInformationClass, PVOID
         ev.Begin("NtQuerySystemInformation", WB_CAT_SYS, st, RET_ADDR);
         ev.AddStr(what);
         if (tag)
-            ev.Flag(WB_F_SUSPICIOUS, tag);
+            ev.Flag(WB_F_SUSPICIOUS, tag, attack);
+        else if (attack)
+            ev.Attack(attack);
         ev.Send();
     }
     return st;
@@ -1204,7 +1534,7 @@ WB_HOOK(NTSTATUS, NtQueryInformationProcess, (HANDLE ProcessHandle, ULONG Proces
         ev.e.targetPid = pid;
         ev.Add(L"class=%lu", c);
         if (antiDebug)
-            ev.Flag(WB_F_SUSPICIOUS, L"anti-debug");
+            ev.Flag(WB_F_SUSPICIOUS, L"anti-debug", "T1622");
         if (remote) {
             ev.AddProcess(pid);
             ev.Flag(WB_F_REMOTE, L"remote PEB lookup");
@@ -1232,7 +1562,7 @@ WB_HOOK(NTSTATUS, NtSetInformationProcess, (HANDLE ProcessHandle, ULONG ProcessI
         ev.Add(L"ProcessInstrumentationCallback");
         if (remote)
             ev.AddProcess(pid);
-        ev.Flag(WB_F_SUSPICIOUS | WB_F_MODIFIED, L"anti-monitoring: instrumentation callback replaced (ignored)");
+        ev.Flag(WB_F_SUSPICIOUS | WB_F_MODIFIED, L"anti-monitoring: instrumentation callback replaced (ignored)", "T1562.001");
         ev.Send();
         return WB_STATUS_SUCCESS;
     }
@@ -1254,7 +1584,7 @@ WB_HOOK(NTSTATUS, NtSetInformationProcess, (HANDLE ProcessHandle, ULONG ProcessI
         if (c == 29)
             ev.Flag(WB_F_SUSPICIOUS, L"marks process critical (BSOD on kill)");
         else if (c == 52)
-            ev.Flag(WB_F_SUSPICIOUS, L"mitigation policy change (e.g. blocking non-Microsoft DLLs)");
+            ev.Flag(WB_F_SUSPICIOUS, L"mitigation policy change (e.g. blocking non-Microsoft DLLs)", "T1562.001");
         ev.Send();
     }
     return st;
@@ -1268,7 +1598,7 @@ WB_HOOK(NTSTATUS, NtLoadDriver, (PUNICODE_STRING DriverServiceName))
         WbEv ev;
         ev.Begin("NtLoadDriver", WB_CAT_SYS, st, RET_ADDR);
         ev.AddUS(DriverServiceName);
-        ev.Flag(WB_F_SUSPICIOUS, L"driver load");
+        ev.Flag(WB_F_SUSPICIOUS, L"driver load", "T1014");
         ev.Send();
     }
     return st;
@@ -1489,6 +1819,8 @@ WB_HOOK(NTSTATUS, NtDeviceIoControlFile, (HANDLE FileHandle, HANDLE Event, PVOID
             const USHORT proto = sendTo ? 17 : (g ? SocketProtocol(FileHandle) : 6);
             simulated = d.parsed && g && RedirectToFakeNet(d, proto, host, _countof(host));
             blocked = !simulated;
+            if (simulated && connect)  // d.addr / d.port still hold the original destination
+                WbNetRememberPeer((uintptr_t)FileHandle, d.family, d.addr, d.port);
         } else if (g_cfg.netPolicy != WB_NET_ALLOW) {
             blocked = g_cfg.netPolicy == WB_NET_NONE || !d.parsed || !d.loopback;
         }
@@ -1556,6 +1888,199 @@ WB_HOOK(NTSTATUS, NtDeviceIoControlFile, (HANDLE FileHandle, HANDLE Event, PVOID
     return st;
 }
 
+// ======================================================================= sections & legacy process creation
+
+static volatile LONG g_transactions = 0;  // TxF transactions created by this process
+
+WB_HOOK(NTSTATUS, NtCreateTransaction, (PHANDLE Handle, ACCESS_MASK Access, POBJECT_ATTRIBUTES Oa, LPGUID Uow, HANDLE Tm,
+                                        ULONG Options, ULONG Isolation, ULONG IsolationFlags, PLARGE_INTEGER Timeout,
+                                        PUNICODE_STRING Description))
+{
+    NTSTATUS st = O_NtCreateTransaction(Handle, Access, Oa, Uow, Tm, Options, Isolation, IsolationFlags, Timeout, Description);
+    WbGuard g;
+    if (g) {
+        if (NT_SUCCESS(st))
+            InterlockedIncrement(&g_transactions);
+        WbEv ev;
+        ev.Begin("NtCreateTransaction", WB_CAT_FILE, st, RET_ADDR);
+        ev.Add(L"TxF transaction");
+        ev.Flag(WB_F_SUSPICIOUS, L"transacted file system use (process doppelganging?)", "T1055.013");
+        ev.Send();
+    }
+    return st;
+}
+
+WB_HOOK(NTSTATUS, NtCreateSection, (PHANDLE SectionHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
+                                    PLARGE_INTEGER MaximumSize, ULONG SectionPageProtection, ULONG AllocationAttributes,
+                                    HANDLE FileHandle))
+{
+    NTSTATUS st = O_NtCreateSection(SectionHandle, DesiredAccess, ObjectAttributes, MaximumSize, SectionPageProtection,
+                                    AllocationAttributes, FileHandle);
+    if (!FileHandle)
+        return st;  // pagefile-backed sections: shared memory, not interesting here
+    WbGuard g;
+    if (!g)
+        return st;
+    const bool image = (AllocationAttributes & 0x1000000 /*SEC_IMAGE*/) != 0;
+    wchar_t file[600] = L"";
+    uint32_t hflags = 0;
+    if (!WbHandleGet(FileHandle, file, _countof(file), &hflags))
+        WbResolveHandle(FileHandle, file, _countof(file));
+    const wchar_t* base = WbBaseName(file);
+    const bool ntdll = _wcsicmp(base, L"ntdll.dll") == 0;
+
+    // file state: delete pending (ghosting); the soft-delete flag stands in for the real state
+    bool deletePending = (hflags & WB_H_SOFT_DELETED) != 0;
+    if (!deletePending) {
+        typedef NTSTATUS(NTAPI * Nqif_t)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+        static Nqif_t nqif = (Nqif_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile");
+        IO_STATUS_BLOCK io{};
+        BYTE std[24] = {};  // FILE_STANDARD_INFORMATION: ... DeletePending at +20
+        if (nqif && NT_SUCCESS(nqif(FileHandle, &io, std, sizeof(std), 5)))
+            deletePending = std[20] != 0;
+    }
+    if (image && NT_SUCCESS(st))
+        WbHandleSet(FileHandle, file, hflags | WB_H_IMAGE_SECTION);
+
+    WbEv ev;
+    ev.Begin("NtCreateSection", WB_CAT_MEM, st, RET_ADDR);
+    ev.AddStr(file);
+    ev.Add(L" %ls prot=%ls", image ? L"SEC_IMAGE" : L"data", ProtStr(SectionPageProtection));
+    if (ntdll)
+        ev.Flag(WB_F_SUSPICIOUS, L"maps a fresh copy of ntdll from disk (unhooking)", "T1562.001");
+    if (image && deletePending)
+        ev.Flag(WB_F_SUSPICIOUS, L"image section from a file pending deletion (process ghosting)", "T1055.013");
+    else if (image && g_transactions)
+        ev.Flag(WB_F_SUSPICIOUS, L"image section while a TxF transaction exists (process doppelganging)", "T1055.013");
+    else if (image && (hflags & WB_H_REDIRECTED) && WbInCreateProcess() == false && !(ev.e.flags & WB_F_SUSPICIOUS))
+        ev.Add(L" [image from a file written in the sandbox]");
+    if (!(ev.e.flags & WB_F_SUSPICIOUS))
+        ev.e.flags |= WB_F_TRACE;  // the loader does this for every DLL: keep it out of the default view
+    ev.Send();
+    return st;
+}
+
+WB_HOOK(NTSTATUS, NtOpenSection, (PHANDLE SectionHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes))
+{
+    NTSTATUS st = O_NtOpenSection(SectionHandle, DesiredAccess, ObjectAttributes);
+    WbGuard g;
+    if (g) {
+        wchar_t name[300];
+        WbFormatObjectPath(ObjectAttributes, name, _countof(name));
+        WbEv ev;
+        ev.Begin("NtOpenSection", WB_CAT_MEM, st, RET_ADDR);
+        ev.AddStr(name);
+        // the loader never opens KnownDlls\ntdll.dll (ntdll is mapped by the kernel)
+        if (WbContainsI(name, L"\\KnownDlls\\ntdll.dll") || WbContainsI(name, L"\\KnownDlls\\win32u.dll"))
+            ev.Flag(WB_F_SUSPICIOUS, L"opens a clean system DLL from KnownDlls (unhooking)", "T1562.001");
+        else
+            ev.e.flags |= WB_F_TRACE;
+        ev.Send();
+    }
+    return st;
+}
+
+WB_HOOK(NTSTATUS, NtCreateProcessEx, (PHANDLE ProcessHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
+                                      HANDLE ParentProcess, ULONG Flags, HANDLE SectionHandle, HANDLE DebugPort,
+                                      HANDLE TokenHandle, ULONG Reserved))
+{
+    NTSTATUS st = O_NtCreateProcessEx(ProcessHandle, DesiredAccess, ObjectAttributes, ParentProcess, Flags, SectionHandle,
+                                      DebugPort, TokenHandle, Reserved);
+    WbGuard g;
+    if (g) {
+        HANDLE hp = nullptr;
+        DWORD pid = 0;
+        if (NT_SUCCESS(st) && WbSafeRead(ProcessHandle, hp) && hp)
+            pid = GetProcessId(hp);
+        wchar_t section[300] = L"";
+        if (SectionHandle)
+            WbResolveHandle(SectionHandle, section, _countof(section));
+        WbEv ev;
+        ev.Begin("NtCreateProcessEx", WB_CAT_PROC, st, RET_ADDR);
+        ev.e.targetPid = pid;
+        ev.Add(L"child=%lu section=%ls flags=0x%X", pid, section[0] ? section : L"?", Flags);
+        // Normal programs use CreateProcess (NtCreateUserProcess). Building a process from a
+        // section by hand is how ghosting, doppelganging and herpaderping start their payload.
+        ev.Flag(WB_F_SUSPICIOUS, L"process created from a section (ghosting / doppelganging / herpaderping)", "T1055.013");
+        ev.Send();
+        if (pid && (g_cfg.flags & WB_CFG_FOLLOW_CHILDREN))
+            AddLegacyChild(pid, hp);
+    }
+    return st;
+}
+
+// ======================================================================= names of sandboxed handles
+//
+// A handle opened through the copy-on-write file system refers to a file in the session
+// folder. Programs that ask a handle for its name (GetFinalPathNameByHandle, GetModuleFileName
+// of a mapped image, ...) are told the path they opened, not the sandbox path.
+
+WB_HOOK(NTSTATUS, NtQueryInformationFile, (HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation,
+                                           ULONG Length, ULONG FileInformationClass))
+{
+    NTSTATUS st = O_NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    const ULONG c = FileInformationClass;
+    if (!NT_SUCCESS(st) || (c != 9 /*Name*/ && c != 48 /*NormalizedName*/ && c != 18 /*All*/))
+        return st;
+    WbGuard g;
+    wchar_t virt[600];
+    uint32_t hflags = 0;
+    if (!g || !WbHandleGet(FileHandle, virt, _countof(virt), &hflags) || !(hflags & WB_H_REDIRECTED))
+        return st;
+    // FILE_NAME_INFORMATION { ULONG FileNameLength; WCHAR FileName[]; } - path without the volume
+    const wchar_t* rel = virt;
+    if (wcsncmp(rel, L"\\??\\", 4) == 0 && rel[5] == L':')
+        rel += 6;
+    const ULONG offset = c == 18 ? 96 : 0;  // FILE_ALL_INFORMATION: NameInformation is the last member
+    const ULONG bytes = (ULONG)(wcslen(rel) * sizeof(wchar_t));
+    if (Length < offset + 4 + bytes)
+        return st;
+    BYTE* p = (BYTE*)FileInformation + offset;
+    const ULONG_PTR info = offset + 4 + bytes;
+    if (WbSafeCopy(p, &bytes, 4) && WbSafeCopy(p + 4, rel, bytes))
+        WbSafeCopy(&IoStatusBlock->Information, &info, sizeof(info));
+    return st;
+}
+
+WB_HOOK(NTSTATUS, NtQueryObject, (HANDLE Handle, ULONG ObjectInformationClass, PVOID ObjectInformation, ULONG Length,
+                                  PULONG ReturnLength))
+{
+    NTSTATUS st = O_NtQueryObject(Handle, ObjectInformationClass, ObjectInformation, Length, ReturnLength);
+    if (!NT_SUCCESS(st) || ObjectInformationClass != 1 /*ObjectNameInformation*/ || !ObjectInformation)
+        return st;
+    WbGuard g;
+    wchar_t virt[600], device[700], sandbox[700];
+    uint32_t hflags = 0;
+    if (!g || !WbHandleGet(Handle, virt, _countof(virt), &hflags) || !(hflags & WB_H_REDIRECTED) ||
+        !WbFsTranslate(virt, sandbox, _countof(sandbox)) || wcsncmp(virt, L"\\??\\", 4) != 0 || virt[5] != L':')
+        return st;
+    // The real name is "<volume device><sandbox path without drive>". When the program's drive
+    // is the session's drive, the volume device is simply the prefix in front of that path - no
+    // volume table needed (QueryDosDevice may be restricted inside an AppContainer).
+    {
+        wchar_t real[700];
+        if (!WbSafeCopyUS((PCUNICODE_STRING)ObjectInformation, real, _countof(real)))
+            return st;
+        const wchar_t* sbRel = sandbox + 6;  // "\??\C:" stripped
+        const size_t realLen = wcslen(real), relLen = wcslen(sbRel);
+        if (towupper(virt[4]) == towupper(sandbox[4]) && realLen > relLen && _wcsicmp(real + realLen - relLen, sbRel) == 0) {
+            const size_t prefix = realLen - relLen;
+            _snwprintf_s(device, _TRUNCATE, L"%.*ls%ls", (int)prefix, real, virt + 6);
+        } else if (!WbFsVirtualDevicePath(virt, device, _countof(device))) {
+            return st;
+        }
+    }
+    const size_t bytes = wcslen(device) * sizeof(wchar_t);
+    if (Length < sizeof(UNICODE_STRING) + bytes + sizeof(wchar_t))
+        return st;
+    auto* buf = (wchar_t*)((BYTE*)ObjectInformation + sizeof(UNICODE_STRING));
+    UNICODE_STRING us{(USHORT)bytes, (USHORT)(bytes + sizeof(wchar_t)), buf};
+    const ULONG total = (ULONG)(sizeof(UNICODE_STRING) + bytes + sizeof(wchar_t));
+    if (WbSafeCopy(buf, device, bytes + sizeof(wchar_t)) && WbSafeCopy(ObjectInformation, &us, sizeof(us)) && ReturnLength)
+        WbSafeCopy(ReturnLength, &total, sizeof(total));
+    return st;
+}
+
 // ======================================================================= handle bookkeeping
 
 WB_HOOK(NTSTATUS, NtQueryDirectoryFile, (HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
@@ -1598,14 +2123,33 @@ WB_HOOK(NTSTATUS, NtQueryDirectoryFileEx, (HANDLE FileHandle, HANDLE Event, PVOI
 
 WB_HOOK(NTSTATUS, NtClose, (HANDLE Handle))
 {
+    wchar_t softDelete[600];
+    softDelete[0] = 0;
     {
         // Only the program's own closes: the merge engine closes its handles under its lock.
         WbGuard g;
-        if (g)
+        if (g) {
             WbFsDirectoryClosed(Handle);
+            uint32_t hflags = 0;
+            if (WbHandleGet(Handle, softDelete, _countof(softDelete), &hflags) && !(hflags & WB_H_DELETE_ON_CLOSE))
+                softDelete[0] = 0;
+        }
     }
     WbHandleDel(Handle);  // before closing: afterwards the value may be reused by another thread
-    return O_NtClose(Handle);
+    const NTSTATUS st = O_NtClose(Handle);
+    if (softDelete[0]) {
+        WbGuard g;
+        if (g) {
+            WbFsMarkDeleted(softDelete);
+            WbEv ev;
+            ev.Begin("NtClose.DeleteOnClose", WB_CAT_FILE, st, RET_ADDR);
+            ev.AddStr(softDelete);
+            ev.Add(L" [content preserved]");
+            ev.Flag(WB_F_MODIFIED, L"sandboxed");
+            ev.Send();
+        }
+    }
+    return st;
 }
 
 // ======================================================================= installation
@@ -1629,10 +2173,36 @@ int WbInstallDetours(wchar_t* failed, size_t cch)
         DEF(NtReadVirtualMemory), DEF(NtMapViewOfSection), DEF(NtUnmapViewOfSection),
         DEF(NtDelayExecution), DEF(NtQuerySystemInformation), DEF(NtQueryInformationProcess), DEF(NtLoadDriver), DEF(NtSetInformationProcess),
         DEF(NtCreateMutant), DEF(NtOpenMutant), DEF(NtDeviceIoControlFile), DEF(NtQueryDirectoryFile), DEF(NtQueryDirectoryFileEx), DEF(NtClose),
+        DEF(NtCreateTransaction), DEF(NtCreateSection), DEF(NtOpenSection), DEF(NtCreateProcessEx),
+        DEF(NtQueryInformationFile), DEF(NtQueryObject),
+    };
+    // Waits and timers are hot paths: hooked only when sleeps are being capped.
+    const Def timing[] = {
+        DEF(NtWaitForSingleObject), DEF(NtWaitForMultipleObjects), DEF(NtSignalAndWaitForSingleObject),
+        DEF(NtSetTimer), DEF(NtSetTimer2),
     };
 #undef DEF
+    g_compareObjects = (NtCompareObjects_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCompareObjects");
     failed[0] = 0;
-    for (const Def& d : defs) {
+    // Troubleshooting aid: WINBOX_SKIP_HOOKS=NtFoo,NtBar leaves those syscalls unhooked (for
+    // finding which hook an incompatible program trips over).
+    wchar_t skip[512] = L"";
+    GetEnvironmentVariableW(L"WINBOX_SKIP_HOOKS", skip, _countof(skip));
+    auto skipped = [&](const char* name) {
+        if (!skip[0])
+            return false;
+        wchar_t w[64];
+        size_t conv = 0;
+        mbstowcs_s(&conv, w, name, _TRUNCATE);
+        const size_t n = wcslen(w);
+        for (const wchar_t* p = skip; (p = wcsstr(p, w)) != nullptr; p += n)
+            if ((p == skip || p[-1] == L',') && (p[n] == 0 || p[n] == L','))
+                return true;
+        return false;
+    };
+    auto prepare = [&](const Def& d) {
+        if (skipped(d.name))
+            return;
         if (!WbHookPrepare(d.name, d.detour, d.original)) {
             wcsncat_s(failed, cch, L" ", _TRUNCATE);
             wchar_t wide[64];
@@ -1640,7 +2210,12 @@ int WbInstallDetours(wchar_t* failed, size_t cch)
             mbstowcs_s(&conv, wide, d.name, _TRUNCATE);
             wcsncat_s(failed, cch, wide, _TRUNCATE);
         }
-    }
+    };
+    for (const Def& d : defs)
+        prepare(d);
+    if (g_cfg.sleepCapMs)
+        for (const Def& d : timing)
+            prepare(d);
     // Dedicated detours first, so the generic pass skips their stubs.
     if (g_cfg.flags & WB_CFG_TRACE_ALL)
         WbPrepareGenericHooks();

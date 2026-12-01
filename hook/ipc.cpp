@@ -1,22 +1,168 @@
-// ipc.cpp - named-pipe client and event builder.
+﻿// ipc.cpp - named-pipe client, event queue and event builder.
+//
+// Events are variable-length (WbEventSize) and normally go through an in-process queue that a
+// sender thread packs into WB_MSG_EVENTS batches: detours never wait for the controller. The
+// queue falls back to a synchronous write when
+//   * the sender thread is not running yet (process initialisation runs under the loader lock;
+//     new threads only start once it is released, so waiting for the sender there would hang),
+//   * the queue is full (no event is ever dropped), or
+//   * the process is exiting (NtTerminateProcess(NULL) kills the sender thread).
 #include "sensor.h"
 #include <wchar.h>
 #include <stdarg.h>
 #include <stdio.h>
 
+wchar_t g_pipeName[64] = L"";
+
 static HANDLE        g_pipe = INVALID_HANDLE_VALUE;
 static volatile LONG g_pipeDead = 0;
 static volatile LONG64 g_seq = 0;
 
+// ---------------------------------------------------------------- queue
+namespace {
+
+constexpr ULONG kSlots = 2048;
+struct Slot {
+    uint32_t size;
+    BYTE     data[sizeof(WbEvent)];
+};
+Slot*         g_slots = nullptr;
+ULONG         g_head = 0, g_tail = 0;   // guarded by g_qLock; head = next to send, tail = next free
+SRWLOCK       g_qLock = SRWLOCK_INIT;
+SRWLOCK       g_writeLock = SRWLOCK_INIT;  // keeps batch writes and synchronous writes apart
+HANDLE        g_qEvent = nullptr;
+volatile LONG g_senderRunning = 0;
+
+void RawWrite(const void* msg, DWORD size)
+{
+    if (g_pipeDead || g_pipe == INVALID_HANDLE_VALUE)
+        return;
+    // Our own WriteFile reaches the NtWriteFile detour; raise the depth so it is not logged.
+    const bool tls = WbTlsReady();
+    if (tls)
+        WbEnterForce();
+    DWORD written = 0;
+    AcquireSRWLockExclusive(&g_writeLock);
+    if (!WriteFile(g_pipe, msg, size, &written, nullptr))
+        InterlockedExchange(&g_pipeDead, 1);  // controller went away: stay silent from now on
+    ReleaseSRWLockExclusive(&g_writeLock);
+    if (tls)
+        WbLeave();
+}
+
+// Packs queued events into one message. Returns bytes in buf (0 = queue empty).
+DWORD PackBatch(BYTE* buf, DWORD cap)
+{
+    DWORD used = sizeof(WbHeader);
+    AcquireSRWLockExclusive(&g_qLock);
+    while (g_head != g_tail) {
+        Slot& s = g_slots[g_head % kSlots];
+        if (used + s.size > cap)
+            break;
+        memcpy(buf + used, s.data, s.size);
+        used += s.size;
+        ++g_head;
+    }
+    ReleaseSRWLockExclusive(&g_qLock);
+    if (used == sizeof(WbHeader))
+        return 0;
+    auto* h = (WbHeader*)buf;
+    h->size = used;
+    h->kind = WB_MSG_EVENTS;
+    h->version = WB_PROTOCOL_VERSION;
+    return used;
+}
+
+BYTE* g_batch = nullptr;  // sender thread's buffer
+
+DWORD WINAPI Sender(LPVOID)
+{
+    WbEnterForce();  // the sender's own syscalls are never logged
+    InterlockedExchange(&g_senderRunning, 1);
+    for (;;) {
+        WaitForSingleObject(g_qEvent, 50);
+        while (DWORD n = PackBatch(g_batch, WB_MAX_MESSAGE))
+            RawWrite(g_batch, n);
+        if (g_pipeDead)
+            break;
+    }
+    InterlockedExchange(&g_senderRunning, 0);
+    return 0;
+}
+
+void SendEvent(const WbEvent& e)
+{
+    const uint32_t size = e.h.size;
+    // batch layout: header + records; a single record is sent as a batch of one
+    if (g_slots && g_senderRunning) {
+        bool queued = false;
+        AcquireSRWLockExclusive(&g_qLock);
+        if (g_tail - g_head < kSlots) {
+            Slot& s = g_slots[g_tail % kSlots];
+            s.size = size;
+            memcpy(s.data, &e, size);
+            ++g_tail;
+            queued = true;
+        }
+        ReleaseSRWLockExclusive(&g_qLock);
+        if (queued) {
+            if (((g_tail - g_head) & 63) == 0)
+                SetEvent(g_qEvent);
+            return;
+        }
+    }
+    // synchronous: [header][event]
+    struct {
+        WbHeader h;
+        BYTE     ev[sizeof(WbEvent)];
+    } msg;
+    msg.h = {(uint32_t)sizeof(WbHeader) + size, WB_MSG_EVENTS, WB_PROTOCOL_VERSION};
+    memcpy(msg.ev, &e, size);
+    RawWrite(&msg, msg.h.size);
+}
+
+}  // namespace
+
+void WbIpcStartSender()
+{
+    g_slots = (Slot*)VirtualAlloc(nullptr, sizeof(Slot) * kSlots, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_batch = (BYTE*)VirtualAlloc(nullptr, WB_MAX_MESSAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_qEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_slots || !g_batch || !g_qEvent)
+        return;
+    if (HANDLE t = CreateThread(nullptr, 0, Sender, nullptr, 0, nullptr))
+        CloseHandle(t);
+}
+
+// Sends everything still queued from the calling thread and switches to synchronous writes
+// (the sender thread is about to be killed).
+void WbIpcDrain(bool final)
+{
+    if (final)
+        InterlockedExchange(&g_senderRunning, 0);
+    if (!g_slots)
+        return;
+    struct Buf {
+        BYTE b[WB_MAX_MESSAGE];
+    };
+    static Buf* local = nullptr;  // allocated once, outside the heap
+    if (!local)
+        local = (Buf*)VirtualAlloc(nullptr, sizeof(Buf), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!local)
+        return;
+    while (DWORD n = PackBatch(local->b, WB_MAX_MESSAGE))
+        RawWrite(local->b, n);
+}
+
 bool WbIpcConnect(const WbHello& hello)
 {
     for (int attempt = 0; attempt < 50; ++attempt) {
-        g_pipe = CreateFileW(WB_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        g_pipe = CreateFileW(g_pipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (g_pipe != INVALID_HANDLE_VALUE)
             break;
         if (GetLastError() != ERROR_PIPE_BUSY)
             return false;  // no controller running
-        WaitNamedPipeW(WB_PIPE_NAME, 200);
+        WaitNamedPipeW(g_pipeName, 200);
     }
     if (g_pipe == INVALID_HANDLE_VALUE)
         return false;
@@ -31,6 +177,8 @@ bool WbIpcConnect(const WbHello& hello)
     if (!ReadFile(g_pipe, &cfg, sizeof(cfg), &io, nullptr) || io != sizeof(cfg) ||
         cfg.h.kind != WB_MSG_CONFIG || cfg.h.version != WB_PROTOCOL_VERSION)
         return false;
+    cfg.sessionDir[_countof(cfg.sessionDir) - 1] = 0;
+    cfg.regRoot[_countof(cfg.regRoot) - 1] = 0;
     g_cfg = cfg;
     return true;
 }
@@ -39,11 +187,11 @@ bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD rep
 {
     HANDLE pipe = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 25 && pipe == INVALID_HANDLE_VALUE; ++attempt) {
-        pipe = CreateFileW(WB_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        pipe = CreateFileW(g_pipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             if (GetLastError() != ERROR_PIPE_BUSY)
                 return false;
-            WaitNamedPipeW(WB_PIPE_NAME, 200);
+            WaitNamedPipeW(g_pipeName, 200);
         }
     }
     if (pipe == INVALID_HANDLE_VALUE)
@@ -56,37 +204,45 @@ bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD rep
     return ok;
 }
 
-void WbIpcSend(const void* msg, DWORD size)
+bool WbIpcCapture(uint32_t kind, const void* addr, uint64_t size, const char* reason, const wchar_t* name,
+                  WbCaptureReply* reply)
 {
-    if (g_pipeDead || g_pipe == INVALID_HANDLE_VALUE)
-        return;
-    // Our own WriteFile reaches the NtWriteFile detour; raise the depth so it is not logged.
+    WbCapture req{};
+    req.h = {sizeof(req), WB_MSG_CAPTURE, WB_PROTOCOL_VERSION};
+    req.kind = kind;
+    req.addr = (uint64_t)addr;
+    req.size = size;
+    strncpy_s(req.reason, reason ? reason : "", _TRUNCATE);
+    if (name)
+        wcsncpy_s(req.name, name, _TRUNCATE);
+    WbCaptureReply local{};
+    WbCaptureReply* r = reply ? reply : &local;
+    WbIpcDrain(false);  // events that led here are logged before the capture result
     const bool tls = WbTlsReady();
     if (tls)
         WbEnterForce();
-    DWORD written = 0;
-    if (!WriteFile(g_pipe, msg, size, &written, nullptr))
-        InterlockedExchange(&g_pipeDead, 1);  // controller went away: stay silent from now on
+    const bool ok = WbIpcRequest(&req, sizeof(req), r, sizeof(*r)) && r->ok;
     if (tls)
         WbLeave();
+    r->file[_countof(r->file) - 1] = 0;
+    return ok;
 }
 
 // ======================================================================= event builder
 
 void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret, bool stackWalk)
 {
-    memset(&e, 0, sizeof(e));
+    memset(&e, 0, offsetof(WbEvent, detail) + sizeof(wchar_t));
     n = 0;
-    e.h.size = sizeof(WbEvent);
-    e.h.kind = WB_MSG_EVENT;
+    e.h.kind = WB_MSG_EVENTS;
     e.h.version = WB_PROTOCOL_VERSION;
     e.pid = GetCurrentProcessId();
     e.tid = GetCurrentThreadId();
     e.seq = (uint64_t)InterlockedIncrement64(&g_seq);
-    FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    e.time = ((int64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    e.time = WbRealNow();  // never the warped clock
     e.status = status;
+    systemOrigin = true;
+    viaLibrary = false;
     e.category = category;
     e.caller = (uint64_t)ret;
     strncpy_s(e.api, api, _TRUNCATE);
@@ -96,8 +252,8 @@ void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret,
         return;
     }
 
-    // Origin attribution: start at the return address of the Nt* call and walk outwards
-    // until we leave the system "plumbing" DLLs. Any frame outside every image is flagged.
+    // Origin attribution: start at the return address of the call and walk outwards until we
+    // leave the system "plumbing" DLLs. Any frame outside every image is flagged.
     void* frames[48];
     USHORT count = 0;
     if (stackWalk && (g_cfg.flags & WB_CFG_STACKWALK))
@@ -116,14 +272,25 @@ void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret,
     const void* addr = ret;
     for (USHORT i = start;; ++i) {
         if (!WbLookupAddress(addr, &mi)) {
+            systemOrigin = false;
+            if (WbInTrustedRegion(addr)) {  // JIT-compiled code (.NET, script engines): the program's own code
+                _snwprintf_s(e.origin, _TRUNCATE, L"jit:0x%p", addr);
+                return;
+            }
             e.flags |= WB_F_UNBACKED;
             _snwprintf_s(e.origin, _TRUNCATE, L"unbacked:0x%p", addr);
             return;
         }
         if (!mi.plumbing) {
+            // a non-plumbing Windows DLL (amsi.dll, mshtml.dll, ...) acting on its own behalf
+            systemOrigin = mi.system;
+            if (mi.system)
+                e.flags |= WB_F_SYSORIGIN;
             _snwprintf_s(e.origin, _TRUNCATE, L"%ls+0x%llx", mi.name, (unsigned long long)((uintptr_t)addr - mi.base));
             return;
         }
+        if (_wcsicmp(mi.name, L"ntdll.dll") && _wcsicmp(mi.name, L"kernelbase.dll") && _wcsicmp(mi.name, L"kernel32.dll"))
+            viaLibrary = true;
         last = mi;
         haveLast = true;
         if (i >= count)
@@ -203,16 +370,36 @@ void WbEv::AddProcess(DWORD pid)
     CloseHandle(h);
 }
 
-void WbEv::Flag(uint32_t f, const wchar_t* tag)
+void WbEv::Flag(uint32_t f, const wchar_t* tag, const char* attack)
 {
     e.flags |= f;
     if (tag)
         Add(L" [%ls]", tag);
+    if (attack && *attack)
+        Attack(attack);
+}
+
+void WbEv::Attack(const char* technique)
+{
+    if (!technique || !*technique || strstr(e.attack, technique))
+        return;
+    const size_t used = strlen(e.attack);
+    const size_t need = strlen(technique) + (used ? 1 : 0);
+    if (used + need + 1 > sizeof(e.attack))
+        return;
+    if (used)
+        strcat_s(e.attack, ",");
+    strcat_s(e.attack, technique);
 }
 
 void WbEv::Send()
 {
-    WbIpcSend(&e, sizeof(e));
+    if (n >= _countof(e.detail))
+        n = _countof(e.detail) - 1;
+    e.detail[n] = 0;
+    e.detailLen = (uint16_t)n;
+    e.h.size = WbEventSize(e.detailLen);
+    SendEvent(e);
 }
 
 void WbInfo(const wchar_t* fmt, ...)
@@ -221,7 +408,8 @@ void WbInfo(const wchar_t* fmt, ...)
     ev.Begin("sensor", WB_CAT_SANDBOX, 0, nullptr);
     va_list a;
     va_start(a, fmt);
-    _vsnwprintf_s(ev.e.detail, _TRUNCATE, fmt, a);
+    int r = _vsnwprintf_s(ev.e.detail, _TRUNCATE, fmt, a);
     va_end(a);
+    ev.n = r < 0 ? wcslen(ev.e.detail) : (size_t)r;
     ev.Send();
 }

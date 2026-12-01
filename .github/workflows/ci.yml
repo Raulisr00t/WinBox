@@ -1,0 +1,27 @@
+name: build-and-test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (x64 Release)
+        shell: cmd
+        run: build.cmd
+
+      - name: End-to-end tests (sandbox, detections, evidence, controller fuzzing)
+        shell: pwsh
+        run: ./tests/run_tests.ps1 -Bin build/bin -Keep
+
+      - name: Upload sessions on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: winbox-test-sessions
+          path: ${{ runner.temp }}/winbox-tests-*
+          if-no-files-found: ignore

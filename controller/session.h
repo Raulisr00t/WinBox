@@ -1,4 +1,5 @@
-// session.h - receives sensor connections, writes the event log, builds the summary.
+// session.h - receives sensor connections, writes the event log, collects evidence and builds
+// the behaviour summary and report.
 #pragma once
 #include <windows.h>
 #include <stdint.h>
@@ -9,32 +10,59 @@
 #include <string>
 #include <vector>
 #include "../common/wb_protocol.h"
+#include "evidence.h"
+#include "rules.h"
 
 enum class ConsoleMode { Quiet, Default, Verbose };
 
 struct SessionOptions {
     std::wstring jsonlPath;
-    uint32_t     configFlags = WB_CFG_FOLLOW_CHILDREN | WB_CFG_STACKWALK | WB_CFG_SYSCALL_MONITOR | WB_CFG_TRACE_ALL;
+    // Isolation (ISOLATE_FS / ISOLATE_REG) is not optional: no command-line switch clears it.
+    uint32_t     configFlags = WB_CFG_ISOLATE_FS | WB_CFG_ISOLATE_REG | WB_CFG_FOLLOW_CHILDREN | WB_CFG_STACKWALK |
+                           WB_CFG_SYSCALL_MONITOR | WB_CFG_TRACE_ALL | WB_CFG_DUMPS | WB_CFG_AMSI | WB_CFG_TIMEWARP |
+                           WB_CFG_DNS_NX_RANDOM | WB_CFG_UI | WB_CFG_RPC;
     uint32_t     sleepCapMs = 0;
-    uint32_t     netPolicy = WB_NET_ALLOW;
-    uint32_t     dnsPolicy = WB_DNS_PASS;
-    std::wstring sessionDir;   // Win32 path, used when isolation is on
+    uint32_t     netPolicy = WB_NET_SIMULATE;
+    uint32_t     dnsPolicy = WB_DNS_FAKE;
+    std::wstring sessionDir;   // Win32 path
     std::wstring regRoot;      // NT path of the registry shadow root
+    std::wstring pipeName;     // \\.\pipe\<random>
+    std::wstring rulesPath;    // detection rules (optional)
     ConsoleMode  console = ConsoleMode::Default;
+};
+
+// One indicator line of the summary / report.
+struct Indicator {
+    std::wstring text;
+    std::wstring attack;     // technique ids
+    std::wstring rule;       // rule name, if it came from a rule
+    int          severity = 0;  // 1 low, 2 medium, 3 high
+    uint32_t     pid = 0;
+    uint64_t     count = 0;
 };
 
 class Session {
 public:
-    // Creates the first pipe instance (fails if another WinBox session is running) and
-    // starts accepting sensor connections.
+    // Creates the first pipe instance and starts accepting connections.
     bool Start(const SessionOptions& opts, SECURITY_ATTRIBUTES* pipeSa, std::wstring* error);
+    void SetJob(HANDLE job) { job_ = job; }
+    void SetFakeNetPid(DWORD pid) { fakenetPid_ = pid; }
 
     int  ConnectedSensors() const { return connected_.load(); }
     bool FakeNetReady() const { return fakenetReady_.load(); }
-    bool AnySensorSeen() const { return seen_.load() > 0; }
+    bool SensorSeen(uint32_t pid);
     void Note(const std::wstring& text);   // controller message: console + log
-    void PrintSummary();
+    void Flush();                          // pushes buffered log lines to disk
+    // Memory scan of processes still running when the session ends (timeout / Ctrl+C).
+    void ScanLive(const std::vector<DWORD>& pids);
+    void Finish(const std::wstring& samplePath, const std::wstring& sampleSha, DWORD exitCode, bool killed);
+    // Indicator from outside the event stream (e.g. a YARA match on collected evidence).
+    void ExternalIndicator(const std::wstring& api, const std::wstring& text, const char* attack, int severity);
+    std::vector<EvidenceItem> CollectedEvidence() { return evidence_.All(); }
+    void CollectDroppedFiles() { std::vector<EvidenceItem> f; evidence_.CollectDroppedFiles(&f); droppedCollected_ = true; }
     void Close();
+
+    const SessionOptions& Options() const { return opts_; }
 
 private:
     struct Proc {
@@ -44,22 +72,22 @@ private:
         bool         instrumented = false;
         bool         disconnected = false;
     };
-    struct Indicator {
-        std::wstring text;
-        uint32_t     pid = 0;
-        uint64_t     count = 0;
-    };
 
     void AcceptLoop(HANDLE first);
     void ClientLoop(HANDLE pipe);
-    void OnHello(const WbHello& hello);
+    bool InJob(uint32_t pid);
+    void OnHello(uint32_t pid, const WbHello& hello);
     void OnEvent(const WbEvent& ev);
     void OnDisconnect(uint32_t pid);
-    WbNetReply OnNetRequest(const WbNetRequest& req);
+    WbNetReply OnNetRequest(uint32_t pid, const WbNetRequest& req);
     void OnFakeNetLog(const WbFakeNetLog& log);
+    void OnEvidence(const std::vector<EvidenceItem>& items);
+    void AddIndicator(const std::wstring& text, const std::wstring& attack, const std::wstring& rule, int severity,
+                      uint32_t pid);
 
     // fake internet (winbox_fakenet.exe)
     std::atomic<bool>          fakenetReady_{false};
+    std::atomic<DWORD>         fakenetPid_{0};
     std::mutex                 netMu_;
     HANDLE                     fakenetCtrl_ = INVALID_HANDLE_VALUE;
     uint16_t                   fnPorts_[WB_FN_KINDS][WB_FAKENET_POOL] = {};
@@ -70,24 +98,33 @@ private:
     void WriteConsoleLine(const std::wstring& line, const char* color);
     void WriteJson(const std::string& line);
     void PrintTree(uint32_t pid, int depth, std::set<uint32_t>& printed);
+    void PrintSummary(int score, const std::wstring& verdict);
+    void WriteReports(const std::wstring& samplePath, const std::wstring& sampleSha, DWORD exitCode, bool killed,
+                      int score, const std::wstring& verdict);
 
-    SessionOptions      opts_;
+    SessionOptions       opts_;
     SECURITY_ATTRIBUTES* sa_ = nullptr;
-    std::atomic<int>    connected_{0};
-    std::atomic<int>    seen_{0};
-    std::mutex          mu_;
-    FILE*               jsonl_ = nullptr;
-    bool                vt_ = false;
-    HANDLE              out_ = INVALID_HANDLE_VALUE;
-    bool                outIsConsole_ = false;
+    HANDLE               job_ = nullptr;
+    std::atomic<int>     connected_{0};
+    std::mutex           mu_;
+    FILE*                jsonl_ = nullptr;
+    bool                 vt_ = false;
+    HANDLE               out_ = INVALID_HANDLE_VALUE;
+    bool                 outIsConsole_ = false;
+    Evidence             evidence_;
+    Rules                rules_;
+    bool                 droppedCollected_ = false;
 
     // summary state (guarded by mu_)
     uint64_t                             totalEvents_ = 0;
+    uint64_t                             rejected_ = 0;     // malformed / unauthorised messages
     std::map<uint32_t, Proc>             procs_;
+    std::set<uint32_t>                   hello_;            // pids that completed HELLO
     std::map<std::string, uint64_t>      apiCounts_;
     std::set<std::wstring>               filesWritten_, filesDeleted_, filesRenamed_;
     std::set<std::wstring>               regSet_, regDeleted_;
-    std::set<std::wstring>               network_, mutexes_, dns_, simulated_;
+    std::set<std::wstring>               network_, mutexes_, dns_, simulated_, scripts_;
+    std::set<std::wstring>               domains_, urls_, ips_;
     std::vector<Indicator>               indicators_;
     std::map<std::wstring, size_t>       indicatorIndex_;
 };

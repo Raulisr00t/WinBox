@@ -1,4 +1,4 @@
-// runtime.cpp - reentrancy guard, safe memory helpers, module map, handle table.
+﻿// runtime.cpp - reentrancy guard, safe memory helpers, module map, handle table.
 #include "sensor.h"
 #include <wchar.h>
 #include <psapi.h>
@@ -138,8 +138,46 @@ struct ModEntry {
     uintptr_t base;
     uintptr_t end;
     bool      plumbing;
+    bool      system;    // loaded from the Windows directory
     wchar_t   name[64];
 };
+
+wchar_t g_winDir[MAX_PATH] = L"";  // "C:\Windows\" (with trailing backslash)
+size_t  g_winDirLen = 0;
+
+// Windows components that live outside the Windows directory and run inside every process
+// that uses them (Defender's AMSI provider and client, ...).
+wchar_t g_extraSys[4][MAX_PATH];
+size_t  g_extraSysLen[4] = {};
+
+bool IsSystemPath(const wchar_t* full, size_t len)
+{
+    if (!g_winDirLen) {
+        UINT n = GetSystemWindowsDirectoryW(g_winDir, MAX_PATH - 1);
+        if (n && n < MAX_PATH - 1) {
+            if (g_winDir[n - 1] != L'\\')
+                g_winDir[n++] = L'\\', g_winDir[n] = 0;
+            g_winDirLen = n;
+        }
+        wchar_t pd[MAX_PATH] = L"", pf[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH);
+        GetEnvironmentVariableW(L"ProgramW6432", pf, MAX_PATH);
+        if (!pf[0])
+            GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+        _snwprintf_s(g_extraSys[0], _TRUNCATE, L"%ls\\Microsoft\\Windows Defender\\", pd);
+        _snwprintf_s(g_extraSys[1], _TRUNCATE, L"%ls\\Windows Defender\\", pf);
+        _snwprintf_s(g_extraSys[2], _TRUNCATE, L"%ls\\Windows Defender Advanced Threat Protection\\", pf);
+        _snwprintf_s(g_extraSys[3], _TRUNCATE, L"%ls\\dotnet\\", pf);  // .NET (Core) runtime
+        for (int i = 0; i < 4; ++i)
+            g_extraSysLen[i] = (pd[0] || i) ? wcslen(g_extraSys[i]) : 0;
+    }
+    if (g_winDirLen && len >= g_winDirLen && _wcsnicmp(full, g_winDir, g_winDirLen) == 0)
+        return true;
+    for (int i = 0; i < 4; ++i)
+        if (g_extraSysLen[i] > 2 && len >= g_extraSysLen[i] && _wcsnicmp(full, g_extraSys[i], g_extraSysLen[i]) == 0)
+            return true;
+    return false;
+}
 
 constexpr int kMaxMods = 1024;
 ModEntry g_mods[kMaxMods];
@@ -179,7 +217,7 @@ size_t ImageSize(uintptr_t base)
     return nt.OptionalHeader.SizeOfImage;
 }
 
-void AddLocked(uintptr_t base, size_t size, const wchar_t* name, size_t nameLen)
+void AddLocked(uintptr_t base, size_t size, const wchar_t* name, size_t nameLen, bool system)
 {
     if (!size)
         return;
@@ -196,6 +234,7 @@ void AddLocked(uintptr_t base, size_t size, const wchar_t* name, size_t nameLen)
     wmemcpy(m.name, name, nameLen);
     m.name[nameLen] = 0;
     m.plumbing = IsPlumbing(m.name);
+    m.system = system;
     ++g_modCount;
 }
 
@@ -217,17 +256,19 @@ void WbModulesInit()
         for (size_t i = 0; i < len; ++i)
             if (full[i] == L'\\')
                 start = i + 1;
-        AddLocked((uintptr_t)m->DllBase, ImageSize((uintptr_t)m->DllBase), full + start, len - start);
+        AddLocked((uintptr_t)m->DllBase, ImageSize((uintptr_t)m->DllBase), full + start, len - start, IsSystemPath(full, len));
     }
     ReleaseSRWLockExclusive(&g_modLock);
 }
 
-void WbModulesOnLoad(uintptr_t base, size_t size, PCUNICODE_STRING baseName)
+void WbModulesOnLoad(uintptr_t base, size_t size, PCUNICODE_STRING baseName, PCUNICODE_STRING fullName)
 {
-    wchar_t name[64];
+    wchar_t name[64], full[MAX_PATH];
     size_t n = WbSafeCopyUS(baseName, name, _countof(name));
+    size_t fn = WbSafeCopyUS(fullName, full, _countof(full));
+    const bool system = IsSystemPath(full, fn);
     AcquireSRWLockExclusive(&g_modLock);
-    AddLocked(base, size, name, n);
+    AddLocked(base, size, name, n, system);
     ReleaseSRWLockExclusive(&g_modLock);
 }
 
@@ -253,6 +294,7 @@ bool WbLookupAddress(const void* addr, WbModInfo* out)
         if (a >= g_mods[i].base && a < g_mods[i].end) {
             out->base = g_mods[i].base;
             out->plumbing = g_mods[i].plumbing;
+            out->system = g_mods[i].system;
             wcscpy_s(out->name, g_mods[i].name);
             found = true;
             break;
@@ -269,6 +311,7 @@ bool WbLookupAddress(const void* addr, WbModInfo* out)
         return false;
     out->base = (uintptr_t)mbi.AllocationBase;
     out->plumbing = false;
+    out->system = false;
     wchar_t mapped[MAX_PATH];
     if (K32GetMappedFileNameW(GetCurrentProcess(), mbi.AllocationBase, mapped, MAX_PATH))
         wcsncpy_s(out->name, WbBaseName(mapped), _TRUNCATE);

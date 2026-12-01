@@ -1,4 +1,4 @@
-// dirmerge.cpp - merged directory listings for the copy-on-write file system.
+﻿// dirmerge.cpp - merged directory listings for the copy-on-write file system.
 //
 // A program that lists a real directory must also see what it created inside the sandbox and
 // must not see what it deleted. For such directories we enumerate the real directory, the
@@ -159,11 +159,10 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
     l.count = 0;
     l.cursor = 0;
 
-    HANDLE real = OpenDir(l.virt);
+    HANDLE real = OpenDir(l.virt);      // may not exist: directory created inside the sandbox
     HANDLE sand = OpenDir(l.sandbox);
     HANDLE del = OpenDir(l.deleted);
-    if (!real) {
-        if (sand) NtClose(sand);
+    if (!real && !sand) {
         if (del) NtClose(del);
         return false;
     }
@@ -179,6 +178,8 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
             if (sandboxOnly.count < kMaxRecords && sandboxOnly.used + Align8(size) <= kRecordBytes / 2)
                 Append(sandboxOnly, rec, size);
         });
+    // a directory that only exists in the sandbox still needs "." and ".." first
+    const bool sandboxOnlyDir = !real;
 
     // deletion markers (names only)
     wchar_t* deletedNames = nullptr;
@@ -186,9 +187,12 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
     const size_t deletedCap = 256 * 1024;  // wchar_t
     if (ok && del) {
         deletedNames = (wchar_t*)VirtualAlloc(nullptr, deletedCap * sizeof(wchar_t), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        const ClassLayout* names = LayoutFor(12);
+        const ClassLayout* dirInfo = LayoutFor(1);  // FileDirectoryInformation: has FileAttributes (+56)
         if (deletedNames)
-            Enumerate(del, 12, *names, nullptr, [&](const BYTE*, const wchar_t* n, size_t chars, ULONG) {
+            Enumerate(del, 1, *dirInfo, nullptr, [&](const BYTE* rec, const wchar_t* n, size_t chars, ULONG) {
+                // markers are files; directories here only hold markers for deeper paths
+                if (*(const ULONG*)(rec + 56) & FILE_ATTRIBUTE_DIRECTORY)
+                    return;
                 if (deletedUsed + chars + 1 < deletedCap) {
                     wmemcpy(deletedNames + deletedUsed, n, chars);
                     deletedUsed += chars;
@@ -217,7 +221,19 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
 
     // Real entries in their natural order; a sandbox copy replaces its real twin.
     bool* taken = ok ? (bool*)VirtualAlloc(nullptr, kMaxRecords, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : nullptr;
-    if (ok && taken) {
+    if (ok && taken && sandboxOnlyDir) {
+        // sandbox-only directory: its own "." / ".." first, then the rest minus soft-deleted entries
+        for (int pass = 0; pass < 2; ++pass)
+            for (ULONG i = 0; i < sandboxOnly.count; ++i) {
+                size_t sn;
+                const wchar_t* n = RecordName(sandboxOnly, i, &sn);
+                const bool dot = (sn == 1 && n[0] == L'.') || (sn == 2 && n[0] == L'.' && n[1] == L'.');
+                if (dot != (pass == 0) || (!dot && isDeleted(n, sn)))
+                    continue;
+                taken[i] = true;
+                Append(l, sandboxOnly.records + sandboxOnly.offsets[i], lay->nameOffset + (ULONG)(sn * sizeof(wchar_t)));
+            }
+    } else if (ok && taken) {
         Enumerate(real, cls, *lay, pattern, [&](const BYTE* rec, const wchar_t* n, size_t chars, ULONG size) {
             const bool dot = (chars == 1 && n[0] == L'.') || (chars == 2 && n[0] == L'.' && n[1] == L'.');
             if (!dot && isDeleted(n, chars))
@@ -233,12 +249,12 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
                 Append(l, rec, size);
             }
         });
-        // Then everything that exists only in the sandbox.
+        // Then everything that exists only in the sandbox (and was not deleted there).
         for (ULONG i = 0; i < sandboxOnly.count; ++i) {
             size_t sn;
             const wchar_t* n = RecordName(sandboxOnly, i, &sn);
             const bool dot = (sn == 1 && n[0] == L'.') || (sn == 2 && n[0] == L'.' && n[1] == L'.');
-            if (!taken[i] && !dot)
+            if (!taken[i] && !dot && !isDeleted(n, sn))
                 Append(l, sandboxOnly.records + sandboxOnly.offsets[i], lay->nameOffset + (ULONG)(sn * sizeof(wchar_t)));
         }
     }
@@ -247,7 +263,7 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
     if (deletedNames) VirtualFree(deletedNames, 0, MEM_RELEASE);
     if (sandboxOnly.records) VirtualFree(sandboxOnly.records, 0, MEM_RELEASE);
     if (sandboxOnly.offsets) VirtualFree(sandboxOnly.offsets, 0, MEM_RELEASE);
-    NtClose(real);
+    if (real) NtClose(real);
     if (sand) NtClose(sand);
     if (del) NtClose(del);
     return ok && taken;
@@ -277,6 +293,19 @@ bool WbFsQueryDirectory(HANDLE dir, PIO_STATUS_BLOCK iosb, PVOID info, ULONG len
         return false;
 
     AcquireSRWLockExclusive(&g_lock);
+    if (!Find(dir, false)) {
+        // Only synchronous handles can be answered from here: an asynchronous handle may be
+        // bound to an I/O completion port that expects a completion packet we cannot post.
+        IO_STATUS_BLOCK io{};
+        ULONG mode = 0;
+        typedef NTSTATUS(NTAPI * Nqif_t)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+        static Nqif_t nqif = (Nqif_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile");
+        if (!nqif || !NT_SUCCESS(nqif(dir, &io, &mode, sizeof(mode), 16 /*FileModeInformation*/)) ||
+            !(mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))) {
+            ReleaseSRWLockExclusive(&g_lock);
+            return false;
+        }
+    }
     Listing* l = Find(dir, true);
     if (!l) {
         ReleaseSRWLockExclusive(&g_lock);
@@ -286,8 +315,10 @@ bool WbFsQueryDirectory(HANDLE dir, PIO_STATUS_BLOCK iosb, PVOID info, ULONG len
         l->decided = true;
         l->merge = false;
         uint32_t flags = 0;
+        // l->virt is the path the program asked for (for redirected handles too: the table
+        // records the virtual name), so real, sandbox and deletion views can all be derived
         if ((WbHandleGet(dir, l->virt, _countof(l->virt), &flags) || WbResolveHandle(dir, l->virt, _countof(l->virt))) &&
-            !(flags & WB_H_REDIRECTED) && WbFsTranslate(l->virt, l->sandbox, _countof(l->sandbox))) {
+            WbFsTranslate(l->virt, l->sandbox, _countof(l->sandbox))) {
             // deletion markers live in the parallel tree <session>\deleted\...
             wcsncpy_s(l->deleted, l->sandbox, _TRUNCATE);
             if (wchar_t* fs = wcsstr(l->deleted, L"\\fs\\")) {

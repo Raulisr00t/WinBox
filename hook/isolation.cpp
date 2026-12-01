@@ -1,4 +1,4 @@
-// isolation.cpp - copy-on-write redirection of the file system and the registry.
+﻿// isolation.cpp - copy-on-write redirection of the file system and the registry.
 //
 // Files     \??\C:\dir\file  ->  <session>\fs\C\dir\file        (sandbox copy)
 //           deletions are recorded as marker files under <session>\deleted\C\dir\file
@@ -8,8 +8,10 @@
 // Reads go to the sandbox copy when one exists, otherwise to the real object. The first
 // write-capable open creates the copy. The real system is never modified.
 //
-// Known gaps (v1): directory listings and key enumerations show either the real or the
-// sandbox view, not a merge of both.
+// Deletions are soft: a file the program deletes inside the sandbox is hidden behind a deletion
+// marker but its content stays in <session>\fs, so self-deleting droppers leave their payloads
+// behind as evidence. Directory listings and key enumerations merge both views (dirmerge.cpp,
+// WbRegEnumerateMerged).
 #include "sensor.h"
 #include <wchar.h>
 
@@ -17,6 +19,8 @@ namespace {
 
 wchar_t g_fsRoot[300];     // \??\<session>\fs
 wchar_t g_delRoot[300];    // \??\<session>\deleted
+wchar_t g_histRoot[300];   // \\?\<session>\history (Win32 form): earlier versions of overwritten / re-created files
+volatile LONG g_histSeq = 0;
 wchar_t g_sessionNt[300];  // \??\<session>
 size_t  g_sessionNtLen = 0;
 wchar_t g_regRoot[300];    // \REGISTRY\USER\<sid>\Software\WinBox\Sessions\<id>
@@ -158,6 +162,14 @@ void EnsureParents(const wchar_t* nt)
     }
 }
 
+// A deletion marker is a FILE at the mirrored path. Directories under <session>\deleted only exist
+// as parents of markers for deeper paths and do not mean "deleted".
+bool IsDeletedMarker(const wchar_t* markerNt)
+{
+    bool dir = false;
+    return Exists(markerNt, &dir) && !dir;
+}
+
 bool ParentExists(const wchar_t* dos)
 {
     wchar_t parent[600];
@@ -170,7 +182,7 @@ bool ParentExists(const wchar_t* dos)
     MapUnder(g_fsRoot, parent, sb, _countof(sb));
     wchar_t del[700];
     MapUnder(g_delRoot, parent, del, _countof(del));
-    return Exists(sb) || (Exists(parent) && !Exists(del));
+    return Exists(sb) || (Exists(parent) && !IsDeletedMarker(del));
 }
 
 // ===================================================================== registry helpers
@@ -279,6 +291,7 @@ void WbIsolationInit()
         g_sessionNtLen = wcslen(g_sessionNt);
         _snwprintf_s(g_fsRoot, _TRUNCATE, L"%ls\\fs", g_sessionNt);
         _snwprintf_s(g_delRoot, _TRUNCATE, L"%ls\\deleted", g_sessionNt);
+        _snwprintf_s(g_histRoot, _TRUNCATE, L"\\\\?\\%ls\\history", g_cfg.sessionDir);
         g_fs = (g_cfg.flags & WB_CFG_ISOLATE_FS) != 0;
     }
     if (g_cfg.regRoot[0]) {
@@ -291,18 +304,37 @@ void WbIsolationInit()
     for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
         wchar_t drive[3] = {letter, L':', 0};
         Volume& v = g_vols[g_volCount];
-        if (QueryDosDeviceW(drive, v.device, _countof(v.device))) {
+        const wchar_t* fromController = g_cfg.volumes[letter - L'A'];
+        fromController = fromController[0] && wcsnlen(fromController, 48) < 48 ? fromController : nullptr;
+        if (fromController ? (wcsncpy_s(v.device, fromController, _TRUNCATE), true)
+                           : QueryDosDeviceW(drive, v.device, _countof(v.device)) != 0) {
             v.len = wcslen(v.device);
             v.letter = letter;
             ++g_volCount;
         }
     }
+    if (!g_volCount)
+        WbInfo(L"isolation: no drive letters could be resolved to volume devices (device-path opens are not redirected)");
 }
 
 bool WbFsActive() { return g_fs; }
 bool WbRegActive() { return g_reg; }
 
 // ===================================================================== public: files
+
+// "\??\C:\x\y" -> "\Device\HarddiskVolume3\x\y" (what NtQueryObject reports for the real file)
+bool WbFsVirtualDevicePath(const wchar_t* virt, wchar_t* out, size_t cch)
+{
+    wchar_t dos[600];
+    if (!ToDosPath(virt, dos, _countof(dos)))
+        return false;
+    for (int i = 0; i < g_volCount; ++i)
+        if (towupper(dos[4]) == g_vols[i].letter) {
+            _snwprintf_s(out, cch, _TRUNCATE, L"%ls%ls", g_vols[i].device, dos + 6);
+            return true;
+        }
+    return false;
+}
 
 bool WbFsTranslate(const wchar_t* virt, wchar_t* out, size_t cch)
 {
@@ -336,6 +368,25 @@ void WbFsUnmarkDeleted(const wchar_t* virt)
     DeleteFileW(w);
 }
 
+// Keeps the current content of a sandbox file before it is replaced (overwrite, supersede,
+// re-creation after a delete): moved or copied to <session>\history\<seq>_<pid>_<name>.
+static void SaveHistory(const wchar_t* sandboxNt, bool move)
+{
+    wchar_t from[720], to[720];
+    ToWin32(sandboxNt, from, _countof(from));
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(from, GetFileExInfoStandard, &fa) || (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (!fa.nFileSizeHigh && !fa.nFileSizeLow))
+        return;  // nothing worth keeping
+    CreateDirectoryW(g_histRoot, nullptr);
+    _snwprintf_s(to, _TRUNCATE, L"%ls\\%04ld_%lu_%ls", g_histRoot, InterlockedIncrement(&g_histSeq), GetCurrentProcessId(),
+                 WbBaseName(from));
+    if (move)
+        MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);
+    else
+        CopyFileW(from, to, FALSE);
+}
+
 static void FsPrepareImpl(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, ULONG disp, ULONG options, WbRedirect* r)
 {
     r->redirect = r->notFound = r->toReal = false;
@@ -353,21 +404,28 @@ static void FsPrepareImpl(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, ULONG disp,
     MapUnder(g_fsRoot, dos, r->target, _countof(r->target));
     MapUnder(g_delRoot, dos, del, _countof(del));
 
-    const bool deleted = Exists(del);
+    const bool deleted = IsDeletedMarker(del);
     bool sbDir = false, realDir = false;
     const bool inSandbox = Exists(r->target, &sbDir);
     const bool realExists = !deleted && Exists(dos, &realDir);
     const bool creates = disp == FILE_SUPERSEDE || disp == FILE_CREATE || disp == FILE_OPEN_IF || disp == FILE_OVERWRITE_IF;
-    const bool needsExisting = disp == FILE_OPEN || disp == FILE_OVERWRITE;
 
-    if (deleted && !inSandbox) {
-        if (needsExisting) {
+    // Deletes are soft: the sandbox copy may still exist (as evidence) behind a deletion marker.
+    bool inSb = inSandbox;
+    if (deleted) {
+        if (!creates) {
             r->notFound = true;  // deleted inside the sandbox
             return;
         }
+        if (inSb && !sbDir) {
+            SaveHistory(r->target, true);  // the old content becomes history, the name is free again
+            inSb = false;
+        }
         WbFsUnmarkDeleted(dos);  // being re-created
+    } else if (inSb && !sbDir && (disp == FILE_SUPERSEDE || disp == FILE_OVERWRITE || disp == FILE_OVERWRITE_IF)) {
+        SaveHistory(r->target, false);  // about to be truncated
     }
-    if (inSandbox && !(sbDir && realExists && realDir && !(access & DELETE))) {
+    if (inSb && !(sbDir && realExists && realDir && !(access & DELETE))) {
         SetTarget(r, oa);
         return;
     }
@@ -429,11 +487,36 @@ bool WbFsDeniedDirectoryFallback(POBJECT_ATTRIBUTES oa, WbRedirect* r)
 
 // ===================================================================== public: registry
 
+// The tombstone value marks a deleted key; keys above it only exist as parents of deeper markers.
+static const wchar_t kTombstone[] = L"WinBox.Deleted";
+
 void WbRegMarkDeleted(const wchar_t* virt)
 {
     wchar_t marker[700];
-    if (g_reg && ShadowPath(virt, g_regDelRoot, marker, _countof(marker)))
-        CreateKeyChain(marker, true);
+    if (!g_reg || !ShadowPath(virt, g_regDelRoot, marker, _countof(marker)) || !CreateKeyChain(marker, true))
+        return;
+    HANDLE h;
+    if (NT_SUCCESS(OpenKeyRaw(marker, KEY_SET_VALUE, &h))) {
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, kTombstone);
+        DWORD one = 1;
+        NtSetValueKey(h, &name, 0, REG_DWORD, &one, sizeof(one));
+        NtClose(h);
+    }
+}
+
+static bool IsRegTombstone(const wchar_t* marker)
+{
+    HANDLE h;
+    if (!NT_SUCCESS(OpenKeyRaw(marker, KEY_QUERY_VALUE, &h)))
+        return false;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, kTombstone);
+    BYTE buf[64];
+    ULONG len = 0;
+    const bool found = NT_SUCCESS(NtQueryValueKey(h, &name, 2 /*KeyValuePartialInformation*/, buf, sizeof(buf), &len));
+    NtClose(h);
+    return found;
 }
 
 static void RegPrepareImpl(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, bool create, WbRedirect* r)
@@ -449,16 +532,20 @@ static void RegPrepareImpl(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, bool creat
         !ShadowPath(r->virt, g_regDelRoot, marker, _countof(marker)))
         return;
 
-    const bool deleted = KeyExists(marker);
+    const bool deleted = IsRegTombstone(marker);
     const bool inShadow = KeyExists(r->target);
     if (deleted && !inShadow) {
         if (!create) {
             r->notFound = true;
             return;
         }
+        // re-created: remove the tombstone (the key itself may still parent deeper markers)
         HANDLE h;
-        if (NT_SUCCESS(OpenKeyRaw(marker, DELETE, &h))) {
-            NtDeleteKey(h);
+        if (NT_SUCCESS(OpenKeyRaw(marker, KEY_SET_VALUE | DELETE, &h))) {
+            UNICODE_STRING name;
+            RtlInitUnicodeString(&name, kTombstone);
+            NtDeleteValueKey(h, &name);
+            NtDeleteKey(h);  // fails harmlessly while it has subkeys
             NtClose(h);
         }
     }
@@ -556,9 +643,8 @@ bool WbRegEnumerateMerged(HANDLE h, ULONG index, ULONG infoClass, PVOID info, UL
     // the parent of our container (HKCU\Software) is merged too, so the container stays hidden
     wchar_t containerParent[320];
     wcsncpy_s(containerParent, g_regRoot, _TRUNCATE);
-    for (int i = 0; i < 3; ++i)  // ...\Software\WinBox\Sessions\<id> -> ...\Software
-        if (wchar_t* s = wcsrchr(containerParent, L'\\'))
-            *s = 0;
+    if (wchar_t* s = wcsrchr(containerParent, L'\\'))  // ...\Software\<random> -> ...\Software
+        *s = 0;
     const bool isContainerParent = _wcsicmp(virt, containerParent) == 0;
     if (!(flags & (WB_H_REDIRECTED | WB_H_SHADOWED)) && !isContainerParent)
         return false;
@@ -609,7 +695,7 @@ bool WbRegEnumerateMerged(HANDLE h, ULONG index, ULONG infoClass, PVOID info, UL
         if (shadow && KeyExists(child))
             continue;  // already listed from the shadow
         _snwprintf_s(child, _TRUNCATE, L"%ls\\%ls", delPath, name);
-        if (KeyExists(child))
+        if (IsRegTombstone(child))
             continue;  // deleted inside the sandbox
         if (count++ == index) {
             result = NtEnumerateKey(real, k, infoClass, info, length, resultLength);

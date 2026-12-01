@@ -1,4 +1,4 @@
-// sensor.h - internal interfaces of winbox_hook.dll (the in-process sensor).
+﻿// sensor.h - internal interfaces of winbox_hook.dll (the in-process sensor).
 //
 // Rules for anything reachable from a detour:
 //   * no heap allocation (a detour may run while the caller holds the heap lock)
@@ -13,10 +13,14 @@
 #include <string.h>
 
 // ---------------------------------------------------------------- global state
-extern HMODULE  g_self;
-extern wchar_t  g_selfPath[MAX_PATH];
-extern WbConfig g_cfg;
+extern HMODULE   g_self;
+extern uintptr_t g_selfEnd;            // end of our own image (for "did this come from the sensor?")
+extern wchar_t   g_selfPath[MAX_PATH];
+extern wchar_t   g_pipeName[64];       // this session's random pipe (from the boot block)
+extern wchar_t   g_selfImage[260];     // this process's image path (Win32 form)
+extern WbConfig  g_cfg;
 extern volatile LONG g_active;     // 1 once connected + hooks installed
+inline bool WbIsSelf(uintptr_t a) { return a >= (uintptr_t)g_self && a < g_selfEnd; }
 
 // ---------------------------------------------------------------- reentrancy guard
 // Per-thread depth counter in static TLS. Logging happens only at depth 0, so syscalls
@@ -49,10 +53,11 @@ const wchar_t* WbBaseName(const wchar_t* path);
 struct WbModInfo {
     uintptr_t base;
     bool      plumbing;   // system DLL that only forwards work (kernelbase, advapi32, ...)
+    bool      system;     // loaded from the Windows directory
     wchar_t   name[64];
 };
 void WbModulesInit();
-void WbModulesOnLoad(uintptr_t base, size_t size, PCUNICODE_STRING baseName);
+void WbModulesOnLoad(uintptr_t base, size_t size, PCUNICODE_STRING baseName, PCUNICODE_STRING fullName);
 void WbModulesOnUnload(uintptr_t base);
 // Looks up an address: loaded module table first, then MEM_IMAGE mappings.
 // Returns false if the address is not backed by any image (private / shellcode memory).
@@ -67,6 +72,9 @@ bool WbResolveHandle(HANDLE h, wchar_t* out, size_t cch);
 enum WbHandleFlags : uint32_t {
     WB_H_REDIRECTED = 0x01,   // handle refers to the sandbox copy of the named object
     WB_H_SHADOWED   = 0x02,   // real key handle whose writes were moved to a shadow key
+    WB_H_DELETE_ON_CLOSE = 0x04,  // sandbox file opened with FILE_DELETE_ON_CLOSE: soft-deleted at close
+    WB_H_SOFT_DELETED    = 0x08,  // the program set delete disposition on this (sandbox) file
+    WB_H_IMAGE_SECTION   = 0x10,  // an image section was created from this file handle
 };
 void WbHandlesInit();
 void WbHandleSet(HANDLE h, const wchar_t* name, uint32_t flags = 0);
@@ -103,6 +111,7 @@ void WbFsDirectoryClosed(HANDLE dir);
 void WbFsMarkDeleted(const wchar_t* virt);
 void WbFsUnmarkDeleted(const wchar_t* virt);
 bool WbFsTranslate(const wchar_t* virt, wchar_t* out, size_t cch);   // virtual NT path -> sandbox NT path
+bool WbFsVirtualDevicePath(const wchar_t* virt, wchar_t* out, size_t cch);  // "\??\C:\x" -> "\Device\HarddiskVolumeN\x"
 // Registry
 void   WbRegPrepare(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, bool create, WbRedirect* r);
 void   WbRegMarkDeleted(const wchar_t* virt);
@@ -113,16 +122,61 @@ bool   WbRegEnumerateMerged(HANDLE key, ULONG index, ULONG infoClass, PVOID info
 
 // ---------------------------------------------------------------- ipc
 bool WbIpcConnect(const WbHello& hello);   // connects, sends HELLO, receives g_cfg
-void WbIpcSend(const void* msg, DWORD size);
+void WbIpcStartSender();                   // queue + batching sender thread
+void WbIpcDrain(bool final);               // send everything queued now; final = sender is going away
 // One request/reply exchange on a separate, short-lived connection (guard must be held).
 bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD replySize);
+// Asks the controller to collect evidence from this process's memory (synchronous).
+bool WbIpcCapture(uint32_t kind, const void* addr, uint64_t size, const char* reason, const wchar_t* name,
+                  WbCaptureReply* reply = nullptr);
+
+// ---------------------------------------------------------------- export hooks (exports.cpp)
+// Redirects an ordinary DLL export (EAT + IATs of already-loaded modules). Fails for forwarders.
+bool WbHookExport(HMODULE module, const char* name, void* detour, void** original);
+bool WbHookExportByName(const wchar_t* moduleName, const char* name, void* detour, void** original);
+void WbPatchImports(void* original, void* detour);
+// Is addr on a page of our export stubs? Names the hooked export (what the program believes it patches).
+bool WbExportStubAt(const void* addr, const char** name, const wchar_t** module);
+// Watchdog: restores overwritten export stubs, calls onTampered for each.
+int  WbExportStubsVerify(void (*onTampered)(const char* name, const wchar_t* module));
+
+// ---------------------------------------------------------------- extras (extras.cpp)
+void WbExtrasInit();                                          // after the syscall hooks: export hooks
+void WbOnModuleLoaded(HMODULE module, const wchar_t* baseName);  // loader notification fan-out
+void WbAmsiInit();
+void WbAmsiOnModule(HMODULE module, const wchar_t* baseName);
+void WbRpcInit();
+void WbRpcOnModule(HMODULE module, const wchar_t* baseName);
+void WbUiInit();
+void WbUiOnModule(HMODULE module, const wchar_t* baseName);
+void WbTimeInit();
+void WbTimeOnModule(HMODULE module, const wchar_t* baseName);
+
+// ---------------------------------------------------------------- time warp (timewarp.cpp)
+// Shortens a relative timeout longer than the configured cap (and at least minMs).
+bool     WbTimeCap(const LARGE_INTEGER* timeout, LARGE_INTEGER* out, LONGLONG* requested, LONGLONG minMs);
+void     WbTimeAdvance(LONGLONG startVirtual, LONGLONG requested);  // after a shortened wait
+LONGLONG WbTimeVirtualNow();                                         // FILETIME units, incl. skew
+LONGLONG WbRealNow();                                                // FILETIME units, never warped
 
 // ---------------------------------------------------------------- hook engine
-// Hooks an ntdll syscall stub. *original receives a trampoline that performs the real syscall.
+// Hooks a syscall stub of ntdll (WbHookPrepare) or another stub module such as win32u.
+// *original receives a trampoline that performs the real syscall.
 bool WbHookPrepare(const char* name, void* detour, void** original);
-int  WbHookCommit();   // patches all prepared stubs, returns number installed
+bool WbHookPrepareIn(HMODULE module, const char* name, void* detour, void** original);
+int  WbHookCommit();   // patches all prepared stubs (atomically), returns number installed
 // Re-checks every committed patch; calls onTampered for each overwritten one and restores it.
 int  WbHookVerify(void (*onTampered)(const char* name));
+bool WbHookIsHookedStub(uintptr_t stub);  // lock-free, for the instrumentation callback
+
+// ---------------------------------------------------------------- memory evidence (memory.cpp)
+void WbOwnRegion(const void* base);    // sensor-owned executable allocation (excluded from scans)
+void WbOwnRegionsPublish();            // tells the controller about new ones
+bool WbInTrustedRegion(const void* addr);  // sensor-owned or JIT (system-created) executable memory
+// Asks the controller to dump the allocation containing addr (once per allocation and reason).
+// *file receives the evidence path relative to the session directory.
+bool WbDumpRegion(const void* addr, const char* reason, wchar_t* file = nullptr, size_t cch = 0);
+void WbExitScan();                     // once per process, before it exits
 
 // ---------------------------------------------------------------- syscall monitor (monitor.cpp)
 void WbSyscallTableInit();     // before hooks are committed: reads the pristine ntdll stubs
@@ -134,6 +188,9 @@ const char* WbSyscallNameForStub(const void* stub);
 struct WbEv {
     WbEvent e;
     size_t  n;  // chars used in e.detail
+    bool    systemOrigin;  // every frame up to the first one checked lies in system DLLs
+    bool    viaLibrary;    // between the call and its origin lies a system library other than
+                           // ntdll / kernelbase / kernel32 (the call was made inside e.g. rpcrt4 or winhttp)
 
     void Begin(const char* api, uint16_t category, NTSTATUS status, void* returnAddress, bool stackWalk = true);
     void Add(const wchar_t* fmt, ...);
@@ -142,7 +199,9 @@ struct WbEv {
     void AddHex(const void* p, size_t len, size_t max);
     void AddAscii(const void* p, size_t len, size_t max);
     void AddProcess(DWORD pid);          // " pid=1234(lsass.exe)"
-    void Flag(uint32_t f, const wchar_t* tag = nullptr);  // tag is appended as " [tag]"
+    // tag is appended as " [tag]"; attack is a MITRE ATT&CK technique id ("T1055.012")
+    void Flag(uint32_t f, const wchar_t* tag = nullptr, const char* attack = nullptr);
+    void Attack(const char* technique);
     void Send();
 };
 
@@ -154,6 +213,8 @@ void WbDnsInit();                                          // hooks resolvers al
 void WbDnsOnModule(HMODULE module, const wchar_t* baseName);  // from the DLL load notification
 // Name a fake address was handed out for (simulated DNS), if any.
 bool WbFakeNameForIp(const uint8_t ip[4], wchar_t* out, size_t cch);
+// A connection on `sock` to family/addr/port was rewritten to fakenet: getpeername reports this.
+void WbNetRememberPeer(uintptr_t sock, uint16_t family, const uint8_t* addr, uint16_t port);
 // ws2_32!getsockopt once ws2_32 is loaded (used to tell TCP from UDP sockets), else null.
 typedef int(__stdcall* WbGetSockOpt_t)(uintptr_t s, int level, int optname, char* optval, int* optlen);
 extern WbGetSockOpt_t g_getsockopt;

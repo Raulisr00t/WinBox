@@ -1,4 +1,4 @@
-// generic.cpp - log-only hooks for every Nt* syscall without a dedicated detour.
+﻿// generic.cpp - log-only hooks for every Nt* syscall without a dedicated detour.
 #include "sensor.h"
 #include <wchar.h>
 
@@ -66,6 +66,7 @@ int WbPrepareGenericHooks()
         g_thunks = (BYTE*)VirtualAlloc(nullptr, kMaxGeneric * 32, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!g_thunks)
             return 0;
+        WbOwnRegion(g_thunks);
     }
     const uintptr_t base = (uintptr_t)GetModuleHandleW(L"ntdll.dll");
     auto* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);

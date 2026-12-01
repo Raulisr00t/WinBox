@@ -1,374 +1,466 @@
 # WinBox
 
 **WinBox is a user-mode application sandbox and behaviour analyser for Windows x64.**
-It runs a program inside a disposable AppContainer and gives it a fully simulated file
-system, registry and internet. Every native system call the program makes is observed.
-The real system is never modified.
-
-WinBox is built for two audiences:
-
-- **Malware analysts.** You can run a sample, let its dropper chain play out against a fake
-  internet, and get a timeline of what it did. Evasion attempts such as direct syscalls,
-  unhooking, VM checks, anti-debugging and long sleeps are detected.
-- **Application developers.** You can see exactly which files, registry keys, network
-  endpoints, processes and NT APIs an application touches, and which code made each call.
+It runs a program inside a disposable AppContainer, gives it a copy-on-write file system and
+registry and a simulated internet, observes what it does at the system-call level, collects
+evidence (dropped files, unpacked code, deobfuscated scripts, network traffic) and writes a
+report with MITRE ATT&CK mapping. The real system is never modified.
 
 ```
-> winbox --same-console dropper.exe
+> winbox --sleep-cap 100 dropper.exe
 
-[winbox] fake internet ready (winbox_fakenet pid 41252)
-[winbox] AppContainer WinBox.b6866441b59fa56e6e3c2c6030ca14b2  network: simulated
-06:55:31.102  23344 NET   DNS.GetAddrInfoExW  update.example.com -> 198.19.106.53 [fake answer]
-06:55:31.140  23344 NET   AFD.Connect  198.19.106.53:80 (update.example.com) [simulated by fakenet]
-06:55:31.188  23344 NET   FakeNet.HTTP  GET http://update.example.com/stage2.exe -> 200 WinBox stand-in executable
-06:55:31.201  23344 FILE  NtWriteFile  C:\...\Temp\stage2.exe len=144384 data=4D5A9000.. [PE file written] [sandboxed]
-06:55:31.255  23344 PROC  NtCreateUserProcess  C:\...\Temp\stage2.exe [runs a file dropped in the sandbox]
-06:55:31.270  23344 SYS   Syscall.Direct  syscall instruction executed at private memory 0x... [direct syscall: ntdll bypassed]
+[winbox] sample C:\samples\dropper.exe  sha256 0abbda5c...
+[winbox] sensor attached: pid 33744 C:\Users\me\AppData\Local\Temp\ladacqee\dropper.exe
+11:01:29.901  33744 SYS   NtQueryInformationProcess  class=7 [anti-debug]  @dropper.exe+0x183b  <T1622>
+11:01:30.014  33744 SYS   Syscall.Indirect  jumped to the syscall instruction of hooked NtClose ... [indirect syscall: hook bypassed]  <T1106,T1562.001>
+11:01:30.120  33744 SCPT  AMSI.ScanBuffer  app="PowerShell" "IEX (New-Object Net.WebClient).DownloadString(...)"  [evidence\scripts\001_...txt]
+11:01:31.188  33744 NET   FakeNet.HTTP  update.example.com (74.230.205.4:80)  GET http://update.example.com/stage2.exe -> 200 WinBox stand-in executable
+11:01:31.201  33744 FILE  NtWriteFile  C:\...\Temp\stage2.exe len=144384 data=4D5A9000.. [PE file written] [sandboxed]  <T1105>
+11:01:31.255  33744 PROC  NtCreateUserProcess  C:\...\Temp\stage2.exe [runs a file dropped in the sandbox]  <T1204.002>
+
+================ WinBox behaviour summary ================
+verdict: malicious behaviour   (score 93/100, 14 indicators)
+session: C:\Users\me\AppData\Local\WinBox\sessions\20261201_110129_3f9a   (report.html, report.json, events.jsonl, evidence\, fs\)
 ```
 
 ---
 
 ## Contents
 
-- [Features](#features)
+- [Who it is for](#who-it-is-for)
+- [Quick start](#quick-start)
+- [What WinBox does](#what-winbox-does)
 - [How it works](#how-it-works)
-- [Requirements](#requirements)
-- [Building](#building)
-- [Usage](#usage)
-- [Output](#output)
-- [Project layout](#project-layout)
+- [The session folder](#the-session-folder)
+- [Command line](#command-line)
+- [Detection rules](#detection-rules)
+- [Output formats](#output-formats)
+- [Testing](#testing)
+- [Security model](#security-model)
 - [Limitations](#limitations)
+- [Troubleshooting](#troubleshooting)
+- [Project layout](#project-layout)
 - [Roadmap](#roadmap)
 - [Safety notes](#safety-notes)
 
 ---
 
-## Features
+## Who it is for
+
+- **Malware analysts.** Run a sample, let its dropper chain play out against a fake internet, and
+  get a timeline, a verdict, ATT&CK techniques, the dropped files, the unpacked code and the
+  scripts it really executed. Evasion such as direct and indirect syscalls, unhooking, AMSI/ETW
+  patching, sleep tricks, VM checks and anti-debugging is detected.
+- **Application developers and testers.** See exactly which files, registry keys, network
+  endpoints, processes, RPC interfaces and native APIs an application touches - and which code
+  made each call - without letting it change the machine.
+
+---
+
+## Quick start
+
+Requirements: Windows 10 or 11 x64, Visual Studio 2022 or later with **Desktop development
+with C++** (MSVC, MASM, CMake, Ninja). No administrator rights, no external dependencies.
+
+```bat
+build.cmd                                              :: builds everything into build\bin\
+build\bin\winbox.exe --sleep-cap 100 C:\samples\x.exe   :: analyse a sample
+start %LOCALAPPDATA%\WinBox\sessions                    :: open the results
+```
+
+Self-test (benign programs that exercise every detection, plus the controller fuzzer):
+
+```bat
+powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
+```
+
+---
+
+## What WinBox does
 
 ### Isolation (always on)
 
 | Layer | What WinBox does |
 |---|---|
-| **AppContainer** | Each run gets a fresh container named `WinBox.<16 random bytes>`. The container has no capabilities, and its profile is deleted when the run ends. |
-| **File system** | Copy-on-write. The first write-capable open copies the file into `<session>\fs\...`. Later reads see the sandbox copy. Deletions are recorded under `<session>\deleted\...`, and directory listings merge the real and sandboxed views. |
-| **Registry** | Copy-on-write into a shadow key, `HKCU\Software\WinBox\Sessions\<id>\...`. Values are copied on the first write, subkey enumeration is merged, and deleted keys are hidden. |
-| **Working directory** | Every process starts in `C:\<AppContainer SID>\WinBox`. This folder is opened to the container, so `cmd`, `dir` and relative paths work. It is removed when the run ends. |
-| **Process tree** | Everything runs in a job object. Child processes are followed automatically, including processes created suspended and then hollowed. The tree is killed on timeout or Ctrl+C. |
+| **AppContainer** | Each run gets a fresh container with a random name and no capabilities (no network, no user files). Its profile is archived into the session and deleted afterwards. |
+| **Access grants** | The container is granted access to exactly what it needs (the sensor, the sample, the session's sandbox folders) - for **its own SID only** - and every grant is revoked at the end. |
+| **File system** | Copy-on-write into `<session>\fs`. Directory listings merge the real and sandboxed views. Opens by device path (`\Device\HarddiskVolumeN\...`) are redirected too. |
+| **Soft deletes** | A file the program deletes is hidden behind a marker but **its content is kept** - droppers that delete their payload leave it behind as evidence. Overwritten or re-created sandbox files keep their earlier version in `<session>\history`. |
+| **Registry** | Copy-on-write into a random shadow key under `HKCU\Software`, hidden from the program's enumeration. Deleted keys are tombstoned. |
+| **Process tree** | A job object contains every process, kills the tree on timeout or Ctrl+C, limits the process count, blocks desktop switching, display/system settings, global atoms, shutdown and reading the user's clipboard, and suppresses crash dialogs. |
+| **Sample location** | A sample outside Windows / Program Files runs from a **copy** in a neutral `%TEMP%\<random>` folder, so it never sees the analyst's folder or file names (`--in-place` to opt out). |
 
 ### Simulated internet (always on)
 
-- **DNS always succeeds.** Every name resolves to a stable fake address in `198.18.0.0/15`
-  (RFC 2544 benchmarking range, never routed). The address is derived from the name, so all
-  processes agree on it without coordination. DNS answers never resolve to localhost, so
-  samples cannot use that to detect the sandbox.
-- **Every outbound TCP connect and UDP datagram** is rewritten inside `NtDeviceIoControlFile`
-  (AFD) to a listener of `winbox_fakenet.exe`. Fakenet runs inside the *same* AppContainer,
-  because loopback between processes of one container is allowed without exemptions or admin
-  rights.
-- **Fakenet plays the server:**
-  - **HTTP:** a plausible `200` response. A request for `.exe`, `.dll`, `.scr`, `.bin`, `.dat`
-    or `.msi` receives a harmless stand-in executable, so the dropper's next stage can be
-    observed.
-  - **DNS over UDP:** queries are answered with the same fake addresses.
-  - **SMTP, FTP, POP3, IMAP and IRC:** greetings and acknowledgements, so the client keeps
-    talking.
-  - **TLS:** the ClientHello SNI is captured.
-  - **Other protocols:** data is captured raw.
-- Nothing leaves the machine. Even a connection that slipped past the rewrite would be dropped
-  by Windows, because the container has no network capabilities.
+- **DNS answers every name** with a stable, ordinary-looking public address (derived from the
+  name, so all processes agree). **Random-looking names (DGA, kill switches, "does gibberish
+  resolve?" checks) get NXDOMAIN**, like on the real internet (`--resolve-all` to change).
+- **Every outbound TCP connection and UDP datagram** is rewritten inside
+  `NtDeviceIoControlFile` (AFD) to `winbox_fakenet.exe`, which runs in the same container and
+  plays the server: HTTP (stand-in executables and scripts for downloads), DNS over UDP,
+  SMTP/FTP/POP3/IMAP/IRC dialogues, TLS ClientHello / SNI capture, raw capture.
+- `getpeername` reports the address the program connected to, not loopback.
+- **All traffic is written to `net\traffic.pcap`** as if it had happened on the wire, ready for
+  Wireshark, Zeek or Suricata.
+- Nothing leaves the machine: the container has no network capability.
 
 ### Observation
 
-- **427 hooked NT syscalls per process.**
-  - About 45 have dedicated decoders for file, registry, process and thread, memory, section,
-    network (AFD), mutex, driver and anti-debug calls.
-  - Every other standard `Nt*` stub gets a log-only hook through a shared assembly entry. That
-    hook logs the name, the first four arguments and the status.
-- **Origin attribution.** Each event records the first stack frame outside system DLLs
-  (`app.exe+0x1a2b`). Frames in private, unbacked memory are flagged, which marks shellcode.
-- **DNS resolver hooks** cover `GetAddrInfoW`, `getaddrinfo`, `GetAddrInfoExW`,
-  `gethostbyname` and `DnsQuery_W/_A/_UTF8/Ex`. They are installed through export-table
-  redirection, so they also apply to `GetProcAddress` callers and to modules loaded later.
-- **Image load and unload events** come from the loader's DLL notifications.
-
-### Evasion detection
-
-| Indicator | Detection |
+| Source | What is captured |
 |---|---|
-| Direct syscall | A process instrumentation callback sees a `syscall` instruction executed outside ntdll or win32u. The syscall is named when the classic stub shape is present. |
-| Syscall made by unbacked code | An ntdll stub returned into private memory, which usually means shellcode calling ntdll directly. |
-| Unhooking | A watchdog verifies every ntdll patch once a second, then reports and restores any that were overwritten. |
-| Blinding the monitor | Attempts to replace the instrumentation callback are reported and ignored. |
-| Code patching | `NtProtectVirtualMemory` making image code writable is flagged. This catches AMSI and ETW patches and inline unhooking. |
-| Injection | Cross-process allocate, write, protect, map, thread creation, APC queuing, context changes and unmapping (hollowing) are flagged. |
-| VM and sandbox checks | Lookups of VirtualBox, VMware, QEMU and Sandboxie artifacts in files and the registry, and firmware table queries, are flagged. |
-| Anti-debug | `ProcessDebugPort`, `ProcessDebugObjectHandle`, `ProcessDebugFlags`, `ThreadHideFromDebugger`, kernel debugger queries and debug-register changes are flagged. |
-| Sleep evasion | Long sleeps are flagged. `--sleep-cap` shortens them. |
-| Persistence | Writes to Run keys, Winlogon, IFEO, Services and similar locations are flagged. |
-| Dropped executables | PE files written to disk are flagged, and so is starting a process from a file dropped in the sandbox. |
+| **ntdll syscall hooks** (~430) | Dedicated decoders for files, registry, processes, threads, memory, sections, AFD networking, mutexes, drivers, transactions, anti-debug; log-only traces for every other `Nt*` call. |
+| **win32u hooks** | Keyboard polling and hooks, raw-input sinks, clipboard reads, screen capture (`BitBlt` from the screen), analysis-tool window probing, `BlockInput`. |
+| **AMSI** | Every buffer PowerShell, WSH (JScript/VBScript), Office VBA and .NET hand to AMSI - i.e. the **deobfuscated** code - is saved to `evidence\scripts`. |
+| **RPC / COM** | RPC interface + procedure for every NDR client call (service control manager, task scheduler, event log, LSA, SAM, DRSUAPI, ...), COM class activations (WMI, Task Scheduler, BITS, Shell, MMC, UAC-bypass classes, ...). Attempts are recorded even when the sandbox denies them. |
+| **DNS resolver** | `GetAddrInfo*`, `gethostbyname`, `DnsQuery*`. |
+| **Origin attribution** | Each event names the first non-system frame (`app.exe+0x1a2b`, `jit:0x...` for .NET/script JIT code, or `unbacked:0x...` for shellcode). Calls made by Windows' own DLLs on their own behalf are marked and not treated as the program's intent. |
+| **Image loads** | From the loader's DLL notifications. |
+
+### Evasion and tampering detection
+
+| Technique | Detection | ATT&CK |
+|---|---|---|
+| Direct syscall | Instrumentation callback sees a `syscall` executed outside ntdll / win32u | T1106 |
+| **Indirect syscall** (SysWhispers3, HellsHall) | A hooked stub's `syscall` instruction returned somewhere other than the sensor's trampoline | T1106, T1562.001 |
+| Syscalls from shellcode | An ntdll stub returned into private, non-image memory | T1620 |
+| Unhooking | Watchdog verifies every syscall patch and export hook each second, reports and restores them | T1562.001 |
+| Clean ntdll copies | `\KnownDlls\ntdll.dll` opened, ntdll mapped from disk, ntdll read out of another process | T1562.001 |
+| AMSI / ETW / WLDP patching | Code made writable in `amsi.dll`, at `EtwEventWrite`/`NtTraceEvent`, in `wldp.dll`, or a monitored export patched | T1562.001, T1562.006 |
+| Blinding the monitor | Instrumentation-callback replacement attempts ignored; removal via direct syscall noticed by a heartbeat and re-armed | T1562.001 |
+| Injection | Cross-process allocate / write / protect / map / thread / APC / context / unmap | T1055.x |
+| Process ghosting, doppelgänging, herpaderping | Image sections from delete-pending or transacted files, image files changed after section creation, `NtCreateProcessEx` (those children are followed and instrumented too) | T1055.013 |
+| Module stomping / phantom DLLs | Exit scan compares executable image pages with the file on disk (relocations and loader patches excluded); images without a file are reported | T1055 |
+| Sleep evasion | Long sleeps, waits and timers; `--sleep-cap` shortens them **and advances the clocks** (`GetTickCount`, QPC, system time) so the skip is not visible | T1497.003 |
+| VM / sandbox / analysis-tool checks | VirtualBox, VMware, QEMU, Sandboxie artefacts, firmware tables, debugger and monitoring-tool window classes | T1497.001, T1622 |
+| Anti-debug | Debug port / object / flags queries, `ThreadHideFromDebugger`, debug registers, kernel debugger queries | T1622 |
+| Persistence, credential access, discovery, impact | Built-in heuristics plus [detection rules](#detection-rules) (Run keys, services, scheduled tasks, LSASS, browser stores, shadow-copy deletion, LOLBins, ...) | various |
+
+### Evidence collection
+
+Collected by the **controller** (outside the sandbox, in folders the container cannot access):
+
+- **Memory dumps** (`evidence\memory`) when private memory becomes executable, a thread or APC
+  starts in private memory, code makes syscalls from private memory, and at process exit
+  (all private executable memory, modified image code, images without a file). JIT heaps of
+  .NET and script engines are recognised and skipped. Files end in `.bin_` / `.pe_` so they
+  cannot be started by accident.
+- **Script content** (`evidence\scripts`) from AMSI.
+- **Dropped files** - everything in `fs\` and `history\`, hashed (SHA-256), PE files marked.
+- **Optional YARA** scan of all of it (`--yara rules.yar`, uses `yara64.exe`).
 
 ---
 
 ## How it works
 
 ```
- winbox.exe (controller, medium integrity)
- ├─ creates session dir, registry shadow root, random AppContainer, job object
- ├─ named pipe server  \\.\pipe\winbox_events  (sensors, fakenet, network requests)
+ winbox.exe  (controller, medium integrity)
+ ├─ session folder, random registry shadow key, random AppContainer, job object
+ ├─ pipe server \\.\pipe\<random>    - every message validated, sender pid from the pipe
+ ├─ evidence collector (ReadProcessMemory), rules engine, reports
  │
- ├─ AppContainer WinBox.<random> ───────────────────────────────────────────────┐
- │   winbox_fakenet.exe        loopback listeners (TCP/UDP, IPv4/IPv6)          │
- │                             plays HTTP / DNS / SMTP / ... servers            │
- │                                                                              │
- │   target.exe  ── winbox_hook.dll (sensor, injected before first instruction) │
- │     │  ntdll Nt* stubs patched → detours → trampolines → original syscall    │
- │     │  copy-on-write FS + registry, AFD rewrite → fakenet, DNS fakes          │
- │     │  instrumentation callback + watchdog                                   │
- │     └─ child.exe ── winbox_hook.dll (injected when its first thread resumes) │
- └──────────────────────────────────────────────────────────────────────────────┘
+ └─ AppContainer <random> ─────────────────────────────────────────────────────────────┐
+     winbox_fakenet.exe   loopback listeners, plays the servers, writes traffic.pcap   │
+                          (hidden from the sample's process list)                      │
+     sample.exe   ── winbox_hook.dll  (loaded through the import table, before the     │
+       │                               sample's TLS callbacks and DLL initialisers)    │
+       │   ntdll + win32u stubs patched atomically -> detours -> trampolines -> syscall │
+       │   copy-on-write FS/registry, AFD rewrite -> fakenet, DNS, AMSI, RPC/COM, clocks│
+       │   instrumentation callback + watchdog; events batched by a sender thread      │
+       └─ child.exe ── winbox_hook.dll  (injected when its first thread is resumed)    │
+     ──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Hooking engine.** On x64 Windows 10 and 11, every `Nt*` export in ntdll is the same 32-byte
-stub (`mov r10, rcx; mov eax, SSN; test [7FFE0308h], 1; jne; syscall; ret; int 2Eh; ret`).
-WinBox overwrites its first 14 bytes with an absolute jump to the detour. The trampoline
-re-executes the first instructions and jumps back to the untouched `syscall` and `int 2Eh`
-tail, so the kernel transition still happens from ntdll's own code. No disassembler or
-third-party hooking library is involved.
+**Injection.** Before the target's first thread runs, the controller (or, for children, the
+parent's sensor) allocates a block right after the image and points the image's import directory
+at it: `[winbox_hook.dll] + the original descriptors` (the technique of Detours'
+`DetourUpdateProcessWithDll`). The loader therefore loads the sensor while initialising the
+process, on the main thread, **before the program's TLS callbacks and the `DllMain` of the DLLs
+it imports**. The sensor restores the original import directory and frees the block. If that is
+not possible, a remote `LoadLibraryW` thread is used instead (`--inject-thread` forces it).
 
-**Reentrancy.** A per-thread depth counter in static TLS ensures the sensor's own syscalls
-(pipe writes, name lookups, file copies) are never logged or redirected. Detours never
-allocate from the heap, and every read of caller memory is SEH-protected.
+**Hooking engine.** Every `Nt*` / `NtUser*` / `NtGdi*` export is the same 32-byte stub. WinBox
+replaces its first 8 bytes with `jmp rel32` + the original bytes 5..7 in **one aligned 8-byte
+interlocked store** (other threads see the old or the new instruction, never a torn one). The
+jump goes to a relay slot within 2 GB of the module; the slot's trampoline re-executes
+`mov r10, rcx; mov eax, SSN` and jumps back to the untouched `syscall` in the module, so the
+kernel transition still happens from the system DLL's own code. No disassembler, no
+third-party library.
 
-**Child processes.** `NtCreateUserProcess` is forced to create the first thread suspended.
-The sensor is injected when that thread is first resumed, which is after any process-hollowing
-tampering. The image path attribute is rewritten so that executables dropped into the sandbox
-can actually be started.
+**Export hooks** (DNS, AMSI, RPC/COM, clocks, sockets) redirect the export table entry to a
+stub near the module and patch already-bound import tables, so `GetProcAddress` and late
+imports bind to them as well. The watchdog verifies these stubs too.
 
-**Protocol.** The sensors, fakenet and controller exchange fixed-size messages over a
-message-mode named pipe (`common/wb_protocol.h`). Network requests use their own short-lived
-connections, so they never interleave with the event stream.
+**Events.** Detours build variable-length records and put them in an in-process queue; a sender
+thread packs them into batches. During process start-up (loader lock held), when the queue is
+full, and while the process exits, events are written synchronously - none are dropped.
+
+**Reentrancy.** A per-thread depth counter in static TLS keeps the sensor's own system calls
+out of the log and out of the redirection; detours never allocate from the heap and every
+read of caller memory is SEH-protected.
 
 ---
 
-## Requirements
+## The session folder
 
-- Windows 10 or 11, x64.
-- Visual Studio 2022 or later with the **Desktop development with C++** workload. The
-  workload provides MSVC, MASM, CMake and Ninja.
-- No administrator rights are needed to build or run.
-- No external dependencies.
+`%LOCALAPPDATA%\WinBox\sessions\<date>_<time>_<id>\` (or `--session-dir`):
 
----
-
-## Building
-
-```bat
-build.cmd
-```
-
-The script locates Visual Studio, configures CMake with Ninja (Release, static CRT) and builds
-everything into `build\bin\`:
-
-| File | Purpose |
+| Path | Contents |
 |---|---|
-| `winbox.exe` | Controller (run this) |
-| `winbox_hook.dll` | In-process sensor |
-| `winbox_fakenet.exe` | Simulated internet |
-| `winbox_fakepayload.exe` | Harmless stand-in served for downloaded executables |
-| `behavior_sample.exe` | Benign test program that exercises every detection |
+| `report.html` | Human-readable report: verdict, ATT&CK techniques, indicators, process tree, evidence, network, files, registry |
+| `report.json` | The same, machine-readable |
+| `iocs.txt` | Domains, URLs, endpoints, mutexes, SHA-256 of PE evidence |
+| `events.jsonl` | Every event (see [Output formats](#output-formats)) |
+| `evidence\memory\`, `evidence\scripts\` | Memory dumps and AMSI content (collected by the controller) |
+| `fs\C\...` | Every file the program created or changed, laid out by drive |
+| `deleted\` | Deletion markers (the deleted files themselves stay in `fs\`) |
+| `history\` | Earlier versions of files the program overwrote or re-created |
+| `net\traffic.pcap` | All simulated network traffic |
+| `acprofile\` | Files the program left in its AppContainer profile |
+| `session.ini` | What `winbox --clean` needs to remove the session (registry shadow key, temp folder) |
 
-To build manually from a *Developer Command Prompt*:
-
-```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-```
+`winbox --clean` removes all stored sessions, including their registry shadow keys.
 
 ---
 
-## Usage
+## Command line
 
 ```
 winbox [options] <program> [args...]
+winbox --clean
 ```
 
 | Option | Description |
 |---|---|
-| `-o, --out <file>` | JSONL event log (default `winbox_<timestamp>.jsonl`) |
-| `--timeout <sec>` | Kill the whole process tree after `<sec>` seconds |
-| `--sleep-cap <ms>` | Shorten sleeps longer than `<ms>` (defeats sleep-based evasion) |
+| `--timeout <sec>` | Stop after `<sec>` seconds; memory of still-running processes is scanned first |
+| `--sleep-cap <ms>` | Shorten sleeps, waits and timers longer than `<ms>`; clocks advance by the skipped time |
 | `--same-console` | Run console programs in the current console (default: a new console) |
-| `--session-dir <dir>` | Where sandboxed files go (default `%LOCALAPPDATA%\WinBox\sessions\<time>`) |
+| `--copy` / `--in-place` | Run a copy from a neutral temp folder (default outside Windows / Program Files) / run where it is |
+| `--session-dir <dir>` | Where the session goes |
+| `-o, --out <file>` | Event log (default `<session>\events.jsonl`) |
+| `-v, --verbose` / `-q, --quiet` | Print every event / only flagged events and the summary |
+| `--rules <file>` | Detection rules (default `rules\default.rules` next to `winbox.exe`) |
+| `--yara <rules>` / `--yara-exe <path>` | Scan evidence and dropped files with YARA |
 | `--no-children` | Do not follow child processes |
-| `--no-stack` | Disable call-stack origin attribution (faster) |
+| `--no-stack` | No origin attribution (faster) |
 | `--log-reads` | Also log `NtReadFile` |
-| `--no-syscall-monitor` | Disable direct/indirect syscall detection |
-| `--no-trace-all` | Only the decoded syscalls, no log-only hooks on the remaining `Nt*` calls |
-| `-v, --verbose` | Print every event (the default hides noisy reads, lookups and traces) |
-| `-q, --quiet` | Print only flagged events and the summary |
+| `--no-syscall-monitor` | No direct / indirect syscall detection |
+| `--no-trace-all` | Only decoded syscalls, no log-only traces |
+| `--no-dumps` / `--no-amsi` / `--no-timewarp` / `--no-ui` / `--no-rpc` | Switch individual sensors off |
+| `--resolve-all` | Answer random-looking names too (default: NXDOMAIN) |
+| `--inject-thread` | Compatibility: inject from a remote thread after start-up (misses TLS callbacks) |
 
-### Examples
+Examples:
 
 ```bat
-:: Analyse a sample for at most two minutes, defeating sleep-based evasion
-winbox --timeout 120 --sleep-cap 100 C:\samples\invoice.exe
+:: malware: two minutes, time bombs defused, YARA over the evidence
+winbox --timeout 120 --sleep-cap 100 --yara C:\rules\all.yar C:\samples\invoice.exe
 
-:: Interactive, sandboxed shell
-winbox --same-console C:\Windows\System32\cmd.exe
+:: an installed application, in place, quiet console, full log kept
+winbox -q "C:\Program Files\MyApp\MyApp.exe" --some-arg
 
-:: Profile an application quietly, keep the full trace for later
-winbox -q -o app_trace.jsonl "C:\Program Files\MyApp\MyApp.exe" --some-arg
+:: a script through PowerShell: AMSI shows the deobfuscated code
+winbox --sleep-cap 100 powershell.exe -ExecutionPolicy Bypass -File C:\samples\stage1.ps1
 
-:: Self-test: every detection, the fake internet and a full dropper chain
-winbox --same-console --sleep-cap 100 build\bin\behavior_sample.exe
+:: interactive sandboxed shell
+winbox --same-console cmd.exe
 ```
 
-> **Note:** the AppContainer can only read files that grant access to *ALL APPLICATION
-> PACKAGES*. WinBox grants this automatically for the target executable and its own binaries.
-> Other input files the program needs must be placed in the working directory or made
-> readable to the container. This is the same boundary that keeps a sample away from your
-> personal files.
+> The AppContainer can only read files that grant access to it. WinBox grants this for the program
+> file and its own binaries. In copy mode only the program file is copied; if it needs other files
+> (DLLs, configuration, input data), run it with `--in-place` from a folder whose files are readable
+> by AppContainers, or bundle what it needs into a self-contained program.
 
 ---
 
-## Output
+## Detection rules
+
+Rules add detections without rebuilding. `rules\default.rules` ships with ~30 rules (ransomware
+notes, shadow-copy deletion, LOLBins, encoded PowerShell, AMSI-bypass strings, persistence,
+credential stores, crypto wallets, discovery commands, pastebin / tunnelling hosts, ...).
+
+```
+rule:      Shadow copies deleted
+api:       NtCreateUserProcess          (wildcards * and ?, several separated by ',')
+category:  proc                         (file reg proc mem net sys image ui rpc script)
+contains:  vssadmin | delete shadows    (any of these substrings, case-insensitive)
+all:       delete | shadows             (all of these substrings)
+not:       /?                           (none of these substrings)
+severity:  high                         (low | medium | high)
+attack:    T1490                        (ATT&CK technique id(s))
+origin:    program                      (skip calls made by Windows' own DLLs on their own behalf)
+```
+
+Matching is against the event's `detail` text. Matches appear in the console as
+`{rule: name}`, in `events.jsonl` under `rules`, and as indicators in the reports.
+
+---
+
+## Output formats
 
 ### Console
 
-There is one line per event:
-
 ```
-time         pid    category  api  detail  -> status  @origin
+time          pid   category  api  detail  -> status  @origin  {rule: ...}  <ATT&CK>
 ```
 
-Lines are coloured by category. Suspicious events, unbacked origins and blocked operations
-are highlighted. At the end of the run WinBox prints a behaviour summary with these
-sections:
+Colours by category; red = medium/high severity or unbacked origin, yellow = low severity or
+altered by the sandbox. The summary lists the verdict and score, process tree, files, registry,
+DNS, simulated traffic, endpoints, mutexes, AMSI content, evidence and indicators.
 
-- process tree
-- files written, deleted and renamed
-- registry values set and deleted
-- DNS lookups
-- what the sample sent to the fake internet
-- network endpoints
-- named mutexes
-- indicators
-- call counts
-
-### JSONL log
-
-Each line is one JSON record:
+### events.jsonl
 
 ```json
-{"type":"event","seq":42,"pid":23344,"tid":18200,"cat":5,"api":"FakeNet.HTTP",
- "status":"0x00000000","target_pid":0,"caller":"0x0","time":"2026-11-29T14:55:31.188Z",
- "flags":["modified"],"origin":"fakenet",
- "detail":"update.example.com (198.19.106.53:80)  GET http://update.example.com/stage2.exe ..."}
+{"type":"event","seq":42,"pid":23344,"tid":18200,"cat":5,"api":"FakeNet.HTTP","status":"0x00000000",
+ "target_pid":0,"caller":"0x0","time":"2026-12-01T14:55:31.188Z","severity":0,"attack":"",
+ "flags":["modified"],"rules":[],"origin":"fakenet",
+ "detail":"update.example.com (74.230.205.4:80)  GET http://update.example.com/stage2.exe ..."}
 ```
 
 | `type` | Meaning |
 |---|---|
-| `process` | A sensor attached: pid, ppid, image, command line |
+| `process` | A sensor attached (pid, ppid, image, command line) |
 | `event` | One observed operation |
 | `detach` | A sensor's process ended |
 | `note` | A controller message |
 
-**Event flags**
-
 | Flag | Meaning |
 |---|---|
-| `suspicious` | Matches an evasion, injection or persistence heuristic |
-| `unbacked` | A stack frame lies outside every loaded image |
+| `suspicious` | Matches an evasion / injection / persistence / spyware heuristic |
+| `unbacked` | A stack frame lies outside every image and every known JIT region |
 | `remote` | Targets another process |
-| `exec` | Executable memory is involved |
-| `modified` | WinBox altered the call (sandboxed, faked, capped) |
-| `blocked` | WinBox refused the operation |
-| `internal` | Done by system code on behalf of a documented API (for example, `CreateProcess` writing the child's parameters) |
+| `exec` | Executable memory involved |
+| `modified` / `blocked` | The sandbox altered / refused the operation |
+| `internal` | Done by system code for a documented API (e.g. `CreateProcess` writing the child's parameters) |
+| `system-origin` | The calling code is a Windows DLL acting on its own behalf |
 | `trace` | Log-only syscall trace |
-| `precall` | Logged before the call; the status is meaningless |
+| `precall` | Logged before the call; status is meaningless |
+| `evidence` | Evidence was saved for this event |
 
-### Session artefacts
+`severity`: 0 none, 1 low, 2 medium, 3 high. The verdict score adds 12 per high, 4 per medium
+and 1 per low indicator (capped at 100): ≥ 50 *malicious behaviour*, ≥ 20 *suspicious*.
 
-These are kept after the run for inspection:
+---
 
-- `%LOCALAPPDATA%\WinBox\sessions\<time>\fs\` holds every file the program created or
-  modified, including dropped payloads, laid out by drive (`fs\C\Users\...`).
-- `%LOCALAPPDATA%\WinBox\sessions\<time>\deleted\` holds markers for files deleted inside the
-  sandbox.
-- `HKCU\Software\WinBox\Sessions\<time>\` holds the registry shadow tree.
+## Testing
 
-Delete these folders and keys when you no longer need them.
+| Program | Purpose |
+|---|---|
+| `behavior_sample.exe` | Benign program performing classic malware behaviour (drops, registry, VM checks, shellcode, direct syscall, unhooking, dropper chain) |
+| `evasion_tests.exe` | Benign implementations of evasion and spyware techniques: TLS callback, indirect syscall, KnownDlls / disk ntdll, ETW and AMSI patch patterns, AMSI scan, long waits with clock checks, DGA lookup, `getpeername`, process-list and file-name fingerprints, keylogger patterns, clipboard, screen capture, window probing, service creation, Task Scheduler COM, self-delete |
+| `proto_fuzz.exe` | Attacks the controller from inside the sandbox: forged events, duplicate HELLO, fakenet impersonation, unterminated strings, hostile capture requests, garbage and oversized messages |
+
+`tests\run_tests.ps1` runs all three plus `cmd.exe` (copy-on-write) and `powershell.exe`
+(compatibility, AMSI) and checks 44 expected results. CI (`.github/workflows/ci.yml`) builds and
+runs it on every push.
+
+---
+
+## Security model
+
+| Boundary | Guarantee |
+|---|---|
+| **AppContainer + job** | The enforcement boundary. Even code that bypasses every hook (direct syscalls) cannot write outside the container's granted folders, reach the network, or escape the job. |
+| **Sensor** | Runs inside the analysed process. It observes and redirects; a sample can see it and tamper with it. Tampering is detected and reported (unhooking, callback removal, export patching), and evidence is collected outside the sample's reach. |
+| **Controller** | Treats everything from the sandbox as hostile: the sender's pid comes from the pipe, only processes of the session's job are accepted, fakenet messages only from the fakenet process, one sensor per process, every record size-checked, every string force-terminated, everything escaped in JSON/HTML. Built with `/sdl /guard:cf`. Verified by `proto_fuzz`. |
+| **Evidence** | Memory and scripts are read by the controller with `ReadProcessMemory` and stored in a folder the container cannot access. |
+
+A sample can still forge or suppress events *about itself* (it shares the address space with the
+sensor) - an inherent property of in-process user-mode monitoring.
+
+---
+
+## Limitations
+
+- **x64 only.** 32-bit (WoW64) programs are not instrumented.
+- **The sensor is visible** to a determined sample (loaded module, patched stubs, instrumentation
+  callback). WinBox removes the obvious fingerprints (random pipe/container/registry names,
+  public-looking fake IPs, NXDOMAIN for random names, real peer addresses, virtual file names
+  for sandboxed handles, hidden helper process, neutral sample folder) but cannot hide itself
+  from code that looks for it.
+- **Direct syscalls are detected, not intercepted.** Isolation for such calls is the
+  AppContainer's (writes outside the sandbox fail instead of being redirected).
+- **HTTPS is not terminated.** The SNI is recorded and the connection closed.
+- **Clock warp** covers the Win32 / ntdll clock APIs; `RDTSC` and direct reads of
+  `KUSER_SHARED_DATA` still show real time.
+- **Processes started outside the job** (services, WMI providers, the task scheduler, COM
+  out-of-process servers) are not monitored - the *request* is recorded through the RPC/COM
+  logging, and the AppContainer denies most of them.
+- **Registry handles opened before the sensor loaded** may show stale values after a sandboxed
+  write.
+- `GetFinalPathNameByHandle` with drive-letter output fails inside any AppContainer (no access
+  to the mount manager); `VOLUME_NAME_NT` works and shows the virtual path.
+
+---
+
+## Troubleshooting
+
+- **A program behaves differently under WinBox.** Find the responsible hook with
+  `set WINBOX_SKIP_HOOKS=NtCreateFile,NtOpenFile` (comma-separated syscall names left unhooked),
+  narrowing the list down. Also try `--inject-thread` and the `--no-*` switches.
+- **"the sensor did not attach"**: the program may be 32-bit, or not readable by the container.
+- **Store apps** (e.g. `notepad.exe` on Windows 11) are activated by a broker outside the job and
+  run unmonitored.
 
 ---
 
 ## Project layout
 
 ```
-common/       wire protocol, native API definitions, injector, fake-address function
-controller/   winbox.exe: options, AppContainer/job/session setup, pipe server, report
+common/       wire protocol, native API definitions, injector, fake addresses / DGA heuristic
+controller/   winbox.exe
+  main.cpp       options, session / AppContainer / job / grants, injection, end of run, --clean
+  session.cpp    pipe server (validated), events, console, summary
+  evidence.cpp   memory dumps, exit scans (file comparison), AMSI content, dropped files
+  rules.cpp      detection rules engine
+  report.cpp     report.html, report.json, iocs.txt
+  util.cpp       JSON/HTML, SHA-256, random names, per-container access grants
 hook/         winbox_hook.dll, the sensor
-  engine.cpp        ntdll stub patching, trampolines, patch verification
-  detours.cpp       dedicated syscall detours (decoding, isolation, network rewrite)
-  generic.cpp       log-only hooks for every other Nt* syscall (+ generic_thunk.asm)
-  isolation.cpp     copy-on-write file system and registry
-  dirmerge.cpp      merged directory listings
-  dns.cpp           resolver hooks (EAT/IAT), fake DNS answers
-  monitor.cpp       instrumentation callback (+ monitor_thunk.asm), hook watchdog
-  runtime.cpp       reentrancy guard, safe memory access, module map, handle table
-  ipc.cpp           pipe client, event builder
-  dllmain.cpp       sensor bootstrap
-fakenet/      winbox_fakenet.exe (simulated internet) and winbox_fakepayload.exe
-tests/        behavior_sample.exe: benign program that triggers every detection
+  dllmain.cpp    bootstrap (boot block from the import table)
+  engine.cpp     atomic stub patching for ntdll and win32u, trampolines, verification
+  detours.cpp    dedicated syscall detours (decoding, isolation, network rewrite, evasion)
+  generic.cpp    log-only hooks for every other Nt* syscall (+ generic_thunk.asm)
+  isolation.cpp  copy-on-write file system and registry, soft deletes, history
+  dirmerge.cpp   merged directory listings
+  exports.cpp    export (EAT/IAT) hooking, stub verification
+  dns.cpp        resolver hooks, NXDOMAIN policy, getpeername
+  amsi.cpp       AMSI content capture
+  rpc.cpp        RPC interfaces and COM classes (+ precall_thunk.asm)
+  ui.cpp         win32u: keyboard, clipboard, screen, window probing
+  timewarp.cpp   sleep/wait capping support and clock warp
+  memory.cpp     evidence requests, sensor-owned / JIT regions
+  monitor.cpp    instrumentation callback (+ monitor_thunk.asm), watchdog, heartbeat
+  runtime.cpp    reentrancy guard, safe memory access, module map, handle table
+  ipc.cpp        pipe client, event queue and batching sender, event builder
+fakenet/      winbox_fakenet.exe (simulated internet, pcap writer), winbox_fakepayload.exe
+rules/        default.rules
+tests/        behavior_sample, evasion_tests, proto_fuzz, run_tests.ps1
 ```
-
----
-
-## Limitations
-
-WinBox is a **user-mode** sandbox. Its sensor runs inside the analysed process, so its
-guarantees are bounded accordingly:
-
-- **x64 only.** 32-bit (WoW64) programs are not instrumented.
-- **The sensor is visible.** A determined sample can find the injected DLL, the patched
-  stubs and the instrumentation callback. Tampering is detected and reported, but it cannot
-  be prevented from user mode.
-- **Direct syscalls are detected, not intercepted.** File, registry and network isolation
-  rely on the ntdll hooks. The AppContainer and job object remain the enforcement boundary
-  for anything that bypasses them.
-- **HTTPS is not terminated.** Fakenet records the SNI and closes the connection, so
-  HTTPS-only droppers stop at that point.
-- **The simulated network is visible to `getpeername`,** which returns `127.0.0.1`. `DnsQuery*`
-  answers only A records.
-- **Processes started outside the job escape monitoring.** Examples are processes started
-  through services, WMI, the Task Scheduler or COM servers. Store-app activation (for
-  example `notepad.exe` on Windows 11) behaves the same way.
-- **Registry handles opened before the sensor loaded** can show stale values after a
-  sandboxed write.
-- **Some `Ex` variants are traced but not yet decoded,** for example
-  `NtAllocateVirtualMemoryEx` and `NtMapViewOfSectionEx`.
 
 ---
 
 ## Roadmap
 
-1. TLS termination in fakenet (generated certificate, trusted inside the sandbox) so HTTPS
-   droppers proceed.
-2. Decoders for the remaining `Ex` syscalls, `getpeername` and `getsockname` consistency, and
-   IPv6 DNS answers.
-3. An ETW-based observer for processes started outside the job (services, WMI, scheduled
-   tasks).
-4. **Hyper-V micro-VM backend.** Each analysis runs in a disposable, snapshot-restored VM,
-   with hypervisor-level (EPT-based) syscall tracing that leaves no artefacts in the guest.
+1. **TLS termination** in fakenet (SChannel server with a generated certificate) together with
+   in-sensor certificate-validation hooks, so HTTPS droppers proceed.
+2. **Kernel components** (the user-mode limits above): image-load notification + kernel APC
+   injection, a file-system minifilter and registry callbacks for copy-on-write that direct
+   syscalls cannot bypass, a WFP callout for networking, process-creation callbacks to follow
+   work started through services / WMI / the task scheduler, `ObRegisterCallbacks` to protect
+   the sensor.
+3. **ETW consumer** (administrator mode) for processes started outside the job.
+4. **Hyper-V micro-VM backend**: snapshot-restored VM per analysis, EPT-based syscall tracing
+   with no artefacts in the guest.
 
 ---
 
 ## Safety notes
 
-- WinBox reduces risk, but it is not a guarantee. **Analyse real malware only on a dedicated
-  analysis machine or VM** that you can restore, never on a machine holding data you care
-  about.
-- The real internet is never contacted by design. Even so, keep the analysis machine on an
-  isolated network.
-- `behavior_sample.exe` is benign. Its network tests target unroutable TEST-NET and
-  `.invalid` addresses, its "direct syscall" uses an invalid service number, and everything
-  it creates is removed or sandboxed.
+- WinBox reduces risk; it is not a guarantee. **Analyse real malware only on a dedicated analysis
+  machine or VM** that you can restore, never on a machine holding data you care about.
+- The real internet is never contacted by design. Keep the analysis machine on an isolated
+  network anyway.
+- Evidence files are live malware code. They are stored with non-executable extensions
+  (`.bin_`, `.pe_`); handle them accordingly.
+- The test programs are benign: their network targets are reserved names and addresses, their
+  "patches" restore the original protection without changing a byte, hooks are removed at once,
+  and everything they create stays inside the sandbox.

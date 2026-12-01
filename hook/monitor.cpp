@@ -1,14 +1,24 @@
-// monitor.cpp - detection of syscalls that bypass ntdll, and of hook tampering.
+﻿// monitor.cpp - detection of syscalls that bypass the hooks, and of tampering with the sensor.
 //
 // Instrumentation callback (ProcessInstrumentationCallback): runs on every kernel -> user
 // return with the resume address.
 //   * resume address outside ntdll / win32u, right after a `syscall` instruction
 //       -> the program executed its own syscall instruction ("direct syscall")
-//   * resume address inside an ntdll stub, but that stub's return address (top of the user
-//     stack) lies in private, non-image memory
+//   * resume address right after the `syscall` of a stub WE hooked, while the stub's return
+//     address (top of the user stack) is not inside the sensor
+//       -> someone jumped straight to that stub's syscall instruction with their own SSN
+//          ("indirect syscall": SysWhispers3, HellsHall, ...). Our own trampolines always
+//          return into the sensor, so this rule has no false positives from normal calls.
+//   * resume address inside an unhooked ntdll stub whose return address lies in private,
+//     non-image memory
 //       -> a syscall issued on behalf of shellcode / unbacked code
-// Watchdog thread: verifies once a second that the ntdll stub patches are intact (unhooking),
-// restores them, and re-arms the instrumentation callback.
+// Watchdog thread (once a second):
+//   * verifies the stub patches (unhooking) and restores them,
+//   * checks that the callback ran at all since the last check: the watchdog's own Sleep()
+//     returns through it, so silence means the callback was removed or replaced by a direct
+//     NtSetInformationProcess - reported, then re-armed,
+//   * dumps memory that the callback asked for (dumping from inside the callback itself could
+//     run at a point where the interrupted thread holds locks).
 #include "sensor.h"
 #include <wchar.h>
 
@@ -32,12 +42,19 @@ SyscallName g_names[1024];
 int         g_nameCount = 0;
 
 volatile LONG g_monitorActive = 0;
+volatile LONG g_icTicks = 0;      // incremented on every callback invocation (heartbeat)
 thread_local int t_inCallback = 0;
 
 // Each distinct site is reported once.
 uintptr_t g_reported[256];
 volatile LONG g_reportedCount = 0;
 SRWLOCK g_reportLock = SRWLOCK_INIT;
+
+// Addresses the callback wants dumped, processed by the watchdog.
+uintptr_t     g_dumpQueue[32];
+const char*   g_dumpReason[32];
+volatile LONG g_dumpCount = 0;
+SRWLOCK       g_dumpLock = SRWLOCK_INIT;
 
 bool FirstReport(uintptr_t key)
 {
@@ -52,6 +69,19 @@ bool FirstReport(uintptr_t key)
         fresh = false;  // table full: stay quiet rather than flood
     ReleaseSRWLockExclusive(&g_reportLock);
     return fresh;
+}
+
+void QueueDump(uintptr_t addr, const char* reason)
+{
+    if (!(g_cfg.flags & WB_CFG_DUMPS))
+        return;
+    AcquireSRWLockExclusive(&g_dumpLock);
+    if (g_dumpCount < (LONG)_countof(g_dumpQueue)) {
+        g_dumpQueue[g_dumpCount] = addr;
+        g_dumpReason[g_dumpCount] = reason;
+        ++g_dumpCount;
+    }
+    ReleaseSRWLockExclusive(&g_dumpLock);
 }
 
 Range TextSection(HMODULE m)
@@ -95,25 +125,46 @@ void Describe(WbEv& ev, uintptr_t addr)
         ev.Add(L"private memory 0x%p", (void*)addr);
 }
 
-void Report(const char* api, uintptr_t site, uintptr_t returnTo, const char* syscall, bool directSyscall)
+enum class Kind { Direct, Indirect, FromUnbacked };
+
+void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall)
 {
+    const char* api = kind == Kind::Direct ? "Syscall.Direct" : kind == Kind::Indirect ? "Syscall.Indirect" : "Syscall.FromUnbacked";
     WbEv ev;
     ev.Begin(api, WB_CAT_SYS, 0, (void*)(returnTo ? returnTo : site));
     ev.e.flags |= WB_F_SUSPICIOUS | WB_F_PRECALL;
     WbModInfo mi;
-    const bool backed = WbLookupAddress((void*)(directSyscall ? site : returnTo), &mi);
+    const uintptr_t codeAt = kind == Kind::Direct ? site : returnTo;
+    const bool backed = WbLookupAddress((void*)codeAt, &mi);
     if (!backed)
         ev.e.flags |= WB_F_UNBACKED;
-    if (directSyscall) {
+    switch (kind) {
+    case Kind::Direct:
         ev.Add(L"syscall instruction executed at ");
         Describe(ev, site - 2);
         if (syscall)
             ev.Add(L" (%hs)", syscall);
-        ev.Add(L" [direct syscall: ntdll bypassed]");
-    } else {
+        ev.Flag(0, L"direct syscall: ntdll bypassed", "T1106,T1562.001");
+        break;
+    case Kind::Indirect:
+        ev.Add(L"jumped to the syscall instruction of hooked %hs, returning to ", syscall ? syscall : "stub");
+        Describe(ev, returnTo);
+        ev.Flag(0, L"indirect syscall: hook bypassed", "T1106,T1562.001");
+        break;
+    case Kind::FromUnbacked:
         ev.Add(L"%hs returned to ", syscall ? syscall : "syscall");
         Describe(ev, returnTo);
-        ev.Add(L" [syscall made on behalf of unbacked code]");
+        ev.Flag(0, L"syscall made on behalf of unbacked code", "T1620");
+        break;
+    }
+    // Dump right away: shellcode is often freed moments later. This runs inside the callback on
+    // the thread that just made the syscall (its own shellcode context), and t_inCallback keeps
+    // the capture's own syscalls from re-entering.
+    if (!backed) {
+        wchar_t file[260];
+        if (WbDumpRegion((const void*)codeAt, kind == Kind::Direct ? "direct syscall site" : "code making syscalls from private memory",
+                         file, _countof(file)))
+            ev.Flag(WB_F_EVIDENCE, file);
     }
     ev.Send();
 }
@@ -123,30 +174,41 @@ void Report(const char* api, uintptr_t site, uintptr_t returnTo, const char* sys
 // Called from WbInstrumentationThunk on every kernel -> user transition. Keep it cheap.
 extern "C" void WbInstrumentationHandler(uintptr_t resume, uintptr_t* userRsp)
 {
+    ++g_icTicks;
     if (!g_monitorActive || !WbTlsReady() || t_inCallback)
         return;
     t_inCallback = 1;
 
-    if (g_ntdllText.contains(resume)) {
-        // Return from an ntdll stub's syscall: resume points at the stub's `ret`.
+    if (g_ntdllText.contains(resume) || g_win32uText.contains(resume)) {
+        // Return from a stub's syscall: resume points at the stub's `ret` (+0x14), or at the
+        // `ret` after `int 2Eh` (+0x17).
         const BYTE* p = (const BYTE*)resume;
-        if (p[0] == 0xC3 && p[-2] == 0x0F && p[-1] == 0x05) {
-            uintptr_t returnTo = 0;
-            if (WbSafeRead((const uintptr_t*)userRsp, returnTo) && returnTo) {
+        uintptr_t stub = 0;
+        if (p[0] == 0xC3 && p[-2] == 0x0F && p[-1] == 0x05)
+            stub = resume - 0x14;
+        else if (p[0] == 0xC3 && p[-2] == 0xCD && p[-1] == 0x2E)
+            stub = resume - 0x17;
+        uintptr_t returnTo = 0;
+        if (stub && WbSafeRead((const uintptr_t*)userRsp, returnTo) && returnTo) {
+            if (WbHookIsHookedStub(stub)) {
+                // our trampolines always return into the sensor
+                if (!WbIsSelf(returnTo) && FirstReport(returnTo))
+                    Report(Kind::Indirect, resume, returnTo, NameForStub(stub));
+            } else if (g_ntdllText.contains(resume)) {
                 WbModInfo mi;
-                if (!WbLookupAddress((void*)returnTo, &mi) && FirstReport(returnTo))
-                    Report("Syscall.FromUnbacked", resume, returnTo, NameForStub(resume - 0x14), false);
+                if (!WbLookupAddress((void*)returnTo, &mi) && !WbInTrustedRegion((void*)returnTo) && FirstReport(returnTo))
+                    Report(Kind::FromUnbacked, resume, returnTo, NameForStub(stub));
             }
         }
-    } else if (!g_win32uText.contains(resume)) {
+    } else {
         BYTE before[12];
         if (WbSafeCopy(before, (const BYTE*)resume - 12, sizeof(before)) && before[10] == 0x0F && before[11] == 0x05 &&
-            FirstReport(resume)) {
+            !WbInTrustedRegion((void*)resume) && FirstReport(resume)) {
             // `mov r10, rcx ; mov eax, SSN ; syscall` - name the syscall when the classic stub shape is there
             const char* name = nullptr;
             if (before[2] == 0x4C && before[3] == 0x8B && before[4] == 0xD1 && before[5] == 0xB8)
                 name = NameForSsn(*(DWORD*)(before + 6));
-            Report("Syscall.Direct", resume, 0, name, true);
+            Report(Kind::Direct, resume, 0, name);
         }
     }
     t_inCallback = 0;
@@ -192,19 +254,61 @@ static void OnTampered(const char* name)
 {
     WbEv ev;
     ev.Begin("Hook.Tampered", WB_CAT_SYS, 0, nullptr);
-    ev.e.flags |= WB_F_SUSPICIOUS | WB_F_PRECALL;
-    ev.Add(L"%hs: ntdll stub was overwritten (unhooking) - hook restored", name);
+    ev.e.flags |= WB_F_PRECALL;
+    ev.Add(L"%hs: syscall stub was overwritten (unhooking) - hook restored", name);
+    ev.Flag(WB_F_SUSPICIOUS, nullptr, "T1562.001");
+    ev.Send();
+}
+
+static void OnExportTampered(const char* name, const wchar_t* module)
+{
+    WbEv ev;
+    ev.Begin("Hook.Tampered", WB_CAT_SYS, 0, nullptr);
+    ev.e.flags |= WB_F_PRECALL;
+    ev.Add(L"%ls!%hs: overwritten - restored", module, name);
+    if (_wcsicmp(module, L"amsi.dll") == 0)
+        ev.Flag(WB_F_SUSPICIOUS, L"AMSI bypass", "T1562.001");
+    else
+        ev.Flag(WB_F_SUSPICIOUS, L"monitored API patched", "T1562.001");
     ev.Send();
 }
 
 static DWORD WINAPI Watchdog(LPVOID)
 {
     WbEnterForce();  // this thread's own syscalls are never logged
+    bool reportedBlind = false;
     for (;;) {
+        const LONG before = g_icTicks;
         Sleep(1000);
         WbHookVerify(OnTampered);
-        if (g_cfg.flags & WB_CFG_SYSCALL_MONITOR)
+        WbExportStubsVerify(OnExportTampered);
+        WbOwnRegionsPublish();  // JIT / self-patching regions found since the last round
+        if (g_monitorActive) {
+            // The return from our own Sleep passes through the callback. No tick at all means
+            // the process's instrumentation callback is no longer ours.
+            if (g_icTicks == before && !reportedBlind) {
+                reportedBlind = true;
+                WbEv ev;
+                ev.Begin("Monitor.CallbackRemoved", WB_CAT_SYS, 0, nullptr);
+                ev.e.flags |= WB_F_PRECALL;
+                ev.Add(L"the instrumentation callback was removed or replaced (direct NtSetInformationProcess?) - re-armed");
+                ev.Flag(WB_F_SUSPICIOUS, L"anti-monitoring", "T1562.001");
+                ev.Send();
+            }
             ArmCallback();
+        }
+        // dumps requested by the callback
+        uintptr_t addr[_countof(g_dumpQueue)];
+        const char* reason[_countof(g_dumpQueue)];
+        LONG n;
+        AcquireSRWLockExclusive(&g_dumpLock);
+        n = g_dumpCount;
+        memcpy(addr, g_dumpQueue, sizeof(uintptr_t) * n);
+        memcpy(reason, g_dumpReason, sizeof(char*) * n);
+        g_dumpCount = 0;
+        ReleaseSRWLockExclusive(&g_dumpLock);
+        for (LONG i = 0; i < n; ++i)
+            WbDumpRegion((const void*)addr[i], reason[i]);
     }
 }
 
@@ -213,9 +317,7 @@ void WbSyscallMonitorInit()
     g_win32uText = TextSection(GetModuleHandleW(L"win32u.dll"));
     if (g_cfg.flags & WB_CFG_SYSCALL_MONITOR) {
         g_monitorActive = 1;
-        WbEnterForce();  // our own NtSetInformationProcess detour must let this one through
-        NTSTATUS st = ArmCallback();
-        WbLeave();
+        NTSTATUS st = ArmCallback();  // caller holds the guard: our detour lets it through
         if (!NT_SUCCESS(st)) {
             g_monitorActive = 0;
             WbInfo(L"syscall monitor unavailable (NtSetInformationProcess 0x%08X)", (unsigned)st);

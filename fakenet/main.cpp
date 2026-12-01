@@ -1,10 +1,16 @@
-// winbox_fakenet.exe - the simulated internet of a WinBox session.
+﻿// winbox_fakenet.exe - the simulated internet of a WinBox session.
+//
+//   winbox_fakenet --pipe \\.\pipe\<name> --net-dir <session>\net
 //
 // Runs inside the sample's own AppContainer (loopback between processes of the same container
 // is allowed without exemptions or capabilities). It keeps pools of loopback listeners; the
 // sensor rewrites every outbound connection / datagram to one of them, and the controller tells
 // us (MAP messages) which original destination each listener stands for. We then play the
 // server: HTTP, DNS, mail/FTP/IRC greetings, TLS ClientHello capture, raw capture.
+//
+// Every conversation is also written to <net-dir>\traffic.pcap as if it had happened on the
+// wire between the sandbox (10.0.2.15 / 2001:db8::15) and the original destination, so the
+// traffic can be inspected with Wireshark or fed to Zeek / Suricata.
 #define FD_SETSIZE 512
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -30,16 +36,207 @@ struct Mapping {
     std::wstring host;
 };
 
+std::wstring          g_pipeName;
+std::wstring          g_netDir;
+bool                  g_resolveAll = false;  // --resolve-all: answer random-looking names too
 SOCKET                g_socks[WB_FN_KINDS][WB_FAKENET_POOL];
 Mapping               g_map[WB_FN_KINDS][WB_FAKENET_POOL];
 std::mutex            g_mapMu, g_logMu;
 HANDLE                g_logPipe = INVALID_HANDLE_VALUE;
 std::vector<char>     g_payload;  // harmless stand-in for downloaded executables
 
+// ===================================================================== pcap
+
+class Pcap {
+public:
+    void Open(const std::wstring& path)
+    {
+        if (_wfopen_s(&f_, path.c_str(), L"wb") != 0 || !f_) {
+            f_ = nullptr;
+            return;
+        }
+        struct {
+            uint32_t magic = 0xA1B2C3D4;
+            uint16_t major = 2, minor = 4;
+            int32_t  zone = 0;
+            uint32_t sigfigs = 0, snaplen = 262144, linktype = 101;  // LINKTYPE_RAW: packets start with the IP header
+        } hdr;
+        fwrite(&hdr, sizeof(hdr), 1, f_);
+        fflush(f_);
+    }
+
+    // One IP packet carrying a TCP segment or UDP datagram.
+    void Packet(bool v6, const uint8_t* src, const uint8_t* dst, uint16_t sport, uint16_t dport, bool tcp, uint32_t seq,
+                uint32_t ack, uint8_t tcpFlags, const char* data, size_t len)
+    {
+        if (!f_)
+            return;
+        if (len > 60000)
+            len = 60000;
+        std::vector<uint8_t> p;
+        const size_t l4 = tcp ? 20 : 8;
+        const size_t ipLen = (v6 ? 40 : 20);
+        p.resize(ipLen + l4 + len);
+        uint8_t* ip = p.data();
+        uint8_t* t = ip + ipLen;
+        if (v6) {
+            ip[0] = 0x60;
+            Put16(ip + 4, (uint16_t)(l4 + len));
+            ip[6] = tcp ? 6 : 17;
+            ip[7] = 64;
+            memcpy(ip + 8, src, 16);
+            memcpy(ip + 24, dst, 16);
+        } else {
+            ip[0] = 0x45;
+            Put16(ip + 2, (uint16_t)(ipLen + l4 + len));
+            Put16(ip + 4, (uint16_t)(id_++));
+            ip[6] = 0x40;  // don't fragment
+            ip[8] = 64;
+            ip[9] = tcp ? 6 : 17;
+            memcpy(ip + 12, src, 4);
+            memcpy(ip + 16, dst, 4);
+            Put16(ip + 10, Checksum(ip, 20, 0));
+        }
+        Put16(t, sport);
+        Put16(t + 2, dport);
+        if (tcp) {
+            Put32(t + 4, seq);
+            Put32(t + 8, ack);
+            t[12] = 5 << 4;
+            t[13] = tcpFlags;
+            Put16(t + 14, 65535);
+        } else {
+            Put16(t + 4, (uint16_t)(8 + len));
+        }
+        if (len)
+            memcpy(t + l4, data, len);
+        // transport checksum over the pseudo header
+        uint32_t sum = 0;
+        const size_t alen = v6 ? 16 : 4;
+        for (size_t i = 0; i < alen; i += 2)
+            sum += (src[i] << 8 | src[i + 1]) + (dst[i] << 8 | dst[i + 1]);
+        sum += (uint32_t)(tcp ? 6 : 17) + (uint32_t)(l4 + len);
+        Put16(t + (tcp ? 16 : 6), Checksum(t, l4 + len, sum));
+
+        FILETIME ft;
+        GetSystemTimePreciseAsFileTime(&ft);
+        const uint64_t us = ((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) / 10;
+        struct {
+            uint32_t sec, usec, incl, orig;
+        } rec{(uint32_t)(us / 1000000), (uint32_t)(us % 1000000), (uint32_t)p.size(), (uint32_t)p.size()};
+        std::lock_guard<std::mutex> lock(mu_);
+        fwrite(&rec, sizeof(rec), 1, f_);
+        fwrite(p.data(), 1, p.size(), f_);
+        fflush(f_);
+    }
+
+private:
+    static void Put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v >> 8), p[1] = (uint8_t)v; }
+    static void Put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v; }
+    static uint16_t Checksum(const uint8_t* d, size_t n, uint32_t sum)
+    {
+        for (size_t i = 0; i + 1 < n; i += 2)
+            sum += (d[i] << 8) | d[i + 1];
+        if (n & 1)
+            sum += d[n - 1] << 8;
+        while (sum >> 16)
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        const uint16_t r = (uint16_t)~sum;
+        return r ? r : 0xFFFF;
+    }
+    FILE*      f_ = nullptr;
+    std::mutex mu_;
+    uint16_t   id_ = 1;
+};
+Pcap g_pcap;
+
+const uint8_t kClient4[4] = {10, 0, 2, 15};
+const uint8_t kClient6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15};
+
+// A TCP conversation as seen on the wire.
+class TcpTrace {
+public:
+    TcpTrace(const Mapping& m, uint16_t clientPort) : m_(m), cport_(clientPort)
+    {
+        v6_ = m.family == AF_INET6 && memcmp(m.addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) != 0;
+        if (v6_) {
+            memcpy(server_, m.addr, 16);
+        } else {
+            memcpy(server_, m.family == AF_INET ? m.addr : m.addr + 12, 4);
+        }
+        cseq_ = 0x1000 + GetTickCount() * 7;
+        sseq_ = 0x8000 + GetTickCount() * 13;
+        Pkt(true, 0x02, nullptr, 0);   // SYN
+        ++cseq_;
+        Pkt(false, 0x12, nullptr, 0);  // SYN-ACK
+        ++sseq_;
+        Pkt(true, 0x10, nullptr, 0);   // ACK
+    }
+    ~TcpTrace()
+    {
+        Pkt(true, 0x11, nullptr, 0);  // FIN-ACK
+        ++cseq_;
+        Pkt(false, 0x11, nullptr, 0);
+        ++sseq_;
+        Pkt(true, 0x10, nullptr, 0);
+    }
+    void Client(const char* d, size_t n) { Data(true, d, n); }
+    void Server(const char* d, size_t n) { Data(false, d, n); }
+
+private:
+    void Data(bool fromClient, const char* d, size_t n)
+    {
+        for (size_t off = 0; off < n; off += 1400) {
+            const size_t chunk = n - off < 1400 ? n - off : 1400;
+            Pkt(fromClient, 0x18, d + off, chunk);  // PSH-ACK
+            (fromClient ? cseq_ : sseq_) += (uint32_t)chunk;
+        }
+    }
+    void Pkt(bool fromClient, uint8_t flags, const char* d, size_t n)
+    {
+        const uint8_t* client = v6_ ? kClient6 : kClient4;
+        if (fromClient)
+            g_pcap.Packet(v6_, client, server_, cport_, m_.port, true, cseq_, flags == 0x02 ? 0 : sseq_, flags, d, n);
+        else
+            g_pcap.Packet(v6_, server_, client, m_.port, cport_, true, sseq_, cseq_, flags, d, n);
+    }
+    Mapping  m_;
+    uint16_t cport_;
+    bool     v6_ = false;
+    uint8_t  server_[16] = {};
+    uint32_t cseq_ = 0, sseq_ = 0;
+};
+
+// A server-side socket that records everything it sends and receives.
+struct Conn {
+    SOCKET    s;
+    TcpTrace* trace;
+    int Recv(char* buf, int len)
+    {
+        int n = recv(s, buf, len, 0);
+        if (n > 0)
+            trace->Client(buf, (size_t)n);
+        return n;
+    }
+    void Send(const std::string& data)
+    {
+        size_t off = 0;
+        while (off < data.size()) {
+            int n = send(s, data.data() + off, (int)(data.size() - off), 0);
+            if (n <= 0)
+                break;
+            trace->Server(data.data() + off, (size_t)n);
+            off += (size_t)n;
+        }
+    }
+};
+
+// ===================================================================== controller link
+
 HANDLE ConnectPipe()
 {
     for (int i = 0; i < 50; ++i) {
-        HANDLE h = CreateFileW(WB_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(g_pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             DWORD mode = PIPE_READMODE_MESSAGE;
             SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
@@ -47,7 +244,7 @@ HANDLE ConnectPipe()
         }
         if (GetLastError() != ERROR_PIPE_BUSY)
             return INVALID_HANDLE_VALUE;
-        WaitNamedPipeW(WB_PIPE_NAME, 200);
+        WaitNamedPipeW(g_pipeName.c_str(), 200);
     }
     return INVALID_HANDLE_VALUE;
 }
@@ -112,17 +309,6 @@ Mapping WaitMapping(int kind, int index)
     return Mapping{};
 }
 
-void SendAll(SOCKET s, const std::string& data)
-{
-    size_t off = 0;
-    while (off < data.size()) {
-        int n = send(s, data.data() + off, (int)(data.size() - off), 0);
-        if (n <= 0)
-            break;
-        off += (size_t)n;
-    }
-}
-
 // ===================================================================== HTTP
 
 std::string HeaderValue(const std::string& headers, const char* name)
@@ -148,12 +334,12 @@ bool EndsWithI(const std::string& s, const char* suffix)
     return s.size() >= n && _stricmp(s.c_str() + s.size() - n, suffix) == 0;
 }
 
-void ServeHttp(SOCKET s, const Mapping& m, std::string data)
+void ServeHttp(Conn& c, const Mapping& m, std::string data)
 {
     // read until end of headers
     while (data.find("\r\n\r\n") == std::string::npos && data.size() < 64 * 1024) {
         char buf[4096];
-        int n = recv(s, buf, sizeof(buf), 0);
+        int n = c.Recv(buf, sizeof(buf));
         if (n <= 0)
             break;
         data.append(buf, n);
@@ -164,7 +350,7 @@ void ServeHttp(SOCKET s, const Mapping& m, std::string data)
     const size_t contentLength = (size_t)atoll(HeaderValue(head, "content-length").c_str());
     while (body.size() < contentLength && body.size() < 1024 * 1024) {
         char buf[8192];
-        int n = recv(s, buf, sizeof(buf), 0);
+        int n = c.Recv(buf, sizeof(buf));
         if (n <= 0)
             break;
         body.append(buf, n);
@@ -215,7 +401,7 @@ void ServeHttp(SOCKET s, const Mapping& m, std::string data)
     std::string reply = "HTTP/1.1 200 OK\r\nServer: Apache\r\nContent-Type: " + type +
                         "\r\nContent-Length: " + std::to_string(method == "HEAD" ? 0 : content.size()) +
                         "\r\nConnection: close\r\n\r\n" + content;
-    SendAll(s, reply);
+    c.Send(reply);
     text += L"  -> 200 " + Widen(served) + L" (" + std::to_wstring(content.size()) + L" bytes)";
     Log(m, "FakeNet.HTTP", text);
 }
@@ -248,11 +434,13 @@ std::wstring TlsSni(const std::string& d)
 
 // ===================================================================== TCP
 
-void ServeTcp(SOCKET s, int kind, int index)
+void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
 {
     const Mapping m = WaitMapping(kind, index);
     DWORD timeout = 4000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+    TcpTrace trace(m, clientPort);
+    Conn c{s, &trace};
 
     // Server-speaks-first protocols get a greeting.
     const char* banner = nullptr;
@@ -264,10 +452,10 @@ void ServeTcp(SOCKET s, int kind, int index)
     case 6667: banner = ":irc.example.com NOTICE * :*** Looking up your hostname\r\n"; break;
     }
     if (banner)
-        SendAll(s, banner);
+        c.Send(banner);
 
     char buf[8192];
-    int n = recv(s, buf, sizeof(buf), 0);
+    int n = c.Recv(buf, sizeof(buf));
     if (n <= 0) {
         Log(m, "FakeNet.TCP", L"connected, client sent nothing");
         closesocket(s);
@@ -277,7 +465,7 @@ void ServeTcp(SOCKET s, int kind, int index)
     static const char* const kMethods[] = {"GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "CONNECT "};
     for (const char* meth : kMethods)
         if (first.rfind(meth, 0) == 0) {
-            ServeHttp(s, m, first);
+            ServeHttp(c, m, first);
             closesocket(s);
             return;
         }
@@ -295,11 +483,11 @@ void ServeTcp(SOCKET s, int kind, int index)
     for (int rounds = 0; rounds < 64 && all.size() < 64 * 1024; ++rounds) {
         if (smtp) {
             const bool data = all.find("DATA\r\n") != std::string::npos && all.find("\r\n.\r\n") == std::string::npos;
-            SendAll(s, data && first.find("DATA\r\n") != std::string::npos ? "354 go ahead\r\n" : "250 OK\r\n");
+            c.Send(data && first.find("DATA\r\n") != std::string::npos ? "354 go ahead\r\n" : "250 OK\r\n");
         } else if (banner) {
-            SendAll(s, m.port == 110 ? "+OK\r\n" : m.port == 21 ? "230 OK\r\n" : "OK\r\n");
+            c.Send(m.port == 110 ? "+OK\r\n" : m.port == 21 ? "230 OK\r\n" : "OK\r\n");
         }
-        n = recv(s, buf, sizeof(buf), 0);
+        n = c.Recv(buf, sizeof(buf));
         if (n <= 0)
             break;
         first.assign(buf, n);
@@ -319,7 +507,7 @@ std::string DnsAnswer(const char* q, int n, std::wstring* name)
     int p = 12;
     while (p < n && q[p]) {
         int len = (unsigned char)q[p];
-        if (p + 1 + len > n)
+        if (len > 63 || p + 1 + len > n)
             return {};
         if (!qname.empty())
             qname += '.';
@@ -333,19 +521,36 @@ std::string DnsAnswer(const char* q, int n, std::wstring* name)
     *name = Widen(qname);
 
     std::string r(q, qend);
-    r[2] = (char)0x81;  // QR, RD
-    r[3] = (char)0x80;  // RA, NOERROR
     r[4] = 0; r[5] = 1;                       // QDCOUNT
-    r[6] = 0; r[7] = qtype == 1 ? 1 : 0;      // ANCOUNT (A only)
     r[8] = r[9] = r[10] = r[11] = 0;
+    if (!g_resolveAll && WbLooksRandomName(name->c_str())) {  // same policy as the sensor's resolver hooks
+        r[2] = '\x81';
+        r[3] = '\x83';                    // RA, NXDOMAIN
+        r[6] = r[7] = 0;
+        return r;
+    }
+    r[2] = '\x81';  // QR, RD
+    r[3] = '\x80';  // RA, NOERROR
+    r[6] = 0; r[7] = qtype == 1 ? 1 : 0;      // ANCOUNT (A only)
     if (qtype == 1) {
         uint8_t ip[4];
         WbFakeIpForName(name->c_str(), ip);
-        const char ans[] = {(char)0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4};  // ptr, A, IN, TTL 300, len 4
+        const char ans[] = {'\xC0', 0x0C, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4};  // ptr, A, IN, TTL 300, len 4
         r.append(ans, sizeof(ans));
         r.append((const char*)ip, 4);
     }
     return r;
+}
+
+void TraceUdp(const Mapping& m, uint16_t clientPort, bool fromClient, const char* d, size_t n)
+{
+    const bool v6 = m.family == AF_INET6 && memcmp(m.addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) != 0;
+    const uint8_t* server = v6 ? m.addr : (m.family == AF_INET ? m.addr : m.addr + 12);
+    const uint8_t* client = v6 ? kClient6 : kClient4;
+    if (fromClient)
+        g_pcap.Packet(v6, client, server, clientPort, m.port, false, 0, 0, 0, d, n);
+    else
+        g_pcap.Packet(v6, server, client, m.port, clientPort, false, 0, 0, 0, d, n);
 }
 
 void ServeUdp(int kind, int index)
@@ -357,16 +562,23 @@ void ServeUdp(int kind, int index)
     if (n <= 0)
         return;
     const Mapping m = WaitMapping(kind, index);
+    const uint16_t cport = ntohs(from.ss_family == AF_INET6 ? ((sockaddr_in6*)&from)->sin6_port : ((sockaddr_in*)&from)->sin_port);
+    TraceUdp(m, cport, true, buf, (size_t)n);
     if (m.port == 53) {
         std::wstring name;
         std::string reply = DnsAnswer(buf, n, &name);
         if (!reply.empty()) {
             sendto(g_socks[kind][index], reply.data(), (int)reply.size(), 0, (sockaddr*)&from, fromLen);
-            uint8_t ip[4];
-            WbFakeIpForName(name.c_str(), ip);
-            wchar_t ipText[32];
-            swprintf_s(ipText, L"%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-            Log(m, "FakeNet.DNS", L"query " + name + L" -> " + ipText);
+            TraceUdp(m, cport, false, reply.data(), reply.size());
+            if ((unsigned char)reply[3] == 0x83) {
+                Log(m, "FakeNet.DNS", L"query " + name + L" -> NXDOMAIN (random-looking name)");
+            } else {
+                uint8_t ip[4];
+                WbFakeIpForName(name.c_str(), ip);
+                wchar_t ipText[32];
+                swprintf_s(ipText, L"%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+                Log(m, "FakeNet.DNS", L"query " + name + L" -> " + ipText);
+            }
             return;
         }
     }
@@ -384,6 +596,7 @@ void ControlLoop(HANDLE pipe)
             break;
         if (n != sizeof(msg) || msg.h.kind != WB_MSG_FAKENET_MAP || msg.kind >= WB_FN_KINDS || msg.index >= WB_FAKENET_POOL)
             continue;
+        msg.host[_countof(msg.host) - 1] = 0;
         Mapping m;
         m.valid = true;
         m.requesterPid = msg.requesterPid;
@@ -419,12 +632,27 @@ void LoadPayload()
 
 }  // namespace
 
-int wmain()
+int wmain(int argc, wchar_t** argv)
 {
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--resolve-all") == 0)
+            g_resolveAll = true;
+        else if (i + 1 >= argc)
+            break;
+        else if (wcscmp(argv[i], L"--pipe") == 0)
+            g_pipeName = argv[++i];
+        else if (wcscmp(argv[i], L"--net-dir") == 0)
+            g_netDir = argv[++i];
+    }
+    if (g_pipeName.empty())
+        return 2;
+
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
         return 1;
     LoadPayload();
+    if (!g_netDir.empty())
+        g_pcap.Open(g_netDir + L"\\traffic.pcap");
 
     WbFakeNetHello hello{};
     hello.h = {sizeof(hello), WB_MSG_FAKENET_HELLO, WB_PROTOCOL_VERSION};
@@ -488,9 +716,13 @@ int wmain()
                 if (kind == WB_FN_UDP4 || kind == WB_FN_UDP6) {
                     ServeUdp(kind, i);
                 } else {
-                    SOCKET c = accept(s, nullptr, nullptr);
+                    sockaddr_storage peer{};
+                    int plen = sizeof(peer);
+                    SOCKET c = accept(s, (sockaddr*)&peer, &plen);
+                    const uint16_t cport = ntohs(peer.ss_family == AF_INET6 ? ((sockaddr_in6*)&peer)->sin6_port
+                                                                            : ((sockaddr_in*)&peer)->sin_port);
                     if (c != INVALID_SOCKET)
-                        std::thread(ServeTcp, c, kind, i).detach();
+                        std::thread(ServeTcp, c, kind, i, cport).detach();
                 }
             }
         }
