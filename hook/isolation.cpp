@@ -170,6 +170,16 @@ bool IsDeletedMarker(const wchar_t* markerNt)
     return Exists(markerNt, &dir) && !dir;
 }
 
+// Clean view (common/wb_view.h): is the REAL object at this "\??\C:\..." path visible to the program?
+bool RealVisible(const wchar_t* dos)
+{
+    if (!(g_cfg.flags & WB_CFG_CLEAN_VIEW))
+        return true;
+    wchar_t lower[600];
+    WbViewLower(dos + 4, lower, _countof(lower));  // "c:\..."
+    return WbViewPathVisible(g_cfg.view, lower);
+}
+
 bool ParentExists(const wchar_t* dos)
 {
     wchar_t parent[600];
@@ -182,7 +192,15 @@ bool ParentExists(const wchar_t* dos)
     MapUnder(g_fsRoot, parent, sb, _countof(sb));
     wchar_t del[700];
     MapUnder(g_delRoot, parent, del, _countof(del));
-    return Exists(sb) || (Exists(parent) && !IsDeletedMarker(del));
+    if (Exists(sb))
+        return true;
+    if (IsDeletedMarker(del) || !RealVisible(parent))
+        return false;  // deleted inside the sandbox, or hidden by the clean view
+    if (Exists(parent))
+        return true;
+    // The container may not even query folders such as the user's Desktop: the controller can.
+    WbDirEntry e{};
+    return WbFsRealEntry(parent, &e) && (e.attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 // ===================================================================== registry helpers
@@ -407,8 +425,15 @@ static void FsPrepareImpl(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, ULONG disp,
     const bool deleted = IsDeletedMarker(del);
     bool sbDir = false, realDir = false;
     const bool inSandbox = Exists(r->target, &sbDir);
-    const bool realExists = !deleted && Exists(dos, &realDir);
     const bool creates = disp == FILE_SUPERSEDE || disp == FILE_CREATE || disp == FILE_OPEN_IF || disp == FILE_OVERWRITE_IF;
+    // Clean view: the user's own real files do not exist for the program. Reads of them fail
+    // with "not found"; writes create a new file in the sandbox (never a copy of the real one).
+    const bool hidden = !RealVisible(dos);
+    if (hidden && !inSandbox && !creates) {
+        r->notFound = true;
+        return;
+    }
+    const bool realExists = !deleted && !hidden && Exists(dos, &realDir);
 
     // Deletes are soft: the sandbox copy may still exist (as evidence) behind a deletion marker.
     bool inSb = inSandbox;
@@ -474,6 +499,19 @@ bool WbFsDeniedDirectoryFallback(POBJECT_ATTRIBUTES oa, WbRedirect* r)
     WbFormatObjectPath(oa, raw, _countof(raw));
     if (!ToDosPath(raw, dos, _countof(dos)))
         return false;
+    // Only for folders that really exist (the controller can see them): otherwise "cd C:\nonexistent"
+    // would succeed. The drive root always exists.
+    const bool root = dos[6] == 0 || (dos[6] == L'\\' && dos[7] == 0);
+    if (!root && (g_cfg.flags & WB_CFG_REAL_LISTINGS)) {
+        wchar_t probe[600];
+        wcsncpy_s(probe, dos, _TRUNCATE);
+        size_t n = wcslen(probe);
+        while (n > 7 && probe[n - 1] == L'\\')
+            probe[--n] = 0;
+        WbDirEntry e{};
+        if (!WbFsRealEntry(probe, &e) || !(e.attributes & FILE_ATTRIBUTE_DIRECTORY))
+            return false;
+    }
     wcsncpy_s(r->virt, dos, _TRUNCATE);
     MapUnder(g_fsRoot, dos, r->target, _countof(r->target));
     EnsureParents(r->target);

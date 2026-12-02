@@ -162,6 +162,9 @@ const Clsid kClsids[] = {
     {L"00000566-0000-0010-8000-00aa006d2ea4", L"ADODB.Stream", "T1105"},
     {L"0d43fe01-f093-11cf-8940-00a0c9054228", L"Scripting.FileSystemObject", nullptr},
     {L"dc12a687-737f-11cf-884d-00aa004b2e24", L"WbemObjectTextSrc (WMI)", "T1047"},
+    // Windows 11 stubs such as System32\calc.exe hand over to the Store app through this broker
+    {L"6c3ee638-b588-4d7d-b30a-e7e36759305d", L"Packaged app activation broker", nullptr},
+    {L"45ba127d-10a8-46ea-8ab7-56ea9078943c", L"ApplicationActivationManager (packaged apps)", nullptr},
 };
 
 const Clsid* FindClsid(const wchar_t* text)

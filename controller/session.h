@@ -1,4 +1,4 @@
-// session.h - receives sensor connections, writes the event log, collects evidence and builds
+﻿// session.h - receives sensor connections, writes the event log, collects evidence and builds
 // the behaviour summary and report.
 #pragma once
 #include <windows.h>
@@ -20,13 +20,17 @@ struct SessionOptions {
     // Isolation (ISOLATE_FS / ISOLATE_REG) is not optional: no command-line switch clears it.
     uint32_t     configFlags = WB_CFG_ISOLATE_FS | WB_CFG_ISOLATE_REG | WB_CFG_FOLLOW_CHILDREN | WB_CFG_STACKWALK |
                            WB_CFG_SYSCALL_MONITOR | WB_CFG_TRACE_ALL | WB_CFG_DUMPS | WB_CFG_AMSI | WB_CFG_TIMEWARP |
-                           WB_CFG_DNS_NX_RANDOM | WB_CFG_UI | WB_CFG_RPC;
+                           WB_CFG_DNS_NX_RANDOM | WB_CFG_UI | WB_CFG_RPC | WB_CFG_REAL_LISTINGS | WB_CFG_CLEAN_VIEW;
+    bool         realListings = false;  // --real-listings: show the user's real files (default: clean view)
+    uint32_t     traceLimit = 25;       // --trace-limit: log-only traces per syscall and process (0 = all)
+    WbViewRoots  view{};                // clean-view roots (filled by main)
     uint32_t     sleepCapMs = 0;
     uint32_t     netPolicy = WB_NET_SIMULATE;
     uint32_t     dnsPolicy = WB_DNS_FAKE;
     std::wstring sessionDir;   // Win32 path
     std::wstring regRoot;      // NT path of the registry shadow root
     std::wstring pipeName;     // \\.\pipe\<random>
+    std::wstring workDir;      // the sample's working folder (always visible in listings)
     std::wstring rulesPath;    // detection rules (optional)
     ConsoleMode  console = ConsoleMode::Default;
 };
@@ -80,6 +84,7 @@ private:
     void OnEvent(const WbEvent& ev);
     void OnDisconnect(uint32_t pid);
     WbNetReply OnNetRequest(uint32_t pid, const WbNetRequest& req);
+    std::vector<BYTE> OnDirList(const WbDirListRequest& req);
     void OnFakeNetLog(const WbFakeNetLog& log);
     void OnEvidence(const std::vector<EvidenceItem>& items);
     void AddIndicator(const std::wstring& text, const std::wstring& attack, const std::wstring& rule, int severity,
@@ -120,6 +125,7 @@ private:
     uint64_t                             rejected_ = 0;     // malformed / unauthorised messages
     std::map<uint32_t, Proc>             procs_;
     std::set<uint32_t>                   hello_;            // pids that completed HELLO
+    std::set<uint32_t>                   storeNoted_;       // pids told about Store-app activation
     std::map<std::string, uint64_t>      apiCounts_;
     std::set<std::wstring>               filesWritten_, filesDeleted_, filesRenamed_;
     std::set<std::wstring>               regSet_, regDeleted_;

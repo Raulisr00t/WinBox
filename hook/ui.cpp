@@ -1,4 +1,4 @@
-// ui.cpp - keyboard, clipboard, screen and window activity (win32u syscall stubs).
+﻿// ui.cpp - keyboard, clipboard, screen and window activity (win32u syscall stubs).
 //
 // Spyware behaviour lives in win32k, not in ntdll: keyloggers poll GetAsyncKeyState, install
 // low-level keyboard hooks or register raw-input sinks; stealers read the clipboard and take
@@ -260,14 +260,29 @@ static void InstallUi(HMODULE win32u)
     (void)prepared;
 }
 
+namespace {
+volatile LONG g_win32uTraced = 0;
+}
+
+// dedicated UI detours first, then log-only traces for every other win32u syscall
+static void InstallWin32u(HMODULE m)
+{
+    InstallUi(m);
+    if (!InterlockedExchange(&g_win32uTraced, 1)) {
+        const int n = WbGenericHooksForWin32u(m);
+        if (n)
+            WbInfo(L"win32u: %d more GUI system calls traced", n);
+    }
+}
+
 void WbUiInit()
 {
     if (HMODULE m = GetModuleHandleW(L"win32u.dll"))
-        InstallUi(m);
+        InstallWin32u(m);
 }
 
 void WbUiOnModule(HMODULE module, const wchar_t* baseName)
 {
     if (_wcsicmp(baseName, L"win32u.dll") == 0)
-        InstallUi(module);
+        InstallWin32u(module);
 }

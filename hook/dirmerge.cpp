@@ -47,6 +47,7 @@ struct Listing {
     ULONG*  offsets = nullptr;  // start of each record in `records`
     ULONG   count = 0;
     ULONG   cursor = 0;
+    bool    deniedReal = false; // the container may not list the real directory: ask the controller
     wchar_t virt[600];
     wchar_t sandbox[700];
     wchar_t deleted[700];
@@ -66,7 +67,7 @@ void FreeListing(Listing& l)
     l = Listing{};
 }
 
-HANDLE OpenDir(const wchar_t* ntPath)
+HANDLE OpenDir(const wchar_t* ntPath, NTSTATUS* status = nullptr)
 {
     UNICODE_STRING us;
     RtlInitUnicodeString(&us, ntPath);
@@ -77,6 +78,8 @@ HANDLE OpenDir(const wchar_t* ntPath)
     NTSTATUS st = NtOpenFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &iosb,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (status)
+        *status = st;
     return NT_SUCCESS(st) ? h : nullptr;
 }
 
@@ -142,6 +145,80 @@ bool Append(Listing& l, const BYTE* record, ULONG size)
     return true;
 }
 
+// Real entries listed by the controller (paged). fn(entry, name, nameChars).
+template <class Fn>
+bool ListFromController(const wchar_t* ntDir, const wchar_t* pattern, Fn fn)
+{
+    struct Buf {
+        BYTE b[WB_MAX_MESSAGE];
+    };
+    static Buf* buf = nullptr;  // used under g_lock only
+    if (!buf)
+        buf = (Buf*)VirtualAlloc(nullptr, sizeof(Buf), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf || !(g_cfg.flags & WB_CFG_REAL_LISTINGS))
+        return false;
+    WbDirListRequest req{};
+    req.h = {sizeof(req), WB_MSG_DIRLIST, WB_PROTOCOL_VERSION};
+    wcsncpy_s(req.path, ntDir, _TRUNCATE);
+    if (pattern)
+        wcsncpy_s(req.pattern, pattern, _TRUNCATE);
+    for (int page = 0; page < 64; ++page) {
+        DWORD got = 0;
+        if (!WbIpcRequestVar(&req, sizeof(req), buf->b, sizeof(buf->b), &got) || got < sizeof(WbDirListReply))
+            return false;
+        auto* rep = (const WbDirListReply*)buf->b;
+        if (rep->h.kind != WB_MSG_DIRLIST_REPLY || !rep->ok)
+            return false;
+        const BYTE* p = buf->b + sizeof(WbDirListReply);
+        for (uint32_t i = 0; i < rep->count && p + sizeof(WbDirEntry) <= buf->b + got; ++i) {
+            auto* e = (const WbDirEntry*)p;
+            const size_t bytes = (size_t)e->nameLen * sizeof(wchar_t);
+            if (p + sizeof(WbDirEntry) + bytes > buf->b + got)
+                break;
+            fn(*e, (const wchar_t*)(e + 1), (size_t)e->nameLen);
+            p += (sizeof(WbDirEntry) + bytes + 7) & ~(size_t)7;
+        }
+        if (!rep->next)
+            return true;
+        req.start = rep->next;
+    }
+    return true;
+}
+
+// A directory record of the requested class for an entry the controller listed.
+ULONG MakeRecord(ULONG cls, const WbDirEntry& e, const wchar_t* name, size_t chars, BYTE* out)
+{
+    const ClassLayout* lay = LayoutFor(cls);
+    const ULONG nameBytes = (ULONG)(chars * sizeof(wchar_t));
+    const ULONG size = lay->nameOffset + nameBytes;
+    memset(out, 0, size);
+    if (cls == 12) {  // FileNamesInformation
+        *(ULONG*)(out + 8) = nameBytes;
+    } else {
+        *(int64_t*)(out + 8) = e.creation;
+        *(int64_t*)(out + 16) = e.access;
+        *(int64_t*)(out + 24) = e.write;
+        *(int64_t*)(out + 32) = e.change;
+        *(int64_t*)(out + 40) = e.size;
+        *(int64_t*)(out + 48) = e.allocation;
+        *(ULONG*)(out + 56) = e.attributes;
+        *(ULONG*)(out + 60) = nameBytes;
+    }
+    memcpy(out + lay->nameOffset, name, nameBytes);
+    return size;
+}
+
+// NtQueryDirectoryFile patterns use the DOS wildcards < > " (from FindFirstFile): back to * ? .
+void PatternText(PUNICODE_STRING pattern, wchar_t* out, size_t cch)
+{
+    out[0] = 0;
+    if (!pattern)
+        return;
+    const size_t n = WbSafeCopyUS(pattern, out, cch);
+    for (size_t i = 0; i < n; ++i)
+        out[i] = out[i] == L'<' ? L'*' : out[i] == L'>' ? L'?' : out[i] == L'"' ? L'.' : out[i];
+}
+
 // (Re)builds the merged record list for the given class and pattern.
 bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
 {
@@ -159,10 +236,14 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
     l.count = 0;
     l.cursor = 0;
 
-    HANDLE real = OpenDir(l.virt);      // may not exist: directory created inside the sandbox
+    NTSTATUS realStatus = 0;
+    HANDLE real = OpenDir(l.virt, &realStatus);  // may not exist: directory created inside the sandbox
     HANDLE sand = OpenDir(l.sandbox);
     HANDLE del = OpenDir(l.deleted);
-    if (!real && !sand) {
+    // The container may not list the real directory (C:\, other profiles, ...): the controller does.
+    const bool viaController = !real && (l.deniedReal || realStatus == (NTSTATUS)0xC0000022) &&
+                               (g_cfg.flags & WB_CFG_REAL_LISTINGS);
+    if (!real && !sand && !viaController) {
         if (del) NtClose(del);
         return false;
     }
@@ -179,7 +260,7 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
                 Append(sandboxOnly, rec, size);
         });
     // a directory that only exists in the sandbox still needs "." and ".." first
-    const bool sandboxOnlyDir = !real;
+    const bool sandboxOnlyDir = !real && !viaController;
 
     // deletion markers (names only)
     wchar_t* deletedNames = nullptr;
@@ -234,10 +315,24 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
                 Append(l, sandboxOnly.records + sandboxOnly.offsets[i], lay->nameOffset + (ULONG)(sn * sizeof(wchar_t)));
             }
     } else if (ok && taken) {
-        Enumerate(real, cls, *lay, pattern, [&](const BYTE* rec, const wchar_t* n, size_t chars, ULONG size) {
+        // clean view (common/wb_view.h): which real entries the program may see
+        wchar_t dirLower[600];
+        WbViewLower(l.virt + 4, dirLower, _countof(dirLower));
+        const bool clean = (g_cfg.flags & WB_CFG_CLEAN_VIEW) != 0;
+        auto onReal = [&](const BYTE* rec, const wchar_t* n, size_t chars, ULONG size) {
             const bool dot = (chars == 1 && n[0] == L'.') || (chars == 2 && n[0] == L'.' && n[1] == L'.');
             if (!dot && isDeleted(n, chars))
                 return;
+            if (!dot && clean) {
+                wchar_t name[300];
+                if (chars >= _countof(name))
+                    return;
+                for (size_t k = 0; k < chars; ++k)
+                    name[k] = (wchar_t)towlower(n[k]);
+                name[chars] = 0;
+                if (!WbViewVisible(g_cfg.view, dirLower, name, true))
+                    return;  // the user's own file / folder: not part of the sandbox's machine
+            }
             int s = dot ? -1 : findSandbox(n, chars);
             if (s >= 0) {
                 taken[s] = true;
@@ -248,7 +343,18 @@ bool Build(Listing& l, ULONG cls, PUNICODE_STRING pattern)
             } else {
                 Append(l, rec, size);
             }
-        });
+        };
+        if (real) {
+            Enumerate(real, cls, *lay, pattern, onReal);
+        } else {
+            wchar_t pat[260];
+            PatternText(pattern, pat, _countof(pat));
+            alignas(8) BYTE rec[1024];
+            ListFromController(l.virt, pat, [&](const WbDirEntry& e, const wchar_t* n, size_t chars) {
+                if (chars < 400)
+                    onReal(rec, (const wchar_t*)(rec + LayoutFor(cls)->nameOffset), chars, MakeRecord(cls, e, n, chars, rec));
+            });
+        }
         // Then everything that exists only in the sandbox (and was not deleted there).
         for (ULONG i = 0; i < sandboxOnly.count; ++i) {
             size_t sn;
@@ -319,6 +425,7 @@ bool WbFsQueryDirectory(HANDLE dir, PIO_STATUS_BLOCK iosb, PVOID info, ULONG len
         // records the virtual name), so real, sandbox and deletion views can all be derived
         if ((WbHandleGet(dir, l->virt, _countof(l->virt), &flags) || WbResolveHandle(dir, l->virt, _countof(l->virt))) &&
             WbFsTranslate(l->virt, l->sandbox, _countof(l->sandbox))) {
+            l->deniedReal = (flags & WB_H_DENIED_REAL) != 0;
             // deletion markers live in the parallel tree <session>\deleted\...
             wcsncpy_s(l->deleted, l->sandbox, _TRUNCATE);
             if (wchar_t* fs = wcsstr(l->deleted, L"\\fs\\")) {
@@ -329,6 +436,12 @@ bool WbFsQueryDirectory(HANDLE dir, PIO_STATUS_BLOCK iosb, PVOID info, ULONG len
                 wcsncat_s(l->deleted, tail, _TRUNCATE);
             }
             l->merge = Exists(l->sandbox) || Exists(l->deleted);
+            if (!l->merge && (g_cfg.flags & WB_CFG_CLEAN_VIEW)) {  // a filtered real folder
+                wchar_t lower[600];
+                WbViewLower(l->virt + 4, lower, _countof(lower));
+                const wchar_t* const* allow;
+                l->merge = WbViewDir(g_cfg.view, lower, &allow) != WB_VIEW_REAL;
+            }
         }
         if (l->merge && !Build(*l, infoClass, pattern))
             l->merge = false;
@@ -385,6 +498,34 @@ bool WbFsQueryDirectory(HANDLE dir, PIO_STATUS_BLOCK iosb, PVOID info, ULONG len
     WbSafeCopy(iosb, &result, sizeof(result));
     *status = st;
     return true;
+}
+
+bool WbFsRealEntry(const wchar_t* ntPath, WbDirEntry* out)
+{
+    wchar_t parent[600];
+    wcsncpy_s(parent, ntPath, _TRUNCATE);
+    wchar_t* slash = wcsrchr(parent, L'\\');
+    if (!slash || !slash[1])
+        return false;
+    const wchar_t* name = slash + 1;
+    wchar_t leaf[260];
+    wcsncpy_s(leaf, name, _TRUNCATE);
+    if (slash - parent == 6)  // "\??\C:\x": parent is the drive root
+        slash[1] = 0;
+    else
+        *slash = 0;
+    if (wcschr(leaf, L'*') || wcschr(leaf, L'?'))
+        return false;
+    bool found = false;
+    AcquireSRWLockExclusive(&g_lock);  // ListFromController's buffer
+    ListFromController(parent, leaf, [&](const WbDirEntry& e, const wchar_t* n, size_t chars) {
+        if (!found && chars == wcslen(leaf) && _wcsnicmp(n, leaf, chars) == 0) {
+            *out = e;
+            found = true;
+        }
+    });
+    ReleaseSRWLockExclusive(&g_lock);
+    return found;
 }
 
 void WbFsDirectoryClosed(HANDLE dir)

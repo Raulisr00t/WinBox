@@ -204,6 +204,28 @@ bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD rep
     return ok;
 }
 
+// Like WbIpcRequest, but the reply may be shorter than the buffer (variable-size answers).
+bool WbIpcRequestVar(const void* request, DWORD requestSize, void* reply, DWORD cap, DWORD* got)
+{
+    *got = 0;
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 25 && pipe == INVALID_HANDLE_VALUE; ++attempt) {
+        pipe = CreateFileW(g_pipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_PIPE_BUSY)
+                return false;
+            WaitNamedPipeW(g_pipeName, 200);
+        }
+    }
+    if (pipe == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD mode = PIPE_READMODE_MESSAGE, io = 0;
+    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+    const bool ok = WriteFile(pipe, request, requestSize, &io, nullptr) && ReadFile(pipe, reply, cap, got, nullptr);
+    CloseHandle(pipe);
+    return ok;
+}
+
 bool WbIpcCapture(uint32_t kind, const void* addr, uint64_t size, const char* reason, const wchar_t* name,
                   WbCaptureReply* reply)
 {

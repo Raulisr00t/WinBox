@@ -186,7 +186,14 @@ bool WbHookPrepareIn(HMODULE module, const char* name, void* detour, void** orig
     AcquireSRWLockExclusive(&g_lock);
     bool ok = false;
     if (stub && IsStandardStub(stub) && !Taken(stub) && g_pendingCount < kMaxHooks && g_installedCount + g_pendingCount < kMaxHooks) {
-        if (BYTE* slot = AllocSlot((uintptr_t)module)) {
+        BYTE* slot = AllocSlot((uintptr_t)module);
+        // A pool that already holds committed hooks is execute-only: make the new slot writable
+        // again - keeping it executable, other slots on the same page may be running right now.
+        // WbHookCommit seals the pools again.
+        DWORD oldProt;
+        if (slot && !VirtualProtect(slot, kSlot, PAGE_EXECUTE_READWRITE, &oldProt))
+            slot = nullptr;
+        if (slot) {
             EmitAbsJmp(slot, detour);  // relay
             BYTE* t = slot + 16;
             size_t i = 0;

@@ -361,7 +361,8 @@ WB_HOOK(NTSTATUS, NtCreateFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, 
         if (used->redirect && !used->toReal && NT_SUCCESS(st) && (CreateOptions & FILE_DELETE_ON_CLOSE) && !softDoc)
             WbFsMarkDeleted(used->virt);
         LogOpen("NtCreateFile", WB_CAT_FILE, st, RET_ADDR, FileHandle, DesiredAccess, ObjectAttributes,
-                CreateDisposition, CreateOptions, nullptr, *used, softDoc ? WB_H_DELETE_ON_CLOSE : 0);
+                CreateDisposition, CreateOptions, nullptr, *used,
+                (softDoc ? WB_H_DELETE_ON_CLOSE : 0) | (used == &fallback ? WB_H_DENIED_REAL : 0));
     }
     return st;
 }
@@ -391,13 +392,14 @@ WB_HOOK(NTSTATUS, NtOpenFile, (PHANDLE FileHandle, ACCESS_MASK DesiredAccess, PO
         if (used->redirect && !used->toReal && NT_SUCCESS(st) && (OpenOptions & FILE_DELETE_ON_CLOSE) && !softDoc)
             WbFsMarkDeleted(used->virt);
         LogOpen("NtOpenFile", WB_CAT_FILE, st, RET_ADDR, FileHandle, DesiredAccess, ObjectAttributes, ~0u,
-                OpenOptions, nullptr, *used, softDoc ? WB_H_DELETE_ON_CLOSE : 0);
+                OpenOptions, nullptr, *used,
+                (softDoc ? WB_H_DELETE_ON_CLOSE : 0) | (used == &fallback ? WB_H_DENIED_REAL : 0));
     }
     return st;
 }
 
 static NTSTATUS QueryAttributes(const char* api, NTSTATUS(NTAPI* original)(POBJECT_ATTRIBUTES, PVOID),
-                                POBJECT_ATTRIBUTES oa, PVOID info, void* ret)
+                                POBJECT_ATTRIBUTES oa, PVOID info, void* ret, bool full)
 {
     WbGuard g;
     WbRedirect r;
@@ -410,6 +412,26 @@ static NTSTATUS QueryAttributes(const char* api, NTSTATUS(NTAPI* original)(POBJE
             wcsncpy_s(path, r.virt, _TRUNCATE);
         else
             WbFormatObjectPath(oa, path, _countof(path));
+        // Inside a folder the container may not read (C:\, other profiles, ...): answer with the
+        // real entry's metadata from the controller, as a normal account would see it.
+        WbDirEntry real{};
+        if (st == (NTSTATUS)0xC0000022 && WbFsActive() && !r.redirect && wcsncmp(path, L"\\??\\", 4) == 0 && path[5] == L':' &&
+            WbFsRealEntry(path, &real)) {
+            BYTE out[56] = {};
+            *(int64_t*)(out + 0) = real.creation;
+            *(int64_t*)(out + 8) = real.access;
+            *(int64_t*)(out + 16) = real.write;
+            *(int64_t*)(out + 24) = real.change;
+            if (full) {  // FILE_NETWORK_OPEN_INFORMATION
+                *(int64_t*)(out + 32) = real.allocation;
+                *(int64_t*)(out + 40) = real.size;
+                *(ULONG*)(out + 48) = real.attributes;
+            } else {     // FILE_BASIC_INFORMATION
+                *(ULONG*)(out + 32) = real.attributes;
+            }
+            if (WbSafeCopy(info, out, full ? 56 : 40))
+                st = WB_STATUS_SUCCESS;
+        }
         WbEv ev;
         ev.Begin(api, WB_CAT_FILE, st, ret);
         ev.AddStr(path);
@@ -424,12 +446,12 @@ static NTSTATUS QueryAttributes(const char* api, NTSTATUS(NTAPI* original)(POBJE
 
 WB_HOOK(NTSTATUS, NtQueryAttributesFile, (POBJECT_ATTRIBUTES ObjectAttributes, PVOID FileInformation))
 {
-    return QueryAttributes("NtQueryAttributesFile", O_NtQueryAttributesFile, ObjectAttributes, FileInformation, RET_ADDR);
+    return QueryAttributes("NtQueryAttributesFile", O_NtQueryAttributesFile, ObjectAttributes, FileInformation, RET_ADDR, false);
 }
 
 WB_HOOK(NTSTATUS, NtQueryFullAttributesFile, (POBJECT_ATTRIBUTES ObjectAttributes, PVOID FileInformation))
 {
-    return QueryAttributes("NtQueryFullAttributesFile", O_NtQueryFullAttributesFile, ObjectAttributes, FileInformation, RET_ADDR);
+    return QueryAttributes("NtQueryFullAttributesFile", O_NtQueryFullAttributesFile, ObjectAttributes, FileInformation, RET_ADDR, true);
 }
 
 WB_HOOK(NTSTATUS, NtReadFile, (HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
@@ -972,6 +994,9 @@ WB_HOOK(NTSTATUS, NtTerminateProcess, (HANDLE ProcessHandle, NTSTATUS ExitStatus
         if (!remote) {
             // Our own process is ending. NtTerminateProcess(NULL) (the first step of ExitProcess)
             // kills every other thread, the event sender included: scan memory and flush now.
+            static volatile LONG summarized = 0;
+            if (!InterlockedExchange(&summarized, 1))
+                WbGenericSummary();
             WbExitScan();
             WbIpcDrain(ProcessHandle == nullptr || ProcessHandle == kCurrentProcess);
         }

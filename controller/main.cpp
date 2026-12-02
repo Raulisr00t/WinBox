@@ -31,6 +31,7 @@ struct Options {
     int            copyMode = 0;  // 0 auto, 1 copy, -1 in place
     bool           clean = false;
     bool           injectThread = false;  // --inject-thread: remote-thread injection only
+    bool           plainConsole = false;  // --plain-console: no "sandbox" console title
     std::wstring   yaraRules;
     std::wstring   yaraExe;
     std::wstring   program;
@@ -74,12 +75,18 @@ void Usage()
              L"  --log-reads             also log NtReadFile\n"
              L"  --no-syscall-monitor    no direct / indirect syscall detection\n"
              L"  --no-trace-all          only decoded syscalls, no log-only hooks on the other Nt* calls\n"
+             L"  --trace-limit <n>       log-only traces logged per syscall and process (default 25, 0 = all);\n"
+             L"                          every call is still counted in the summary\n"
              L"  --no-dumps              do not dump suspicious executable memory\n"
              L"  --no-amsi               do not capture script content seen by AMSI\n"
              L"  --no-timewarp           do not advance clocks when sleeps are capped\n"
              L"  --no-ui                 no keyboard / clipboard / screen / window hooks\n"
              L"  --no-rpc                no RPC interface / COM class logging\n"
              L"  --resolve-all           answer random-looking (DGA / kill-switch) names too (default: NXDOMAIN)\n"
+             L"  --real-listings         let the program see the names of your real files (default: a clean\n"
+             L"                          view - the real Windows folders, but an empty-looking user profile)\n"
+             L"  --no-real-listings      show only what the program created in folders it may not list\n"
+             L"  --plain-console         no \"[WinBox sandbox]\" console title (a sample can read the title)\n"
              L"  --inject-thread         load the sensor from a remote thread after process start-up instead of\n"
              L"                          through the import table (compatibility; misses TLS callbacks)\n\n"
              L"isolation is always on: a fresh AppContainer per run, copy-on-write file system and registry,\n"
@@ -118,6 +125,10 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
             const wchar_t* v = next();
             if (!v) return false;
             o.yaraExe = FullPath(v);
+        } else if (a == L"--trace-limit") {
+            const wchar_t* v = next();
+            if (!v) return false;
+            o.session.traceLimit = wcstoul(v, nullptr, 10);
         } else if (a == L"--session-dir") {
             const wchar_t* v = next();
             if (!v) return false;
@@ -131,6 +142,9 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
         else if (a == L"--no-timewarp") clear(WB_CFG_TIMEWARP);
         else if (a == L"--no-ui") clear(WB_CFG_UI);
         else if (a == L"--no-rpc") clear(WB_CFG_RPC);
+        else if (a == L"--no-real-listings") clear(WB_CFG_REAL_LISTINGS);
+        else if (a == L"--real-listings") { o.session.realListings = true; clear(WB_CFG_CLEAN_VIEW); }
+        else if (a == L"--plain-console") o.plainConsole = true;
         else if (a == L"--resolve-all") clear(WB_CFG_DNS_NX_RANDOM);
         else if (a == L"--log-reads") o.session.configFlags |= WB_CFG_LOG_READS;
         else if (a == L"-v" || a == L"--verbose") o.session.console = ConsoleMode::Verbose;
@@ -515,6 +529,7 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
     grants.Write(workDir);
+    o.session.workDir = workDir;
     struct WorkDirCleanup {
         const std::wstring& dir;
         ~WorkDirCleanup() { DeleteTree(dir); }
@@ -533,6 +548,17 @@ int wmain(int argc, wchar_t** argv)
         grants.Read(program);
     }
 
+    // clean view: the working folder, the program's own folder (in place) and the container's
+    // profile folder are shown as they are
+    {
+        wchar_t* acPath = nullptr;
+        std::wstring acFolder;
+        if (!acSidText.empty() && SUCCEEDED(GetAppContainerFolderPath(acSidText.c_str(), &acPath)) && acPath) {
+            acFolder = DirName(acPath);  // ...\Packages\<name>\AC -> ...\Packages\<name>
+            CoTaskMemFree(acPath);
+        }
+        WbViewInit(&o.session.view, workDir.c_str(), copy ? L"" : DirName(program).c_str(), acFolder.c_str(), exeDir.c_str());
+    }
     {
         const std::string ini = "[session]\r\nregistry=" + Utf8(regRel) + "\r\nworkdir=" + Utf8(workDir) + "\r\ncontainer=" +
                                 Utf8(containerName) + "\r\nsample=" + Utf8(original) + "\r\nsha256=" + Utf8(sampleSha) + "\r\n";
@@ -610,6 +636,17 @@ int wmain(int argc, wchar_t** argv)
     DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     if (!o.sameConsole)
         flags |= CREATE_NEW_CONSOLE;
+    // Make it obvious which window is the sandbox.
+    std::wstring title = L"[WinBox sandbox] " + BaseName(original);
+    wchar_t oldTitle[512] = L"";
+    if (!o.plainConsole) {
+        if (o.sameConsole) {
+            GetConsoleTitleW(oldTitle, _countof(oldTitle));
+            SetConsoleTitleW(title.c_str());
+        } else {
+            si.StartupInfo.lpTitle = title.data();
+        }
+    }
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(program.c_str(), cmd.data(), nullptr, nullptr, FALSE, flags, nullptr, workDir.c_str(), &si.StartupInfo, &pi)) {
         fwprintf(stderr, L"winbox: CreateProcess failed (%ls)\n  command: %ls\n", Win32Error(GetLastError()).c_str(), cmd.c_str());
@@ -680,6 +717,8 @@ int wmain(int argc, wchar_t** argv)
     DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     session.Note(L"root process exited with code " + std::to_wstring(exitCode));
+    if (o.sameConsole && !o.plainConsole && oldTitle[0])
+        SetConsoleTitleW(oldTitle);
 
     // files the program left in its AppContainer profile (deleted together with the profile)
     {

@@ -10,6 +10,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "wb_view.h"
 
 #define WB_PROTOCOL_VERSION 3
 
@@ -25,6 +26,9 @@ enum WbMsgKind : uint16_t {
     WB_MSG_FAKENET_LOG   = 9,   // fakenet -> controller: what a simulated server saw / answered
     WB_MSG_CAPTURE       = 10,  // sensor -> controller (own short connection): collect evidence from my memory
     WB_MSG_CAPTURE_REPLY = 11,  // controller -> sensor
+    WB_MSG_DIRLIST       = 12,  // sensor -> controller (own short connection): list a real directory the
+                                // AppContainer may not list (names and metadata only, never contents)
+    WB_MSG_DIRLIST_REPLY = 13,  // controller -> sensor: WbDirListReply + packed WbDirEntry records
 };
 
 // Fake internet: listener pools of winbox_fakenet.exe.
@@ -78,6 +82,8 @@ enum WbConfigFlags : uint32_t {
     WB_CFG_DNS_NX_RANDOM   = 0x400,  // random-looking names get NXDOMAIN (kill-switch / sandbox checks)
     WB_CFG_UI              = 0x800,  // win32u hooks: keyboard, clipboard, screen capture, window probing
     WB_CFG_RPC             = 0x1000, // RPC interface / COM class logging
+    WB_CFG_REAL_LISTINGS   = 0x2000, // directories the container may not list are listed by the controller
+    WB_CFG_CLEAN_VIEW      = 0x4000, // hide the user's own files (WbViewRoots): a clean-machine view
 };
 
 enum WbNetPolicy : uint32_t {
@@ -146,6 +152,9 @@ struct WbConfig {
     // Drive letter -> volume device ("\Device\HarddiskVolume3"), resolved by the controller:
     // QueryDosDevice is restricted inside an AppContainer. Empty entry = no such drive.
     wchar_t  volumes[26][48];
+    uint32_t traceLimit;       // log-only traces logged per syscall and process (0 = unlimited)
+    uint32_t reserved2;
+    WbViewRoots view;          // clean-view roots (WB_CFG_CLEAN_VIEW)
 };
 
 // One observed operation. Sent with a variable size: the record ends after detail[detailLen]
@@ -206,6 +215,31 @@ struct WbCaptureReply {
     int32_t  ok;
     uint32_t files;     // files written
     wchar_t  file[260]; // first file written (relative to the session dir)
+};
+
+struct WbDirListRequest {
+    WbHeader h;
+    uint32_t start;         // index of the first entry wanted (paging)
+    uint32_t reserved;
+    wchar_t  path[600];     // NT path of the directory, "\??\C:\..."
+    wchar_t  pattern[260];  // FindFirstFile pattern, empty = "*"
+};
+
+// One directory entry; the name (nameLen characters, no terminator) follows, padded to 8 bytes.
+struct WbDirEntry {
+    int64_t  creation, access, write, change;  // FILETIME
+    int64_t  size, allocation;
+    uint32_t attributes;
+    uint16_t nameLen;
+    uint16_t reserved;
+};
+
+struct WbDirListReply {
+    WbHeader h;
+    int32_t  ok;            // 0: not available (not a directory, policy, error)
+    uint32_t count;         // entries in this message
+    uint32_t next;          // index to ask for next, 0 = complete
+    uint32_t reserved;
 };
 
 struct WbFakeNetHello {

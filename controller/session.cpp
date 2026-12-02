@@ -323,6 +323,8 @@ void Session::ClientLoop(HANDLE pipe)
                 cfg.fakenetPid = fakenetPid_.load();
                 wcsncpy_s(cfg.sessionDir, opts_.sessionDir.c_str(), _TRUNCATE);
                 wcsncpy_s(cfg.regRoot, opts_.regRoot.c_str(), _TRUNCATE);
+                cfg.traceLimit = opts_.traceLimit;
+                cfg.view = opts_.view;
                 for (int d = 0; d < 26; ++d) {
                     const wchar_t drive[3] = {(wchar_t)(L'A' + d), L':', 0};
                     if (!QueryDosDeviceW(drive, cfg.volumes[d], _countof(cfg.volumes[d])))
@@ -371,6 +373,13 @@ void Session::ClientLoop(HANDLE pipe)
                     WbNetReply reply = OnNetRequest(clientPid, req);
                     DWORD w = 0;
                     WriteFile(pipe, &reply, sizeof(reply), &w, nullptr);
+                }
+                break;
+            case WB_MSG_DIRLIST:
+                if (!isFakenet && n == sizeof(WbDirListRequest)) {
+                    const std::vector<BYTE> reply = OnDirList(*(const WbDirListRequest*)buf.data());
+                    DWORD w = 0;
+                    WriteFile(pipe, reply.data(), (DWORD)reply.size(), &w, nullptr);
                 }
                 break;
             case WB_MSG_CAPTURE:
@@ -532,6 +541,99 @@ WbNetReply Session::OnNetRequest(uint32_t pid, const WbNetRequest& req)
     reply.ok = 1;
     reply.port = fnPorts_[kind][index];
     return reply;
+}
+
+namespace {
+
+std::wstring Lower(std::wstring s)
+{
+    for (wchar_t& c : s)
+        c = (wchar_t)towlower(c);
+    return s;
+}
+
+}  // namespace
+
+// Lists a real directory for a sandboxed program that may not list it itself. By default the
+// program gets a CLEAN view (common/wb_view.h): the real Windows installation, but none of the
+// user's own files - a fresh-looking profile, a C:\ with only the standard folders. With
+// --real-listings it sees the real machine. Only names and metadata leave this function - never
+// file contents - and WinBox's own folders are always left out.
+std::vector<BYTE> Session::OnDirList(const WbDirListRequest& in)
+{
+    WbDirListRequest req = in;
+    req.path[_countof(req.path) - 1] = 0;
+    req.pattern[_countof(req.pattern) - 1] = 0;
+    std::vector<BYTE> out(sizeof(WbDirListReply));
+    auto* rep = (WbDirListReply*)out.data();
+    *rep = {};
+    rep->h = {sizeof(WbDirListReply), WB_MSG_DIRLIST_REPLY, WB_PROTOCOL_VERSION};
+    // only "\??\X:\..." on a lettered drive; patterns must not contain path separators
+    std::wstring path = req.path, pattern = req.pattern[0] ? req.pattern : L"*";
+    if (!(opts_.configFlags & WB_CFG_REAL_LISTINGS) || path.size() < 6 || path.compare(0, 4, L"\\??\\") ||
+        !iswalpha(path[4]) || path[5] != L':' || pattern.find_first_of(L"\\/:") != std::wstring::npos ||
+        path.find(L"\\..") != std::wstring::npos)
+        return out;
+    path = path.substr(4);
+    if (path.size() == 2)
+        path += L"\\";
+    const std::wstring dir = path.back() == L'\\' ? path : path + L"\\";
+    std::wstring key = Lower(dir);
+    if (key.size() > 3)
+        key.pop_back();
+    // clean view: the same rule the sensor applies inside the program (common/wb_view.h)
+    const bool clean = (opts_.configFlags & WB_CFG_CLEAN_VIEW) && !opts_.realListings;
+    if (clean && !WbViewPathVisible(opts_.view, key.c_str()))
+        return out;  // ok = 0: the folder does not exist for the program
+    wchar_t local[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    const std::wstring hidden[] = {opts_.sessionDir, std::wstring(local) + L"\\WinBox"};
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((dir + pattern).c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        rep->ok = GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : 0;  // existing dir, nothing matches
+        return out;
+    }
+    uint32_t index = 0;
+    do {
+        const std::wstring name = fd.cFileName;
+        bool skip = false;
+        for (const auto& hd : hidden)
+            if (!hd.empty() && _wcsicmp((dir + name).c_str(), hd.c_str()) == 0)
+                skip = true;
+        if (clean && !WbViewVisible(opts_.view, key.c_str(), Lower(name).c_str(), true))
+            skip = true;
+        if (skip)
+            continue;
+        if (index++ < req.start)
+            continue;
+        const size_t rec = (sizeof(WbDirEntry) + name.size() * sizeof(wchar_t) + 7) & ~(size_t)7;
+        if (out.size() + rec > WB_MAX_MESSAGE) {
+            ((WbDirListReply*)out.data())->next = index - 1;
+            break;
+        }
+        const size_t at = out.size();
+        out.resize(at + rec, 0);
+        auto* e = (WbDirEntry*)(out.data() + at);
+        auto ft = [](const FILETIME& f) { return (int64_t)(((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime); };
+        e->creation = ft(fd.ftCreationTime);
+        e->access = ft(fd.ftLastAccessTime);
+        e->write = ft(fd.ftLastWriteTime);
+        e->change = e->write;
+        e->size = ((int64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        e->allocation = (e->size + 4095) & ~4095LL;
+        e->attributes = fd.dwFileAttributes;
+        e->nameLen = (uint16_t)name.size();
+        memcpy(e + 1, name.data(), name.size() * sizeof(wchar_t));
+        ((WbDirListReply*)out.data())->count++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    rep = (WbDirListReply*)out.data();
+    rep->ok = 1;
+    rep->h.size = (uint32_t)out.size();
+    return out;
 }
 
 void Session::OnFakeNetLog(const WbFakeNetLog& log)
@@ -730,6 +832,35 @@ void Session::OnEvent(const WbEvent& e)
         if (!ruleName.empty())
             key = L"{" + ruleName + L"} " + key;
         AddIndicator(key, allAttack, ruleName, severity, e.pid);
+    }
+
+    // A process that dies during start-up looks like "WinBox killed it": say what happened.
+    // (the loader ends a process that fails to initialise from inside ntdll; a program exiting
+    // with such a code itself, e.g. cmd passing on a child's errorlevel, is not a start failure)
+    if (strcmp(api, "NtTerminateProcess") == 0 && detail.find(L"(self)") != std::wstring::npos &&
+        origin.rfind(L"ntdll.dll", 0) == 0 &&
+        (detail.find(L"exit=0xC0000142") != std::wstring::npos || detail.find(L"exit=0xC0000135") != std::wstring::npos ||
+         detail.find(L"exit=0xC0000022") != std::wstring::npos)) {
+        const std::wstring image = procs_.count(e.pid) ? procs_[e.pid].image : L"?";
+        const wchar_t* why = detail.find(L"0xC0000142") != std::wstring::npos ? L"DLL initialization failed (0xC0000142)"
+                             : detail.find(L"0xC0000135") != std::wstring::npos ? L"a DLL was not found (0xC0000135)"
+                                                                                 : L"access denied (0xC0000022)";
+        WriteConsoleLine(L"[winbox] pid " + std::to_wstring(e.pid) + L" (" + PrettyPath(image) + L") failed to start: " + why +
+                             L" - it needs something the AppContainer does not allow (e.g. MSYS/Cygwin tools such as "
+                             L"Git's whoami.exe). WinBox did not terminate it.",
+                         kYellow);
+    }
+
+    // Store (packaged) apps are started by a broker outside the sandbox; the container may not ask it.
+    if (strncmp(api, "COM.", 4) == 0 && (uint32_t)e.status == 0x80070005 &&
+        (detail.find(L"Packaged app activation") != std::wstring::npos || detail.find(L"ApplicationActivationManager") != std::wstring::npos) &&
+        storeNoted_.insert(e.pid).second) {
+        const std::wstring image = procs_.count(e.pid) ? procs_[e.pid].image : L"?";
+        WriteConsoleLine(L"[winbox] " + PrettyPath(image) + L" tried to start a Store (packaged) app, e.g. the Windows 11 "
+                             L"Calculator or Notepad. Those are launched by a Windows broker OUTSIDE the sandbox, so the "
+                             L"AppContainer is not allowed to ask for it. Classic programs (charmap, mspaint from System32 "
+                             L"on older builds, your own .exe files) run normally.",
+                         kYellow);
     }
 
     // ---- console

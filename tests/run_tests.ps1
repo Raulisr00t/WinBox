@@ -95,6 +95,7 @@ Expect 'fuzz' $z 'no forged data in the report'          { param($r) (Get-Conten
 
 # ---------------------------------------------------------------- real programs (compatibility)
 function Invoke-Program([string]$name, [string[]]$command) {
+    $ErrorActionPreference = 'Continue'  # programs may write to stderr on purpose (e.g. "file not found")
     $dir = Join-Path $work $name
     Write-Host "`n=== $name ===" -ForegroundColor Cyan
     $out = & $winbox --same-console --timeout 120 -q --session-dir $dir @command 2>&1 | Out-String
@@ -115,6 +116,23 @@ $p = Invoke-Program 'powershell' @("$env:SystemRoot\System32\WindowsPowerShell\v
 Expect 'powershell' $p 'PowerShell works in the sandbox'  { param($r) $r.Output -match 'hello 2' }
 Expect 'powershell' $p 'AMSI captured the script'         { param($r) @($r.Report.evidence | Where-Object { $_.kind -eq 'script' }).Count -ge 1 }
 Expect 'powershell' $p 'no false indicators for .NET/JIT' { param($r) @($r.Report.indicators | Where-Object { $_.severity -ne 'low' }).Count -eq 0 }
+
+# ---------------------------------------------------------------- clean sandbox view (privacy)
+$secretName = "winbox_private_" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".txt"
+$secrets = @((Join-Path $env:USERPROFILE $secretName), (Join-Path $env:PUBLIC $secretName))
+$secrets | ForEach-Object { Set-Content -Path $_ -Value 'PRIVATE-CONTENT' }
+try {
+    $v = Invoke-Program 'cleanview' @("$env:SystemRoot\System32\cmd.exe", '/c',
+        "dir /b `"$env:USERPROFILE`" & dir /b `"$env:PUBLIC`" & type `"$($secrets[0])`" & type `"$($secrets[1])`" & dir /b C:\")
+    # what the PROGRAM printed (WinBox's own lines echo the command line, which names the file)
+    Expect 'cleanview' $v 'own files not listed'     { param($r) (($r.Output -split "`n") | Where-Object { $_ -notmatch '^\[winbox\]|^\d\d:\d\d' }) -join "`n" -notmatch [regex]::Escape($secretName) }
+    Expect 'cleanview' $v 'own files not readable'   { param($r) $r.Output -notmatch 'PRIVATE-CONTENT' }
+    Expect 'cleanview' $v 'standard profile shown'   { param($r) $r.Output -match 'Documents' -and $r.Output -match 'Downloads' }
+    Expect 'cleanview' $v 'Windows folders shown'    { param($r) $r.Output -match 'Program Files' -and $r.Output -match 'Windows' }
+    Expect 'cleanview' $v 'per-syscall trace summary' { param($r) (Get-Content (Join-Path $r.Dir 'events.jsonl') -Raw) -match 'Trace\.Summary' }
+} finally {
+    $secrets | ForEach-Object { Remove-Item -Force $_ -ErrorAction SilentlyContinue }
+}
 
 # ---------------------------------------------------------------- summary
 if (-not $Keep) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue } else { Write-Host "`nsessions kept in $work" }

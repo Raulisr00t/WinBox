@@ -1,4 +1,4 @@
-# WinBox
+﻿# WinBox
 
 **WinBox is a user-mode application sandbox and behaviour analyser for Windows x64.**
 It runs a program inside a disposable AppContainer, gives it a copy-on-write file system and
@@ -85,6 +85,8 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 | **AppContainer** | Each run gets a fresh container with a random name and no capabilities (no network, no user files). Its profile is archived into the session and deleted afterwards. |
 | **Access grants** | The container is granted access to exactly what it needs (the sensor, the sample, the session's sandbox folders) - for **its own SID only** - and every grant is revoked at the end. |
 | **File system** | Copy-on-write into `<session>\fs`. Directory listings merge the real and sandboxed views. Opens by device path (`\Device\HarddiskVolumeN\...`) are redirected too. |
+| **Clean sandbox view** | The program sees a fresh-looking machine: the real Windows installation (`Windows`, `Program Files`, `ProgramData`), a `C:\` with only the standard folders, and a user profile and `C:\Users\Public` with the standard, empty folders (`Desktop`, `Documents`, `Downloads`, ...) - **none of your own files or folders are visible, listable or openable** (enforced inside the program for listings, opens and attribute queries, and by the controller), and other users do not exist. The rule is defined once in `common/wb_view.h`. Listings of folders the container may not read are supplied by the controller (names and metadata only, never contents). Everything the program writes appears in its view and lands in the session. `--real-listings` shows the real names instead, `--no-real-listings` shows only what the program created. |
+| **Sandbox console** | The console window is titled `[WinBox sandbox] <program>` (`--plain-console` to turn off - a sample can read the title). |
 | **Soft deletes** | A file the program deletes is hidden behind a marker but **its content is kept** - droppers that delete their payload leave it behind as evidence. Overwritten or re-created sandbox files keep their earlier version in `<session>\history`. |
 | **Registry** | Copy-on-write into a random shadow key under `HKCU\Software`, hidden from the program's enumeration. Deleted keys are tombstoned. |
 | **Process tree** | A job object contains every process, kills the tree on timeout or Ctrl+C, limits the process count, blocks desktop switching, display/system settings, global atoms, shutdown and reading the user's clipboard, and suppresses crash dialogs. |
@@ -108,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 
 | Source | What is captured |
 |---|---|
-| **ntdll syscall hooks** (~430) | Dedicated decoders for files, registry, processes, threads, memory, sections, AFD networking, mutexes, drivers, transactions, anti-debug; log-only traces for every other `Nt*` call. |
+| **Every system call** (~480 ntdll + ~1,500 win32u) | Dedicated decoders for files, registry, processes, threads, memory, sections, AFD networking, mutexes, drivers, transactions, anti-debug and GUI spyware; every other `Nt*` / `NtUser*` / `NtGdi*` stub is traced (arguments + status). Only the four control-flow calls that never return (`NtContinue`, `NtCallbackReturn`, ...) and `NtQueryVirtualMemory` (used by the sensor itself) are left alone. The first `--trace-limit` calls of each syscall are logged in full, the rest counted; a `Trace.Summary` event per process lists the counts. Syscalls made from unbacked memory are always logged and flagged. |
 | **win32u hooks** | Keyboard polling and hooks, raw-input sinks, clipboard reads, screen capture (`BitBlt` from the screen), analysis-tool window probing, `BlockInput`. |
 | **AMSI** | Every buffer PowerShell, WSH (JScript/VBScript), Office VBA and .NET hand to AMSI - i.e. the **deobfuscated** code - is saved to `evidence\scripts`. |
 | **RPC / COM** | RPC interface + procedure for every NDR client call (service control manager, task scheduler, event log, LSA, SAM, DRSUAPI, ...), COM class activations (WMI, Task Scheduler, BITS, Shell, MMC, UAC-bypass classes, ...). Attempts are recorded even when the sandbox denies them. |
@@ -128,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 | AMSI / ETW / WLDP patching | Code made writable in `amsi.dll`, at `EtwEventWrite`/`NtTraceEvent`, in `wldp.dll`, or a monitored export patched | T1562.001, T1562.006 |
 | Blinding the monitor | Instrumentation-callback replacement attempts ignored; removal via direct syscall noticed by a heartbeat and re-armed | T1562.001 |
 | Injection | Cross-process allocate / write / protect / map / thread / APC / context / unmap | T1055.x |
-| Process ghosting, doppelgänging, herpaderping | Image sections from delete-pending or transacted files, image files changed after section creation, `NtCreateProcessEx` (those children are followed and instrumented too) | T1055.013 |
+| Process ghosting, doppelgÃ¤nging, herpaderping | Image sections from delete-pending or transacted files, image files changed after section creation, `NtCreateProcessEx` (those children are followed and instrumented too) | T1055.013 |
 | Module stomping / phantom DLLs | Exit scan compares executable image pages with the file on disk (relocations and loader patches excluded); images without a file are reported | T1055 |
 | Sleep evasion | Long sleeps, waits and timers; `--sleep-cap` shortens them **and advances the clocks** (`GetTickCount`, QPC, system time) so the skip is not visible | T1497.003 |
 | VM / sandbox / analysis-tool checks | VirtualBox, VMware, QEMU, Sandboxie artefacts, firmware tables, debugger and monitoring-tool window classes | T1497.001, T1622 |
@@ -154,20 +156,20 @@ Collected by the **controller** (outside the sandbox, in folders the container c
 
 ```
  winbox.exe  (controller, medium integrity)
- ├─ session folder, random registry shadow key, random AppContainer, job object
- ├─ pipe server \\.\pipe\<random>    - every message validated, sender pid from the pipe
- ├─ evidence collector (ReadProcessMemory), rules engine, reports
- │
- └─ AppContainer <random> ─────────────────────────────────────────────────────────────┐
-     winbox_fakenet.exe   loopback listeners, plays the servers, writes traffic.pcap   │
-                          (hidden from the sample's process list)                      │
-     sample.exe   ── winbox_hook.dll  (loaded through the import table, before the     │
-       │                               sample's TLS callbacks and DLL initialisers)    │
-       │   ntdll + win32u stubs patched atomically -> detours -> trampolines -> syscall │
-       │   copy-on-write FS/registry, AFD rewrite -> fakenet, DNS, AMSI, RPC/COM, clocks│
-       │   instrumentation callback + watchdog; events batched by a sender thread      │
-       └─ child.exe ── winbox_hook.dll  (injected when its first thread is resumed)    │
-     ──────────────────────────────────────────────────────────────────────────────────┘
+ â”œâ”€ session folder, random registry shadow key, random AppContainer, job object
+ â”œâ”€ pipe server \\.\pipe\<random>    - every message validated, sender pid from the pipe
+ â”œâ”€ evidence collector (ReadProcessMemory), rules engine, reports
+ â”‚
+ â””â”€ AppContainer <random> â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+     winbox_fakenet.exe   loopback listeners, plays the servers, writes traffic.pcap   â”‚
+                          (hidden from the sample's process list)                      â”‚
+     sample.exe   â”€â”€ winbox_hook.dll  (loaded through the import table, before the     â”‚
+       â”‚                               sample's TLS callbacks and DLL initialisers)    â”‚
+       â”‚   ntdll + win32u stubs patched atomically -> detours -> trampolines -> syscall â”‚
+       â”‚   copy-on-write FS/registry, AFD rewrite -> fakenet, DNS, AMSI, RPC/COM, clocksâ”‚
+       â”‚   instrumentation callback + watchdog; events batched by a sender thread      â”‚
+       â””â”€ child.exe â”€â”€ winbox_hook.dll  (injected when its first thread is resumed)    â”‚
+     â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
 ```
 
 **Injection.** Before the target's first thread runs, the controller (or, for children, the
@@ -245,8 +247,11 @@ winbox --clean
 | `--log-reads` | Also log `NtReadFile` |
 | `--no-syscall-monitor` | No direct / indirect syscall detection |
 | `--no-trace-all` | Only decoded syscalls, no log-only traces |
+| `--trace-limit <n>` | Log-only traces logged per syscall and process (default 25, `0` = all); every call is counted |
 | `--no-dumps` / `--no-amsi` / `--no-timewarp` / `--no-ui` / `--no-rpc` | Switch individual sensors off |
 | `--resolve-all` | Answer random-looking names too (default: NXDOMAIN) |
+| `--real-listings` / `--no-real-listings` | Show the names of your real files / only what the program created (default: clean view) |
+| `--plain-console` | No `[WinBox sandbox]` console title |
 | `--inject-thread` | Compatibility: inject from a remote thread after start-up (misses TLS callbacks) |
 
 Examples:
@@ -337,7 +342,7 @@ DNS, simulated traffic, endpoints, mutexes, AMSI content, evidence and indicator
 | `evidence` | Evidence was saved for this event |
 
 `severity`: 0 none, 1 low, 2 medium, 3 high. The verdict score adds 12 per high, 4 per medium
-and 1 per low indicator (capped at 100): ≥ 50 *malicious behaviour*, ≥ 20 *suspicious*.
+and 1 per low indicator (capped at 100): â‰¥ 50 *malicious behaviour*, â‰¥ 20 *suspicious*.
 
 ---
 
@@ -349,8 +354,8 @@ and 1 per low indicator (capped at 100): ≥ 50 *malicious behaviour*, ≥ 20 *s
 | `evasion_tests.exe` | Benign implementations of evasion and spyware techniques: TLS callback, indirect syscall, KnownDlls / disk ntdll, ETW and AMSI patch patterns, AMSI scan, long waits with clock checks, DGA lookup, `getpeername`, process-list and file-name fingerprints, keylogger patterns, clipboard, screen capture, window probing, service creation, Task Scheduler COM, self-delete |
 | `proto_fuzz.exe` | Attacks the controller from inside the sandbox: forged events, duplicate HELLO, fakenet impersonation, unterminated strings, hostile capture requests, garbage and oversized messages |
 
-`tests\run_tests.ps1` runs all three plus `cmd.exe` (copy-on-write) and `powershell.exe`
-(compatibility, AMSI) and checks 44 expected results. CI (`.github/workflows/ci.yml`) builds and
+`tests\run_tests.ps1` runs all three plus `cmd.exe` (copy-on-write), `powershell.exe`
+(compatibility, AMSI) and a clean-view privacy check, and verifies 49 expected results. CI (`.github/workflows/ci.yml`) builds and
 runs it on every push.
 
 ---
@@ -395,11 +400,14 @@ sensor) - an inherent property of in-process user-mode monitoring.
 ## Troubleshooting
 
 - **A program behaves differently under WinBox.** Find the responsible hook with
-  `set WINBOX_SKIP_HOOKS=NtCreateFile,NtOpenFile` (comma-separated syscall names left unhooked),
-  narrowing the list down. Also try `--inject-thread` and the `--no-*` switches.
+  `set WINBOX_SKIP_HOOKS=NtCreateFile,NtOpenFile` (comma-separated syscall names left unhooked;
+  a trailing `*` matches a prefix, e.g. `NtUser*`), narrowing the list down. Also try `--inject-thread` and the `--no-*` switches.
 - **"the sensor did not attach"**: the program may be 32-bit, or not readable by the container.
-- **Store apps** (e.g. `notepad.exe` on Windows 11) are activated by a broker outside the job and
-  run unmonitored.
+- **Store (packaged) apps** - on Windows 11 also `calc.exe` and `notepad.exe` - are started by a
+  Windows broker outside the sandbox, so the container may not launch them; WinBox prints a note
+  when a program tries. Classic Win32 programs run normally.
+- **MSYS / Cygwin programs** (Git's `usr\bin\*.exe`, e.g. its `whoami.exe`) cannot start in any
+  AppContainer (`0xC0000142`); WinBox prints a note. Use the Windows tools (`C:\Windows\System32\whoami.exe`).
 
 ---
 

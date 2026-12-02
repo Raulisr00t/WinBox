@@ -75,6 +75,8 @@ enum WbHandleFlags : uint32_t {
     WB_H_DELETE_ON_CLOSE = 0x04,  // sandbox file opened with FILE_DELETE_ON_CLOSE: soft-deleted at close
     WB_H_SOFT_DELETED    = 0x08,  // the program set delete disposition on this (sandbox) file
     WB_H_IMAGE_SECTION   = 0x10,  // an image section was created from this file handle
+    WB_H_DENIED_REAL     = 0x20,  // real directory the container may not list (opened via its sandbox
+                                  // mirror); listings come from the controller
 };
 void WbHandlesInit();
 void WbHandleSet(HANDLE h, const wchar_t* name, uint32_t flags = 0);
@@ -126,6 +128,10 @@ void WbIpcStartSender();                   // queue + batching sender thread
 void WbIpcDrain(bool final);               // send everything queued now; final = sender is going away
 // One request/reply exchange on a separate, short-lived connection (guard must be held).
 bool WbIpcRequest(const void* request, DWORD requestSize, void* reply, DWORD replySize);
+bool WbIpcRequestVar(const void* request, DWORD requestSize, void* reply, DWORD cap, DWORD* got);
+// A real directory entry, from the controller (for folders the container may not list).
+// Returns false if it does not exist or the controller cannot tell.
+bool WbFsRealEntry(const wchar_t* ntPath, WbDirEntry* out);
 // Asks the controller to collect evidence from this process's memory (synchronous).
 bool WbIpcCapture(uint32_t kind, const void* addr, uint64_t size, const char* reason, const wchar_t* name,
                   WbCaptureReply* reply = nullptr);
@@ -221,4 +227,6 @@ extern WbGetSockOpt_t g_getsockopt;
 
 // ---------------------------------------------------------------- detours
 int WbInstallDetours(wchar_t* failed, size_t cch);  // returns hooks installed; failed names appended
-int WbPrepareGenericHooks();                         // generic.cpp: log-only hooks for the rest
+int WbPrepareGenericHooks();                         // generic.cpp: log-only hooks for the rest (ntdll)
+int WbGenericHooksForWin32u(HMODULE win32u);         // ... and for every win32u stub (prepare + commit)
+void WbGenericSummary();                             // per-syscall call counts, once at process exit
