@@ -304,13 +304,28 @@ Matching is against the event's `detail` text. Matches appear in the console as
 
 ### Console
 
+A box at the start says what runs, from where, how it is isolated and what is watched. Then one
+line per event, fitted to the window width:
+
 ```
-time          pid   category  api  detail  -> status  @origin  {rule: ...}  <ATT&CK>
+‼ 01:14:00  31236  SYS   direct syscall      syscall instruction executed at private memory …  ntdll bypassed  ← unbacked:0x23D1A2C004A  T1106
+! 01:14:03  31236  FILE  write file          <sandbox>\Temp\stage2.exe 141 KB  PE file written  sandboxed  T1105
+  01:14:03  31236  NET   http request        GET http://winbox-test.invalid/stage2.exe -> 200 WinBox stand-in executable
+▶ 01:14:04  36040  PROC  process started     <sandbox>\Temp\stage2.exe  (parent 31236)
 ```
 
-Colours by category; red = medium/high severity or unbacked origin, yellow = low severity or
-altered by the sandbox. The summary lists the verdict and score, process tree, files, registry,
-DNS, simulated traffic, endpoints, mutexes, AMSI content, evidence and indicators.
+`‼` high, `!` medium severity; the action is in plain words; paths are shortened (`~` = your
+profile, `<sandbox>` = the container's profile, `.` = the working folder, `HKCU` / `HKLM`,
+`<container>` for named objects); a status appears only when the call failed (`✗ not found`);
+the calling code appears when it matters (`← unbacked:` / `← jit:`; always with `-v`). The
+default view leaves out plumbing (thread-pool timers, socket endpoints, console output,
+Windows' own mutexes and RPC) - `-v` shows everything, `-q` only what is flagged. Everything is
+always in `events.jsonl`.
+
+The summary shows the verdict with a score bar and the report path, then "What it did that
+matters" (severity, ATT&CK technique, what and why), the process tree, files, registry, DNS,
+what was sent to the simulated internet, connections, mutexes, AMSI content, evidence and the
+most frequent calls.
 
 ### events.jsonl
 

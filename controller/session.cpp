@@ -136,6 +136,21 @@ bool IsNoisy(const WbEvent& e)
         return true;
     if (e.flags & (WB_F_SUSPICIOUS | WB_F_UNBACKED | WB_F_REMOTE | WB_F_BLOCKED | WB_F_EVIDENCE))
         return false;
+    // plumbing the default view does not need: thread-pool timers, socket endpoints, console
+    // output, Windows' own mutexes and RPC, per-process call statistics (all still in the log)
+    static const char* const kQuiet[] = {"NtSetTimer", "NtSetTimer2", "RPC.Call", "Trace.Summary", "COM.CoGetClassObject"};
+    for (const char* q : kQuiet)
+        if (strcmp(e.api, q) == 0)
+            return true;
+    if (strncmp(e.api, "NtWaitFor", 9) == 0 && (e.flags & WB_F_SYSORIGIN))
+        return true;
+    if ((strcmp(e.api, "NtOpenFile") == 0 || strcmp(e.api, "NtCreateFile") == 0) && wcsstr(e.detail, L"\\Device\\Afd"))
+        return true;
+    if (strcmp(e.api, "NtWriteFile") == 0 && wcsncmp(e.detail, L"<pipe", 5) == 0)
+        return true;
+    if ((strcmp(e.api, "NtCreateMutant") == 0 || strcmp(e.api, "NtOpenMutant") == 0) &&
+        (wcsstr(e.detail, L"\\SM0:") || wcsstr(e.detail, L"DBWinMutex") || wcsstr(e.detail, L"Microsoft.Windows.")))
+        return true;
     if (strcmp(e.api, "NtWriteFile") == 0 && wcsncmp(e.detail, L"<console>", 9) == 0)
         return true;
     static const char* const kNoisy[] = {"ImageLoad", "ImageUnload", "NtOpenKey", "NtOpenKeyEx", "NtQueryValueKey",
@@ -471,7 +486,7 @@ void Session::WriteJson(const std::string& line)
 void Session::Note(const std::wstring& text)
 {
     std::lock_guard<std::mutex> lock(mu_);
-    WriteConsoleLine(L"[winbox] " + text, kBold);
+    PrintNote(text);
     WriteJson("{\"type\":\"note\",\"time\":\"" + IsoTime(Now()) + "\",\"text\":" + JsonStr(text) + "}");
 }
 
@@ -486,8 +501,7 @@ void Session::OnHello(uint32_t pid, const WbHello& hello)
     p.cmdline = hello.cmdline;
     p.instrumented = true;
 
-    WriteConsoleLine(L"[winbox] sensor attached: pid " + std::to_wstring(pid) + L" (parent " +
-                         std::to_wstring(hello.ppid) + L") " + PrettyPath(p.image), kBold);
+    PrintProcessLine(pid, hello.ppid, p.image);
     WriteJson("{\"type\":\"process\",\"time\":\"" + IsoTime(Now()) + "\",\"pid\":" + std::to_string(pid) +
               ",\"ppid\":" + std::to_string(hello.ppid) + ",\"image\":" + JsonStr(p.image) +
               ",\"cmdline\":" + JsonStr(p.cmdline) + "}");
@@ -870,31 +884,7 @@ void Session::OnEvent(const WbEvent& e)
     if (opts_.console == ConsoleMode::Default && IsNoisy(e) && matched.empty())
         return;
 
-    wchar_t prefix[96];
-    swprintf_s(prefix, L"%ls %6u %ls  ", LocalTime(e.time).c_str(), e.pid, CatName(e.category));
-    std::wstring line = prefix;
-    line += Widen(api);
-    line += L"  ";
-    line += PrettyPath(detail);
-    if (!(e.flags & WB_F_PRECALL) && e.category != WB_CAT_IMAGE && e.category != WB_CAT_SANDBOX && !(e.flags & WB_F_EVIDENCE))
-        line += L"  -> " + StatusText(e.status);
-    if (e.category != WB_CAT_IMAGE && e.category != WB_CAT_SANDBOX)
-        line += L"  @" + origin;
-    for (const Rule* r : matched)
-        line += L"  {rule: " + r->name + L"}";
-    if (!allAttack.empty() && severity > 0)
-        line += L"  <" + allAttack + L">";
-
-    const char* color = CatColor(e.category);
-    if (e.flags & WB_F_MODIFIED)
-        color = kYellow;
-    if (severity >= 2 || (e.flags & WB_F_UNBACKED))
-        color = kRed;
-    else if (severity == 1)
-        color = kYellow;
-    else if (!ok && e.category != WB_CAT_SANDBOX)
-        color = kDim;
-    WriteConsoleLine(line, color);
+    RenderEvent(e, severity, matched, allAttack);
 }
 
 void Session::ScanLive(const std::vector<DWORD>& pids)
@@ -916,21 +906,6 @@ void Session::ScanLive(const std::vector<DWORD>& pids)
 }
 
 // ======================================================================= summary
-
-void Session::PrintTree(uint32_t pid, int depth, std::set<uint32_t>& printed)
-{
-    if (!printed.insert(pid).second)
-        return;
-    const Proc& p = procs_[pid];
-    std::wstring line(2 + depth * 2, L' ');
-    line += std::to_wstring(pid) + L"  " + (p.image.empty() ? L"?" : PrettyPath(p.image));
-    if (!p.instrumented)
-        line += L"  (not instrumented)";
-    WriteConsoleLine(line, p.instrumented ? "" : kDim);
-    for (auto& [cpid, c] : procs_)
-        if (c.ppid == pid && cpid != pid)
-            PrintTree(cpid, depth + 1, printed);
-}
 
 void Session::ExternalIndicator(const std::wstring& api, const std::wstring& text, const char* attack, int severity)
 {
@@ -972,107 +947,3 @@ void Session::Finish(const std::wstring& samplePath, const std::wstring& sampleS
     WriteReports(samplePath, sampleSha, exitCode, killed, score, verdict);
 }
 
-void Session::PrintSummary(int score, const std::wstring& verdict)
-{
-    std::lock_guard<std::mutex> lock(mu_);
-    auto section = [&](const wchar_t* title, const std::set<std::wstring>& items, size_t max = 40) {
-        if (items.empty())
-            return;
-        WriteConsoleLine(std::wstring(L"\n") + title + L" (" + std::to_wstring(items.size()) + L")", kBold);
-        size_t i = 0;
-        for (const auto& s : items) {
-            if (i++ == max) {
-                WriteConsoleLine(L"  ...", kDim);
-                break;
-            }
-            WriteConsoleLine(L"  " + PrettyPath(s), "");
-        }
-    };
-
-    WriteConsoleLine(L"\n================ WinBox behaviour summary ================", kBold);
-    WriteConsoleLine(L"verdict: " + verdict + L"   (score " + std::to_wstring(score) + L"/100, " +
-                         std::to_wstring(indicators_.size()) + L" indicators)",
-                     score >= 50 ? kRed : score >= 20 ? kYellow : kGreen);
-    WriteConsoleLine(L"events:  " + std::to_wstring(totalEvents_) + (rejected_ ? L"   rejected messages: " + std::to_wstring(rejected_) : L""), "");
-    WriteConsoleLine(L"session: " + opts_.sessionDir + L"   (report.html, report.json, events.jsonl, evidence\\, fs\\)", "");
-
-    WriteConsoleLine(L"\nProcess tree", kBold);
-    std::set<uint32_t> printed;
-    for (auto& [pid, p] : procs_)
-        if (!procs_.count(p.ppid) || p.ppid == pid)
-            PrintTree(pid, 0, printed);
-
-    section(L"Files written", filesWritten_);
-    section(L"Files deleted (contents preserved in the session)", filesDeleted_);
-    section(L"Files renamed", filesRenamed_);
-    section(L"Registry values set", regSet_);
-    section(L"Registry deleted", regDeleted_);
-    section(L"DNS lookups", dns_);
-    section(L"Simulated network (what the sample sent to the fake internet)", simulated_);
-    section(L"Network", network_);
-    section(L"Named mutexes", mutexes_);
-    section(L"Script content (AMSI)", scripts_, 20);
-
-    const std::vector<EvidenceItem> ev = evidence_.All();
-    size_t mem = 0, scr = 0, fil = 0;
-    for (const auto& it : ev)
-        (it.kind == L"memory" ? mem : it.kind == L"script" ? scr : fil)++;
-    if (!ev.empty()) {
-        WriteConsoleLine(L"\nEvidence (" + std::to_wstring(mem) + L" memory dumps, " + std::to_wstring(scr) +
-                             L" script captures, " + std::to_wstring(fil) + L" files)", kBold);
-        size_t shown = 0;
-        for (const auto& it : ev) {
-            if (it.kind == L"file" && !it.pe)
-                continue;
-            if (shown++ == 30) {
-                WriteConsoleLine(L"  ... see report.html", kDim);
-                break;
-            }
-            std::wstring line = L"  " + it.path + L"  " + it.sha256.substr(0, 16) + L"..  " + std::to_wstring(it.size) + L" bytes";
-            if (it.pe)
-                line += L"  PE";
-            if (it.kind == L"file")
-                line += L"  (" + it.note + L")";
-            WriteConsoleLine(line, it.pe ? kYellow : "");
-        }
-    }
-
-    if (!indicators_.empty()) {
-        std::vector<const Indicator*> sorted;
-        for (const auto& ind : indicators_)
-            sorted.push_back(&ind);
-        std::stable_sort(sorted.begin(), sorted.end(), [](const Indicator* a, const Indicator* b) { return a->severity > b->severity; });
-        WriteConsoleLine(L"\nIndicators (" + std::to_wstring(indicators_.size()) + L")", kBold);
-        size_t i = 0;
-        for (const Indicator* ind : sorted) {
-            if (i++ == 60) {
-                WriteConsoleLine(L"  ... see report.html", kDim);
-                break;
-            }
-            wchar_t sev[16];
-            swprintf_s(sev, L"%-6ls", SeverityName(ind->severity));
-            std::wstring line = L"  " + std::wstring(sev) + L" [" + std::to_wstring(ind->pid) + L"] " + PrettyPath(ind->text);
-            if (!ind->attack.empty())
-                line += L"  <" + ind->attack + L">";
-            if (ind->count > 1)
-                line += L"  (x" + std::to_wstring(ind->count) + L")";
-            WriteConsoleLine(line, ind->severity >= 3 ? kRed : ind->severity == 2 ? kYellow : "");
-        }
-    }
-
-    std::vector<std::pair<uint64_t, std::string>> top;
-    for (auto& [api, n] : apiCounts_)
-        top.push_back({n, api});
-    std::sort(top.rbegin(), top.rend());
-    WriteConsoleLine(L"\nCall counts (top 30)", kBold);
-    std::wstring row;
-    for (size_t i = 0; i < top.size() && i < 30; ++i) {
-        wchar_t cell[80];
-        swprintf_s(cell, L"  %-30hs %7llu", top[i].second.c_str(), (unsigned long long)top[i].first);
-        row += cell;
-        if (i % 2 == 1 || i + 1 == top.size() || i == 29) {
-            WriteConsoleLine(row, "");
-            row.clear();
-        }
-    }
-}

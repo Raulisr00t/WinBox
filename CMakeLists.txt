@@ -49,6 +49,7 @@ add_executable(winbox
     controller/evidence.cpp
     controller/rules.cpp
     controller/report.cpp
+    controller/console.cpp
     controller/util.cpp
 )
 target_compile_options(winbox PRIVATE /sdl /guard:cf)

@@ -660,9 +660,7 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
 
-    session.Note(L"sample " + original + L"  sha256 " + sampleSha);
-    session.Note(L"launching " + cmd + (copy ? L"  (copy)" : L"  (in place)"));
-    session.Note(L"session " + sdir + L"  container " + acSidText.substr(0, 24) + L"...  network: simulated");
+    session.PrintBanner(original, sampleSha, cmd, copy, containerName.substr(0, 8) + L"\u2026");
     const wchar_t* method = L"?";
     DWORD injErr = o.injectThread
                        ? (method = L"thread", WbInjectViaThread(pi.hProcess, dll.c_str(), o.session.pipeName.c_str(), SensorStartRva(dll), 15000))
@@ -745,7 +743,6 @@ int wmain(int argc, wchar_t** argv)
     grants.RevokeAll();
     DeleteTree(workDir);
     DeleteAppContainerProfile(containerName.c_str());
-    wprintf(L"\nreport: %ls\\report.html\n", sdir.c_str());
     fflush(nullptr);
     // The session's pipe threads are detached and may still be inside a read: leave without
     // running destructors underneath them.

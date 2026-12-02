@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -56,6 +57,9 @@ public:
     bool FakeNetReady() const { return fakenetReady_.load(); }
     bool SensorSeen(uint32_t pid);
     void Note(const std::wstring& text);   // controller message: console + log
+    // The box at the top of a run: what runs, where, how it is isolated and watched.
+    void PrintBanner(const std::wstring& sample, const std::wstring& sha, const std::wstring& cmd, bool copy,
+                     const std::wstring& container);
     void Flush();                          // pushes buffered log lines to disk
     // Memory scan of processes still running when the session ends (timeout / Ctrl+C).
     void ScanLive(const std::vector<DWORD>& pids);
@@ -102,8 +106,14 @@ private:
 
     void WriteConsoleLine(const std::wstring& line, const char* color);
     void WriteJson(const std::string& line);
-    void PrintTree(uint32_t pid, int depth, std::set<uint32_t>& printed);
     void PrintSummary(int score, const std::wstring& verdict);
+    // terminal presentation (console.cpp)
+    void WriteSegments(const std::vector<std::pair<std::wstring, const char*>>& segs);
+    std::wstring Short(const std::wstring& s) const;  // ~ for the profile, <sandbox>, . for the work folder
+    void RenderEvent(const WbEvent& e, int severity, const std::vector<const Rule*>& matched, const std::wstring& attack);
+    void PrintProcessLine(uint32_t pid, uint32_t ppid, const std::wstring& image);
+    void PrintNote(const std::wstring& text);
+    static int64_t Now64();
     void WriteReports(const std::wstring& samplePath, const std::wstring& sampleSha, DWORD exitCode, bool killed,
                       int score, const std::wstring& verdict);
 
