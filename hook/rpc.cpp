@@ -139,8 +139,10 @@ struct Clsid {
     const char*    attack; // non-null: suspicious
 };
 const Clsid kClsids[] = {
-    {L"4590f811-1d3a-11d0-891f-00aa004b2e24", L"WbemLocator (WMI)", "T1047"},
-    {L"76a64158-cb41-11d1-8b02-00600806d9b6", L"WbemScripting.SWbemLocator (WMI)", "T1047"},
+    // WMI itself is everyday plumbing (systeminfo, tasklist, getmac ...): what is asked of it is
+    // classified in wmi.cpp
+    {L"4590f811-1d3a-11d0-891f-00aa004b2e24", L"WbemLocator (WMI)", nullptr},
+    {L"76a64158-cb41-11d1-8b02-00600806d9b6", L"WbemScripting.SWbemLocator (WMI)", nullptr},
     {L"0f87369f-a4e5-4cfc-bd3e-73e6154572dd", L"Schedule.Service (Task Scheduler)", "T1053.005"},
     {L"4991d34b-80a1-4291-83b6-3328366b9097", L"BITS BackgroundCopyManager", "T1197"},
     {L"f935dc22-1cf0-11d0-adb9-00c04fd58a0b", L"WScript.Shell", "T1059"},

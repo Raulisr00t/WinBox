@@ -114,7 +114,7 @@ add_executable(winbox
 )
 target_compile_options(winbox PRIVATE /sdl /guard:cf)
 target_link_options(winbox PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT)
-target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32)
+target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintrust)
 add_dependencies(winbox winbox_hook)
 
 # ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload

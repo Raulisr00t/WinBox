@@ -10,6 +10,8 @@
 #include "util.h"
 #include "../common/wb_inject.h"
 #include <stdio.h>
+#include <softpub.h>
+#include <wintrust.h>
 #include <algorithm>
 #include <thread>
 
@@ -796,7 +798,7 @@ void Session::OnEvidence(const std::vector<EvidenceItem>& items)
                     skipped = true;
         }
         ExternalIndicator(f.api, f.text + (skipped ? L" - this process had long sleeps shortened, which such code can notice" : L""),
-                          f.attack.c_str(), f.severity, f.pid);
+                          f.attack.c_str(), skipped && f.severity < 3 ? f.severity + 1 : f.severity, f.pid);
     }
     for (const EvidenceItem& it : items) {
         if (it.kind == L"file" || it.kind == L"buffer")
@@ -977,7 +979,7 @@ void Session::OnEvent(const WbEvent& in)
 {
     WbEvent e = in;
     TagPlanted(e);
-    const std::wstring detail = e.detail;
+    std::wstring detail = e.detail;
     const std::wstring origin = e.origin;
     const std::wstring attack = Widen(e.attack);
     const bool ok = e.status >= 0;
@@ -988,6 +990,21 @@ void Session::OnEvent(const WbEvent& in)
     ++totalEvents_;
     TrackRansomware(e);
     apiCounts_[e.api]++;
+
+    // A signed program installed under Program Files / Windows that makes its own private memory
+    // executable is running a JIT (V8, LuaJIT, CLR hosts ...), not unpacking.
+    if ((e.flags & WB_F_SUSPICIOUS) && !(e.flags & WB_F_UNBACKED) && strcmp(e.api, "NtProtectVirtualMemory") == 0 &&
+        detail.find(L" in=private") != std::wstring::npos) {
+        auto it = procs_.find(e.pid);
+        if (it != procs_.end() && !it->second.image.empty()) {
+            const std::wstring base = BaseName(it->second.image);
+            if (_wcsnicmp(origin.c_str(), base.c_str(), base.size()) == 0 && origin.size() > base.size() && origin[base.size()] == L'+' &&
+                SignedInstalled(it->second.image)) {
+                e.flags &= ~WB_F_SUSPICIOUS;
+                detail += L" [JIT of a signed, installed program]";
+            }
+        }
+    }
 
     // ---- severity: sensor heuristics, raised by matching rules
     int severity = (e.flags & (WB_F_SUSPICIOUS | WB_F_UNBACKED)) && !(e.flags & WB_F_INTERNAL)
@@ -1191,6 +1208,32 @@ void Session::ExternalIndicator(const std::wstring& api, const std::wstring& tex
     std::wstring key = api + L"  " + text.substr(0, 180);
     if (auto it = indicatorIndex_.find(key); it != indicatorIndex_.end() && indicators_[it->second].severity < severity)
         indicators_[it->second].severity = severity;
+}
+
+// Authenticode-signed (embedded signature, chain to a trusted root, no revocation lookups) and
+// installed in Program Files or Windows. Cached per path.
+bool Session::SignedInstalled(const std::wstring& image)
+{
+    std::wstring path = PrettyPath(image);
+    if (path.find(L"\\Program Files") == std::wstring::npos && path.find(L"\\Windows\\") == std::wstring::npos)
+        return false;
+    if (auto it = signedCache_.find(path); it != signedCache_.end())
+        return it->second;
+    WINTRUST_FILE_INFO file{sizeof(file)};
+    file.pcwszFilePath = path.c_str();
+    WINTRUST_DATA wd{sizeof(wd)};
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &file;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const bool ok = WinVerifyTrust(nullptr, &action, &wd) == ERROR_SUCCESS;
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &action, &wd);
+    signedCache_[path] = ok;
+    return ok;
 }
 
 // Configurations and hidden indicators in everything collected (config.cpp): indicators, IOCs,

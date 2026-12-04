@@ -119,6 +119,19 @@ $again = (& $winbox --batch $batchIn --jobs 2 --out $batchOut --timeout 60 2>&1 
 Expect 'batch' $true 'two samples analysed in parallel' { @($first.samples | Where-Object { $_.verdict -and -not $_.error }).Count -eq 2 }
 Expect 'batch' $true 'second run served from the cache' { ([regex]::Matches($again, 'cached')).Count -eq 2 }
 
+# ---------------------------------------------------------------- benign baseline: Windows' own tools must not look suspicious
+Write-Host "`n=== benign ===" -ForegroundColor Cyan
+$benignList = Join-Path $work 'benign.txt'
+$benignPs = Join-Path $work 'benign.ps1'
+Set-Content $benignPs "Get-Date`r`n`$env:COMPUTERNAME`r`nGet-ChildItem `$env:TEMP | Measure-Object" -Encoding ascii
+@('systeminfo.exe', 'getmac.exe', 'tasklist.exe', 'driverquery.exe', 'ipconfig.exe', 'whoami.exe', 'certutil.exe', 'tar.exe') |
+    ForEach-Object { "$env:SystemRoot\System32\$_" } | Set-Content $benignList -Encoding ascii
+Add-Content $benignList $benignPs -Encoding ascii
+& $winbox --batch $benignList --jobs 4 --out (Join-Path $work 'benign-out') --timeout 60 2>&1 | Out-Null
+$benign = (Get-Content (Join-Path $work 'benign-out\batch.json') -Raw | ConvertFrom-Json).samples
+Expect 'benign' $true 'all benign samples analysed' { @($benign | Where-Object { $_.verdict -and -not $_.error }).Count -eq 9 }
+Expect 'benign' $true 'no benign sample scores "suspicious"' { @($benign | Where-Object { $_.score -ge 20 }).Count -eq 0 }
+
 # ---------------------------------------------------------------- REST API (--serve) + STIX / MISP
 Write-Host "`n=== api ===" -ForegroundColor Cyan
 $apiOut = Join-Path $work 'api'

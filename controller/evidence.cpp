@@ -255,6 +255,12 @@ long long FindHeavensGate(const BYTE* d, size_t n)
     return -1;
 }
 
+bool Wow64(HANDLE p)
+{
+    BOOL w = FALSE;
+    return IsWow64Process(p, &w) && w;
+}
+
 std::wstring HeavensGateNote(const BYTE* d, size_t n)
 {
     const long long at = FindHeavensGate(d, n);
@@ -333,12 +339,14 @@ void Evidence::NoteTimingCode(uint32_t pid, const BYTE* d, size_t n, const std::
         swprintf_s(off, L"+0x%llx", (unsigned long long)(delta + (uint64_t)at));
         findings_.push_back({pid, L"Evasion.TimingCheck", what + L" at " + where + off, attack, severity});
     };
+    // runtimes and games time things with the TSC too: on their own these are low; the session
+    // raises them by one when the same process also had long sleeps shortened
     if (t.cpuidPairs)
-        add(L"RDTSC around CPUID (VM-exit timing check)", "T1497.001", 3, t.firstRdtsc);
+        add(L"RDTSC around CPUID (VM-exit timing check)", "T1497.001", 2, t.firstRdtsc);
     else if (t.rdtscPairs)
-        add(L"time measured with RDTSC (a clock the time warp cannot adjust)", "T1497.003", 2, t.firstRdtsc);
+        add(L"time measured with RDTSC (a clock the time warp cannot adjust)", "T1497.003", 1, t.firstRdtsc);
     if (t.kuserReads)
-        add(L"clock read straight from KUSER_SHARED_DATA (bypasses the clock APIs)", "T1497.003", 2, t.firstKuser);
+        add(L"clock read straight from KUSER_SHARED_DATA (bypasses the clock APIs)", "T1497.003", 1, t.firstKuser);
 }
 
 std::vector<CodeFinding> Evidence::TakeFindings()
@@ -488,7 +496,7 @@ bool Evidence::DumpAllocation(HANDLE p, uint32_t pid, uint64_t addr, const std::
         return false;
     NoteTimingCode(pid, data.data(), data.size(), L"private code 0x" + Hex(base), 0);
     std::wstring why = note;
-    if (why.empty())
+    if (why.empty() && Wow64(p))  // 64-bit code has no mode to switch to: byte patterns there are noise
         why = HeavensGateNote(data.data(), data.size());
     const size_t before = all_.size();
     const bool saved = SaveBytes(pid, L"memory", reason, Hex(base), data, base, items, why);
@@ -662,7 +670,7 @@ void Evidence::ExitScan(uint32_t pid, std::vector<EvidenceItem>* items)
             std::vector<BYTE> code((size_t)m.RegionSize);
             if (ReadRemote(p, base, code.data(), code.size())) {
                 NoteTimingCode(pid, code.data(), code.size(), name, base - allocBase);
-                const std::wstring gate = HeavensGateNote(code.data(), code.size());
+                const std::wstring gate = Wow64(p) ? HeavensGateNote(code.data(), code.size()) : L"";
                 if (!gate.empty() && done.insert(base).second)
                     SaveBytes(pid, L"memory", L"exit-scan image code with a Heaven's Gate", name + L"_" + Hex(base), code, base,
                               items, gate + L" in " + name);

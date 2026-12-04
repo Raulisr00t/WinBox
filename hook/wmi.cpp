@@ -95,10 +95,18 @@ void Text(BSTR s, wchar_t* out, size_t cch)
 // tags for well-known WQL / class names
 void Classify(WbEv& ev, const wchar_t* text)
 {
-    static const wchar_t* const kVm[] = {L"Win32_ComputerSystem", L"Win32_BIOS", L"Win32_BaseBoard", L"Win32_DiskDrive",
-                                         L"Win32_VideoController", L"Win32_Fan", L"MSAcpi_ThermalZoneTemperature",
-                                         L"Win32_CacheMemory", L"Win32_PnPEntity", L"Win32_PhysicalMemory", L"Win32_Processor",
-                                         L"Win32_PortConnector", L"CIM_Memory", L"Win32_NetworkAdapter"};
+    // Hardware inventory is what systeminfo, getmac, installers and every asset tool read: system
+    // information discovery. Classes that only matter for telling a VM from a PC (fans, thermal
+    // zones, caches, ports, probes) and queries naming a hypervisor are VM checks.
+    static const wchar_t* const kVm[] = {L"Win32_Fan", L"MSAcpi_ThermalZoneTemperature", L"Win32_CacheMemory",
+                                         L"Win32_PortConnector", L"Win32_TemperatureProbe", L"Win32_VoltageProbe",
+                                         L"CIM_TemperatureSensor", L"CIM_Fan", L"Win32_PerfFormattedData_Counters_ThermalZoneInformation"};
+    static const wchar_t* const kInventory[] = {L"Win32_ComputerSystem", L"Win32_BIOS", L"Win32_BaseBoard", L"Win32_DiskDrive",
+                                                L"Win32_VideoController", L"Win32_PnPEntity", L"Win32_PhysicalMemory",
+                                                L"Win32_Processor", L"CIM_Memory", L"Win32_NetworkAdapter", L"Win32_OperatingSystem",
+                                                L"Win32_LogicalDisk", L"Win32_ComputerSystemProduct"};
+    static const wchar_t* const kHypervisors[] = {L"vmware", L"virtualbox", L"vbox", L"qemu", L"xen", L"kvm", L"hyper-v",
+                                                  L"parallels", L"virtual machine", L"bochs", L"innotek"};
     if (WbContainsI(text, L"AntiVirusProduct") || WbContainsI(text, L"FirewallProduct") || WbContainsI(text, L"AntiSpywareProduct")) {
         ev.Flag(WB_F_SUSPICIOUS, L"security software discovery (WMI)", "T1518.001");
         return;
@@ -111,9 +119,33 @@ void Classify(WbEv& ev, const wchar_t* text)
         ev.Flag(WB_F_SUSPICIOUS, L"WMI event subscription (persistence)", "T1546.003");
         return;
     }
+    // hypervisor names count inside the query's quoted values only ("QuickFixEngineering" is not Xen)
+    for (const wchar_t* q = text; *q; ++q) {
+        if (*q != L'\'' && *q != L'"')
+            continue;
+        const wchar_t quote = *q;
+        const wchar_t* end = wcschr(q + 1, quote);
+        if (!end)
+            break;
+        wchar_t literal[128];
+        const size_t n = (size_t)(end - q - 1) < _countof(literal) - 1 ? (size_t)(end - q - 1) : _countof(literal) - 1;
+        wcsncpy_s(literal, q + 1, n);
+        for (const wchar_t* h : kHypervisors)
+            if (WbContainsI(literal, h)) {
+                ev.Flag(WB_F_SUSPICIOUS, L"vm-check (WMI)", "T1497.001");
+                return;
+            }
+        q = end;
+    }
     for (const wchar_t* c : kVm)
         if (WbContainsI(text, c)) {
             ev.Flag(WB_F_SUSPICIOUS, L"vm-check (WMI)", "T1497.001");
+            return;
+        }
+    for (const wchar_t* c : kInventory)
+        if (WbContainsI(text, c)) {
+            ev.Add(L" [hardware / system inventory]");
+            ev.Attack("T1082");
             return;
         }
     if (WbContainsI(text, L"Win32_Process"))
@@ -207,8 +239,11 @@ void LogMethod(BSTR path, BSTR method, HRESULT hr, void* ret, bool emulated = fa
         ev.Flag(WB_F_SUSPICIOUS, L"process created through WMI", "T1047");
     else if (WbContainsI(p, L"Win32_ShadowCopy") && _wcsicmp(m, L"Delete") == 0)
         ev.Flag(WB_F_SUSPICIOUS, L"shadow copy deleted (WMI)", "T1490");
+    else if (WbContainsI(p, L"StdRegProv") && (_wcsnicmp(m, L"Set", 3) == 0 || _wcsnicmp(m, L"Create", 6) == 0 ||
+                                                 _wcsnicmp(m, L"Delete", 6) == 0))
+        ev.Flag(WB_F_SUSPICIOUS, L"registry changed through WMI", "T1112");
     else if (WbContainsI(p, L"StdRegProv"))
-        ev.Flag(WB_F_SUSPICIOUS, L"registry through WMI", "T1112");
+        ev.Add(L" [registry read through WMI]"), ev.Attack("T1012");
     else
         Classify(ev, p);
     if (emulated)

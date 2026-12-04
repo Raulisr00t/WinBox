@@ -350,10 +350,14 @@ and 1 per low indicator (capped at 100): ≥ 50 *malicious behaviour*, ≥ 20 *s
 | `behavior_sample.exe` | Benign program performing classic malware behaviour (drops, registry, VM checks, shellcode, direct syscall, unhooking, dropper chain) |
 | `evasion_tests.exe` | Benign implementations of evasion and spyware techniques: TLS callback, indirect syscall, KnownDlls / disk ntdll, ETW and AMSI patch patterns, AMSI scan, long waits with clock checks, DGA lookup, `getpeername`, process-list and file-name fingerprints, keylogger patterns, clipboard, screen capture, window probing, service creation, Task Scheduler COM, self-delete |
 | `proto_fuzz.exe` | Attacks the controller from inside the sandbox: forged events, duplicate HELLO, fakenet impersonation, unterminated strings, hostile capture requests, garbage and oversized messages |
+| `tls_selftest.exe` | The fake internet's TLS server on loopback, for real clients: Schannel (TLS 1.2 / 1.3) and, when Python is installed, OpenSSL (`tls_clients.py`, every version / suite / curve) |
 
-`tests\run_tests.ps1` runs all three plus `cmd.exe` (copy-on-write), `powershell.exe`
-(compatibility, AMSI) and a clean-view privacy check, and verifies 49 expected results. CI (`.github/workflows/ci.yml`) builds and
-runs it on every push.
+`tests\run_tests.ps1` runs them (64- and 32-bit) plus `cmd.exe` (copy-on-write), `powershell.exe`
+(compatibility, AMSI, WMI), scripts and documents, batch mode, the REST API, a session diff and a
+clean-view privacy check - about 130 expected results. It also keeps the **false-positive
+baseline**: Windows' own tools (`systeminfo`, `getmac`, `tasklist`, `driverquery`, `ipconfig`,
+`whoami`, `certutil`, `tar`) and a harmless script run through batch mode, and none may score as
+"suspicious". CI (`.github/workflows/ci.yml`) builds and runs it on every push.
 
 ---
 

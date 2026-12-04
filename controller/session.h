@@ -131,6 +131,7 @@ private:
     void OnFakeNetLog(const WbFakeNetLog& log);
     void OnEvidence(const std::vector<EvidenceItem>& items);
     void ExtractFromEvidence();
+    bool SignedInstalled(const std::wstring& image);  // mu_ held
     void AddIndicator(const std::wstring& text, const std::wstring& attack, const std::wstring& rule, int severity,
                       uint32_t pid);
 
@@ -182,7 +183,8 @@ private:
     std::set<std::wstring>               network_, mutexes_, dns_, simulated_, scripts_;
     std::set<std::wstring>               domains_, urls_, ips_;
     std::vector<Indicator>               indicators_;
-    Extraction                           extraction_;  // configs / hidden indicators (config.cpp), end of session
+    Extraction                           extraction_;
+    std::map<std::wstring, bool>         signedCache_;  // configs / hidden indicators (config.cpp), end of session
     std::map<std::wstring, size_t>       indicatorIndex_;
     const LivedIn* livedIn_ = nullptr;
     uint8_t        fnTlsKeyId_[20] = {};  // fake internet TLS certificates (see WbConfig::tlsKeyId)
