@@ -796,8 +796,10 @@ WB_HOOK(NTSTATUS, NtQueryValueKey, (HANDLE KeyHandle, PUNICODE_STRING ValueName,
 {
     WbGuard g;
     bool close = false;
-    HANDLE target = (g && WbRegActive()) ? WbRegReadTarget(KeyHandle, &close) : KeyHandle;
-    NTSTATUS st = O_NtQueryValueKey(target, ValueName, KeyValueInformationClass, KeyValueInformation, Length, ResultLength);
+    NTSTATUS st = 0;
+    HANDLE target = (g && WbRegActive()) ? WbRegReadTarget(KeyHandle, &close, &st) : KeyHandle;
+    if (!st)
+        st = O_NtQueryValueKey(target, ValueName, KeyValueInformationClass, KeyValueInformation, Length, ResultLength);
     if (close)
         NtClose(target);
     if (NT_SUCCESS(st))
@@ -837,8 +839,10 @@ WB_HOOK(NTSTATUS, NtEnumerateValueKey, (HANDLE KeyHandle, ULONG Index, ULONG Key
 {
     WbGuard g;
     bool close = false;
-    HANDLE target = (g && WbRegActive()) ? WbRegReadTarget(KeyHandle, &close) : KeyHandle;
-    NTSTATUS st = O_NtEnumerateValueKey(target, Index, KeyValueInformationClass, KeyValueInformation, Length, ResultLength);
+    NTSTATUS st = 0;
+    HANDLE target = (g && WbRegActive()) ? WbRegReadTarget(KeyHandle, &close, &st) : KeyHandle;
+    if (!st)
+        st = O_NtEnumerateValueKey(target, Index, KeyValueInformationClass, KeyValueInformation, Length, ResultLength);
     if (close)
         NtClose(target);
     if (NT_SUCCESS(st))

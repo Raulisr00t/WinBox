@@ -26,6 +26,9 @@ size_t  g_sessionNtLen = 0;
 wchar_t g_regRoot[300];    // \REGISTRY\USER\<sid>\Software\WinBox\Sessions\<id>
 size_t  g_regRootLen = 0;
 bool    g_fs = false, g_reg = false;
+// Bumped whenever a real key gets a shadow copy or a tombstone. Read handles opened earlier (by
+// the program, or by Windows before the sensor loaded) are re-checked when it has moved on.
+volatile LONG g_regGen = 0;
 
 struct Volume {
     wchar_t device[64];  // \Device\HarddiskVolume3
@@ -560,6 +563,7 @@ void WbRegMarkDeleted(const wchar_t* virt)
     wchar_t marker[700];
     if (!g_reg || !ShadowPath(virt, g_regDelRoot, marker, _countof(marker)) || !CreateKeyChain(marker, true))
         return;
+    InterlockedIncrement(&g_regGen);
     HANDLE h;
     if (NT_SUCCESS(OpenKeyRaw(marker, KEY_SET_VALUE, &h))) {
         UNICODE_STRING name;
@@ -623,6 +627,7 @@ static void RegPrepareImpl(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, bool creat
             if (realExists) {
                 if (CreateKeyChain(r->target, true)) {
                     CopyValues(r->virt, r->target);
+                    InterlockedIncrement(&g_regGen);  // older handles to the real key are now stale
                     redirect = true;
                 }
             } else {
@@ -679,14 +684,44 @@ HANDLE WbRegShadowForHandle(HANDLE key, bool* mustClose)
     return shadow;
 }
 
-HANDLE WbRegReadTarget(HANDLE key, bool* mustClose)
+// Reads through a handle to a real key go to its shadow copy once there is one - also when the
+// copy was made after the handle was opened (through another handle, or the handle predates the
+// sensor: Windows' cached HKLM / HKCU handles, keys the loader opened). A handle whose key was
+// deleted in the sandbox fails like a deleted key's handle (*failure = STATUS_KEY_DELETED).
+// Handles are re-checked only when g_regGen has changed since their last check (kept in the upper
+// 16 bits of the handle's flags), so reads cost nothing extra until the program writes.
+HANDLE WbRegReadTarget(HANDLE key, bool* mustClose, NTSTATUS* failure)
 {
     *mustClose = false;
-    wchar_t virt[600], shadowPath[700];
+    *failure = 0;
+    const LONG gen = g_regGen;
+    if (!g_reg || !gen)
+        return key;  // nothing shadowed or deleted yet: every handle is current
+    wchar_t virt[600], shadowPath[700], marker[700];
     uint32_t flags = 0;
-    if (!g_reg || !WbHandleGet(key, virt, _countof(virt), &flags) || !(flags & WB_H_SHADOWED) ||
-        !ShadowPath(virt, g_regRoot, shadowPath, _countof(shadowPath)))
+    bool known = WbHandleGet(key, virt, _countof(virt), &flags);
+    if (known && (flags & WB_H_REDIRECTED))
+        return key;  // already the sandbox copy
+    const uint32_t stamp = ((uint32_t)gen & 0xFFFF) + 1;
+    if (known && !(flags & WB_H_SHADOWED) && (flags >> 16) == stamp)
+        return key;  // checked since the last change
+    if (!known && !WbResolveHandle(key, virt, _countof(virt)))
         return key;
+    if (_wcsnicmp(virt, L"\\REGISTRY\\", 10) != 0 || !ShadowPath(virt, g_regRoot, shadowPath, _countof(shadowPath)) ||
+        !ShadowPath(virt, g_regDelRoot, marker, _countof(marker)))
+        return key;
+    if (!(flags & WB_H_SHADOWED)) {
+        if (KeyExists(shadowPath)) {
+            flags |= WB_H_SHADOWED;
+        } else if (IsRegTombstone(marker)) {
+            *failure = (NTSTATUS)0xC000017C;  // STATUS_KEY_DELETED
+            return key;
+        } else {
+            WbHandleSet(key, virt, (flags & 0xFFFF) | (stamp << 16));
+            return key;
+        }
+        WbHandleSet(key, virt, flags & 0xFFFF);
+    }
     HANDLE shadow;
     if (!NT_SUCCESS(OpenKeyRaw(shadowPath, KEY_READ, &shadow)))
         return key;
@@ -701,6 +736,18 @@ bool WbRegEnumerateMerged(HANDLE h, ULONG index, ULONG infoClass, PVOID info, UL
 {
     if (!g_reg)
         return false;
+    {
+        // brings the handle's state up to date (a shadow copy or tombstone made since it was opened)
+        bool close = false;
+        NTSTATUS failure = 0;
+        HANDLE t = WbRegReadTarget(h, &close, &failure);
+        if (close)
+            NtClose(t);
+        if (failure) {
+            *status = failure;
+            return true;
+        }
+    }
     wchar_t virt[600];
     uint32_t flags = 0;
     if (!WbHandleGet(h, virt, _countof(virt), &flags) && !WbResolveHandle(h, virt, _countof(virt)))

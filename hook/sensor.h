@@ -121,7 +121,7 @@ bool WbFsVirtualDevicePath(const wchar_t* virt, wchar_t* out, size_t cch);  // "
 void   WbRegPrepare(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, bool create, WbRedirect* r);
 void   WbRegMarkDeleted(const wchar_t* virt);
 HANDLE WbRegShadowForHandle(HANDLE key, bool* mustClose);  // write target for a key handle
-HANDLE WbRegReadTarget(HANDLE key, bool* mustClose);       // read target for a key handle
+HANDLE WbRegReadTarget(HANDLE key, bool* mustClose, NTSTATUS* failure);  // read target for a key handle
 bool   WbRegEnumerateMerged(HANDLE key, ULONG index, ULONG infoClass, PVOID info, ULONG length,
                             PULONG resultLength, NTSTATUS* status);
 
