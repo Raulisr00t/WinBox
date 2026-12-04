@@ -79,6 +79,8 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
             }
     }
 
+    WriteStixMisp(samplePath, sampleSha, score, verdict, techniques, ev);
+
     // ---------------------------------------------------------------- report.json
     std::string j = "{\n";
     j += "\"tool\":\"WinBox\",\"generated\":" + JsonStr(NowText()) + ",\n";

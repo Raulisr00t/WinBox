@@ -1,4 +1,4 @@
-﻿// rules.cpp
+// rules.cpp
 #include "rules.h"
 #include "util.h"
 #include <wctype.h>
@@ -197,7 +197,8 @@ int SeverityFromAttack(const std::wstring& attack, uint32_t flags)
     // techniques that are almost never benign in a sample
     static const wchar_t* const kHigh[] = {L"T1055", L"T1562", L"T1003", L"T1486", L"T1490", L"T1547", L"T1543",
                                            L"T1053", L"T1546", L"T1574", L"T1620", L"T1056", L"T1113", L"T1115",
-                                           L"T1014", L"T1070"};
+                                           L"T1014", L"T1070", L"T1555", L"T1552", L"T1539", L"T1041", L"T1528",
+                                           L"T1005"};
     for (const wchar_t* h : kHigh)
         if (attack.find(h) != std::wstring::npos)
             return 3;

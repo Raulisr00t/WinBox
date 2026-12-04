@@ -1,4 +1,4 @@
-﻿// wb_protocol.h - wire protocol between the in-process sensor (winbox_hook.dll), the fake
+// wb_protocol.h - wire protocol between the in-process sensor (winbox_hook.dll), the fake
 // internet (winbox_fakenet.exe) and the controller (winbox.exe).
 //
 // Transport: a message-mode named pipe whose name is random per session (WbBoot::pipe), so
@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include "wb_view.h"
 
-#define WB_PROTOCOL_VERSION 3
+#define WB_PROTOCOL_VERSION 4
 
 enum WbMsgKind : uint16_t {
     WB_MSG_HELLO         = 1,   // sensor -> controller, first message on its event connection
@@ -29,6 +29,9 @@ enum WbMsgKind : uint16_t {
     WB_MSG_DIRLIST       = 12,  // sensor -> controller (own short connection): list a real directory the
                                 // AppContainer may not list (names and metadata only, never contents)
     WB_MSG_DIRLIST_REPLY = 13,  // controller -> sensor: WbDirListReply + packed WbDirEntry records
+    WB_MSG_INJECT        = 14,  // sensor -> controller (own short connection): instrument my new, suspended
+                                // child (one the sensor cannot inject itself: other bitness)
+    WB_MSG_INJECT_REPLY  = 15,
 };
 
 // Fake internet: listener pools of winbox_fakenet.exe.
@@ -84,6 +87,10 @@ enum WbConfigFlags : uint32_t {
     WB_CFG_RPC             = 0x1000, // RPC interface / COM class logging
     WB_CFG_REAL_LISTINGS   = 0x2000, // directories the container may not list are listed by the controller
     WB_CFG_CLEAN_VIEW      = 0x4000, // hide the user's own files (WbViewRoots): a clean-machine view
+    WB_CFG_HW_PROFILE      = 0x8000, // believable hardware (WbConfig::hw*), VM traces hidden
+    WB_CFG_BUFFERS         = 0x10000,// save the program's decrypted / decompressed buffers
+    WB_CFG_CLICKER         = 0x20000,// answer the program's own dialogs (OK / Yes / Next / Install ...)
+    WB_CFG_IDENTITY        = 0x40000,// a different machine identity per session (WbConfig::idSeed)
 };
 
 enum WbNetPolicy : uint32_t {
@@ -104,6 +111,7 @@ enum WbCaptureKind : uint32_t {
     WB_CAP_REGION    = 1,  // dump the allocation containing addr
     WB_CAP_BLOB      = 2,  // save [addr, addr+size) as a file (AMSI content)
     WB_CAP_EXIT_SCAN = 3,  // the process is exiting: scan all of its memory
+    WB_CAP_BUFFER    = 5,  // save [addr, addr+size): plaintext of a decryption / decompression
     WB_CAP_OWN_REGIONS = 4,  // addr -> uint64_t[size]: the sensor's own executable allocations
                              // (hook trampolines, stubs), excluded from memory scans
 };
@@ -155,6 +163,15 @@ struct WbConfig {
     uint32_t traceLimit;       // log-only traces logged per syscall and process (0 = unlimited)
     uint32_t reserved2;
     WbViewRoots view;          // clean-view roots (WB_CFG_CLEAN_VIEW)
+    // WB_CFG_HW_PROFILE: what the program is shown at least
+    uint32_t hwCores;          // logical processors
+    uint32_t hwRamMB;          // physical memory
+    uint32_t hwDiskGB;         // volume size
+    uint32_t hwUptimeSec;      // time since boot (one random value per session)
+    // the fake internet terminates TLS with certificates of this key identifier; the sensor
+    // accepts exactly those (all zero: none)
+    uint8_t  tlsKeyId[20];
+    uint32_t idSeed;           // WB_CFG_IDENTITY: per-session seed of the machine's identity
 };
 
 // One observed operation. Sent with a variable size: the record ends after detail[detailLen]
@@ -242,11 +259,25 @@ struct WbDirListReply {
     uint32_t reserved;
 };
 
+struct WbInjectRequest {
+    WbHeader h;
+    uint32_t pid;       // the child; must be in the job and a child of the sender
+    uint32_t reserved;
+};
+
+struct WbInjectReply {
+    WbHeader h;
+    int32_t  ok;
+    uint32_t error;     // Win32 error when !ok
+};
+
 struct WbFakeNetHello {
     WbHeader h;
     uint32_t pid;
     uint32_t reserved;
     uint16_t ports[WB_FN_KINDS][WB_FAKENET_POOL];  // 0 = listener not available
+    uint8_t  tlsKeyId[20];   // key identifier of the fake servers' TLS certificates (all zero: no TLS)
+    uint32_t reserved2;
 };
 
 struct WbFakeNetMap {

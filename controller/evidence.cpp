@@ -1,5 +1,6 @@
-﻿// evidence.cpp - memory dumps, AMSI content and dropped files.
+// evidence.cpp - memory dumps, AMSI content and dropped files.
 #include "evidence.h"
+#include "perebuild.h"
 #include "util.h"
 #include <psapi.h>
 #include <algorithm>
@@ -78,9 +79,20 @@ public:
         const uint32_t lfanew = *(const uint32_t*)(f + 0x3C);
         if (f[0] != 'M' || f[1] != 'Z' || lfanew + sizeof(IMAGE_NT_HEADERS64) > raw.size())
             return;
-        auto* nt = (const IMAGE_NT_HEADERS64*)(f + lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-            nt->OptionalHeader.SizeOfImage > (512u << 20))
+        // 32-bit images (WoW64 processes) and 64-bit ones
+        if (((const IMAGE_NT_HEADERS32*)(f + lfanew))->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+            Load<IMAGE_NT_HEADERS32, IMAGE_LOAD_CONFIG_DIRECTORY32, DWORD>(raw, lfanew);
+        else
+            Load<IMAGE_NT_HEADERS64, IMAGE_LOAD_CONFIG_DIRECTORY64, ULONGLONG>(raw, lfanew);
+    }
+
+private:
+    template <class NT, class LoadConfig, class Sym>
+    void Load(const std::string& raw, uint32_t lfanew)
+    {
+        const BYTE* f = (const BYTE*)raw.data();
+        auto* nt = (const NT*)(f + lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage > (512u << 20))
             return;
         image_.assign(nt->OptionalHeader.SizeOfImage, 0);
         memcpy(image_.data(), f, std::min<size_t>(nt->OptionalHeader.SizeOfHeaders, std::min(raw.size(), image_.size())));
@@ -94,7 +106,7 @@ public:
         }
         view_ = image_.data();
         size_ = image_.size();
-        nt = (const IMAGE_NT_HEADERS64*)(view_ + lfanew);
+        nt = (const NT*)(view_ + lfanew);
         // relocation sites: their contents depend on the load address, not on tampering
         const IMAGE_DATA_DIRECTORY& rd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (rd.VirtualAddress && rd.Size && rd.VirtualAddress + rd.Size <= size_) {
@@ -117,9 +129,24 @@ public:
                 p += blk->SizeOfBlock;
             }
         }
-        LoadDynamicRelocations(nt);
+        LoadDynamicRelocations<NT, LoadConfig, Sym>(nt);
+        // Tables that 32-bit images often keep inside executable sections: the export table (our
+        // own export hooks rewrite it) and the IAT (the loader binds it). Data, not code.
+        for (int d : {IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_IAT}) {
+            const IMAGE_DATA_DIRECTORY& dd = nt->OptionalHeader.DataDirectory[d];
+            if (dd.VirtualAddress && dd.Size)
+                dataRanges_.push_back({dd.VirtualAddress, dd.VirtualAddress + dd.Size});
+        }
     }
+
+public:
     bool ok() const { return view_ != nullptr; }
+    // Sites patched on purpose (the sensor's own patches in system images): 8 bytes each.
+    void Exclude(uint32_t rva)
+    {
+        for (uint32_t k = rva; k < rva + 8; ++k)
+            patched_.insert(k);
+    }
     // Differing bytes in [rva, rva+len), relocation sites excluded. *first: rva of the first one.
     size_t Diff(uint32_t rva, const BYTE* mem, size_t len, uint32_t* first) const
     {
@@ -143,13 +170,14 @@ private:
     // Dynamic value relocations (load config -> DVRT): sites the loader itself rewrites in
     // code at load time - import call optimisation, indirect-call / switch-table CFG patches.
     // Each site is excluded together with the few bytes of the instruction it patches.
-    void LoadDynamicRelocations(const IMAGE_NT_HEADERS64* nt)
+    template <class NT, class LoadConfig, class Sym>
+    void LoadDynamicRelocations(const NT* nt)
     {
         const IMAGE_DATA_DIRECTORY& lc = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
-        if (!lc.VirtualAddress || lc.VirtualAddress + sizeof(IMAGE_LOAD_CONFIG_DIRECTORY64) > size_)
+        if (!lc.VirtualAddress || lc.VirtualAddress + sizeof(LoadConfig) > size_)
             return;
-        auto* cfg = (const IMAGE_LOAD_CONFIG_DIRECTORY64*)(view_ + lc.VirtualAddress);
-        if (cfg->Size < offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, DynamicValueRelocTableSection) + sizeof(WORD) ||
+        auto* cfg = (const LoadConfig*)(view_ + lc.VirtualAddress);
+        if (cfg->Size < offsetof(LoadConfig, DynamicValueRelocTableSection) + sizeof(WORD) ||
             !cfg->DynamicValueRelocTableSection)
             return;
         const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
@@ -164,10 +192,10 @@ private:
             return;  // version 2 headers are rare; skipped
         const BYTE* p = t + 8;
         const BYTE* end = p + total;
-        while (p + 12 <= end) {  // IMAGE_DYNAMIC_RELOCATION64 { ULONGLONG Symbol; DWORD BaseRelocSize; }
-            const ULONGLONG symbol = *(const ULONGLONG*)p;
-            const DWORD relocSize = *(const DWORD*)(p + 8);
-            const BYTE* b = p + 12;
+        while (p + sizeof(Sym) + 4 <= end) {  // IMAGE_DYNAMIC_RELOCATION32/64 { Symbol; DWORD BaseRelocSize; }
+            const ULONGLONG symbol = *(const Sym*)p;
+            const DWORD relocSize = *(const DWORD*)(p + sizeof(Sym));
+            const BYTE* b = p + sizeof(Sym) + 4;
             const BYTE* bend = b + relocSize;
             if (bend > end)
                 break;
@@ -187,7 +215,17 @@ private:
             p = bend;
         }
     }
-    bool Patched(uint32_t rva) const { return patched_.count(rva) != 0; }
+public:
+    bool Patched(uint32_t rva) const
+    {
+        for (const auto& [lo, hi] : dataRanges_)
+            if (rva >= lo && rva < hi)
+                return true;
+        return patched_.count(rva) != 0;
+    }
+
+private:
+    std::vector<std::pair<uint32_t, uint32_t>> dataRanges_;
 
     std::vector<BYTE>  image_;
     const BYTE*        view_ = nullptr;
@@ -197,12 +235,44 @@ private:
 
 }  // namespace
 
+// "Heaven's Gate": 32-bit code switching the CPU to 64-bit mode itself (code segment 0x33),
+// which skips every 32-bit hook and the sensor's WoW64 syscall gate. Returns the offset of the
+// first far transfer to 0x33, or -1.
+long long FindHeavensGate(const BYTE* d, size_t n)
+{
+    for (size_t i = 0; i + 12 <= n; ++i) {
+        // jmp far 0033:xxxxxxxx / call far 0033:xxxxxxxx
+        if ((d[i] == 0xEA || d[i] == 0x9A) && d[i + 5] == 0x33 && d[i + 6] == 0x00)
+            return (long long)i;
+        // push 33h ; call $+5 ; add dword ptr [esp], 5 ; retf
+        static const BYTE kCallRetf[] = {0x6A, 0x33, 0xE8, 0, 0, 0, 0, 0x83, 0x04, 0x24, 0x05, 0xCB};
+        if (memcmp(d + i, kCallRetf, sizeof(kCallRetf)) == 0)
+            return (long long)i;
+        // push 33h ; push offset ; retf
+        if (d[i] == 0x6A && d[i + 1] == 0x33 && d[i + 2] == 0x68 && d[i + 7] == 0xCB)
+            return (long long)i;
+    }
+    return -1;
+}
+
+std::wstring HeavensGateNote(const BYTE* d, size_t n)
+{
+    const long long at = FindHeavensGate(d, n);
+    if (at < 0)
+        return L"";
+    wchar_t b[160];
+    swprintf_s(b, L"Heaven's Gate: far jump to 64-bit code (segment 0x33) at +0x%llx - bypasses all 32-bit hooks",
+               (unsigned long long)at);
+    return b;
+}
+
 void Evidence::Init(const std::wstring& sessionDir)
 {
     dir_ = sessionDir;
     evidenceDir_ = sessionDir + L"\\evidence";
     CreateDirs(evidenceDir_ + L"\\memory");
     CreateDirs(evidenceDir_ + L"\\scripts");
+    CreateDirs(evidenceDir_ + L"\\buffers");
 }
 
 bool Evidence::IsOwn(uint32_t pid, uint64_t base)
@@ -239,6 +309,8 @@ bool Evidence::SaveBytes(uint32_t pid, const std::wstring& kind, const std::wstr
     it.address = address;
     it.pe = LooksPe(data);
     it.note = note;
+    if (yara_)
+        it.yara = yara_->Scan(data.data(), data.size());
     wchar_t num[16];
     swprintf_s(num, L"%03d", ++counter_);
 
@@ -262,6 +334,12 @@ bool Evidence::SaveBytes(uint32_t pid, const std::wstring& kind, const std::wstr
             if (!WriteWholeFile(dir_ + L"\\" + rel, data.data(), data.size()))
                 return false;
         }
+    } else if (kind == L"buffer") {
+        // plaintext out of a decryption / decompression API (name: the API)
+        rel = L"evidence\\buffers\\" + std::wstring(num) + L"_pid" + std::to_wstring(pid) + L"_" + Sanitize(name, 32) +
+              (it.pe ? L".pe_" : L".bin_");
+        if (!WriteWholeFile(dir_ + L"\\" + rel, data.data(), data.size()))
+            return false;
     } else {
         // .bin_ / .exe_ suffix: nothing collected here can be started by a double click
         rel = L"evidence\\memory\\" + std::wstring(num) + L"_pid" + std::to_wstring(pid) + L"_" + Hex(address) + L"_" +
@@ -325,7 +403,30 @@ bool Evidence::DumpAllocation(HANDLE p, uint32_t pid, uint64_t addr, const std::
     data.resize(used);
     if (!any || data.empty())
         return false;
-    return SaveBytes(pid, L"memory", reason, Hex(base), data, base, items, note);
+    std::wstring why = note;
+    if (why.empty())
+        why = HeavensGateNote(data.data(), data.size());
+    const size_t before = all_.size();
+    const bool saved = SaveBytes(pid, L"memory", reason, Hex(base), data, base, items, why);
+    // a PE image in memory (unpacked / reflectively loaded): also as a file a disassembler loads
+    if (saved && all_.size() > before && all_.back().pe) {
+        std::vector<BYTE> file;
+        std::wstring imports;
+        if (RebuildPe(data, base, p, &file, &imports)) {
+            std::wstring rel = all_.back().path;
+            if (const size_t dot = rel.rfind(L'.'); dot != std::wstring::npos)
+                rel.erase(dot);
+            if (WriteWholeFile(dir_ + L"\\" + rel + L".rebuilt.exe_", file.data(), file.size())) {
+                const std::string txt = Utf8(imports);
+                WriteWholeFile(dir_ + L"\\" + rel + L".imports.txt", txt.data(), txt.size());
+                const std::wstring add = L"PE rebuilt for disassemblers: " + rel + L".rebuilt.exe_";
+                all_.back().note += (all_.back().note.empty() ? L"" : L"; ") + add;
+                if (items && !items->empty() && items->back().path == all_.back().path)
+                    items->back().note = all_.back().note;
+            }
+        }
+    }
+    return saved;
 }
 
 WbCaptureReply Evidence::Capture(uint32_t pid, const WbCapture& req, std::vector<EvidenceItem>* items)
@@ -362,6 +463,13 @@ WbCaptureReply Evidence::Capture(uint32_t pid, const WbCapture& req, std::vector
             reply.ok = SaveBytes(pid, L"script", reason, nameW[0] ? nameW : L"content", data, req.addr, items);
         break;
     }
+    case WB_CAP_BUFFER: {
+        const uint64_t size = req.size > kMaxBlob ? kMaxBlob : req.size;
+        std::vector<BYTE> data((size_t)size);
+        if (size && ReadRemote(p, req.addr, data.data(), data.size()))
+            reply.ok = SaveBytes(pid, L"buffer", reason, reason, data, req.addr, items);
+        break;
+    }
     case WB_CAP_OWN_REGIONS: {
         const uint64_t count = req.size > 512 ? 512 : req.size;
         std::vector<uint64_t> list((size_t)count);
@@ -377,6 +485,47 @@ WbCaptureReply Evidence::Capture(uint32_t pid, const WbCapture& req, std::vector
     if (reply.files)
         wcsncpy_s(reply.file, (*items)[before].path.c_str(), _TRUNCATE);
     return reply;
+}
+
+// PE files lying in data memory: Assembly.Load(byte[]) copies, staged payloads in heap buffers,
+// downloaded next stages. Flat (file) layout, so the file is cut out as it is.
+void Evidence::ScanForPe(HANDLE p, uint32_t pid, uint64_t base, size_t size, std::vector<EvidenceItem>* items)
+{
+    std::vector<BYTE> d(size);
+    if (!ReadRemote(p, base, d.data(), d.size()))
+        return;
+    for (size_t i = 0; i + 0x400 <= d.size(); i += 8) {
+        if (d[i] != 'M' || d[i + 1] != 'Z')
+            continue;
+        const uint32_t lfanew = *(const uint32_t*)&d[i + 0x3C];
+        if (lfanew < 0x40 || lfanew > 0x400 || i + lfanew + 0x108 > d.size() || *(const uint32_t*)&d[i + lfanew] != IMAGE_NT_SIGNATURE)
+            continue;
+        const BYTE* nt = &d[i + lfanew];
+        const WORD nsec = *(const WORD*)(nt + 6), optSize = *(const WORD*)(nt + 20), magic = *(const WORD*)(nt + 24);
+        if (!nsec || nsec > 96 || (magic != 0x10B && magic != 0x20B))
+            continue;
+        const size_t secOff = i + lfanew + 24 + optSize;
+        if (secOff + nsec * sizeof(IMAGE_SECTION_HEADER) > d.size())
+            continue;
+        // file size: the end of the last raw section
+        size_t fileSize = 0;
+        for (WORD k = 0; k < nsec; ++k) {
+            const auto* s = (const IMAGE_SECTION_HEADER*)&d[secOff + k * sizeof(IMAGE_SECTION_HEADER)];
+            fileSize = std::max<size_t>(fileSize, (size_t)s->PointerToRawData + s->SizeOfRawData);
+        }
+        if (fileSize < 0x400 || fileSize > (64u << 20))
+            continue;
+        fileSize = std::min(fileSize, d.size() - i);
+        // .NET: the CLR runtime header (data directory 14)
+        const size_t dirOff = 24 + (magic == 0x20B ? 112 : 96) + 14 * 8;
+        const bool clr = dirOff + 8 <= optSize + 24u && *(const uint32_t*)(nt + dirOff) != 0;
+        std::vector<BYTE> pe(d.begin() + (ptrdiff_t)i, d.begin() + (ptrdiff_t)(i + fileSize));
+        SaveBytes(pid, L"memory", clr ? L"exit-scan in-memory .NET assembly" : L"exit-scan PE file in data memory", Hex(base + i), pe,
+                  base + i, items,
+                  clr ? L"a .NET assembly loaded from bytes (Assembly.Load) - never on disk"
+                      : L"a PE file held in memory (staged / downloaded payload?)");
+        i += fileSize - 8;  // past this one
+    }
 }
 
 void Evidence::ExitScan(uint32_t pid, std::vector<EvidenceItem>* items)
@@ -405,6 +554,8 @@ void Evidence::ExitScan(uint32_t pid, std::vector<EvidenceItem>* items)
             // executable private / mapped memory: unpacked code, shellcode, injected payloads
             if (IsExec(m.Protect) && !IsOwn(pid, allocBase) && done.insert(allocBase).second)
                 DumpAllocation(p, pid, base, L"exit-scan private executable memory", items);
+            else if (!IsExec(m.Protect) && Readable(m) && m.Type == MEM_PRIVATE && m.RegionSize <= (64u << 20) && !IsOwn(pid, allocBase))
+                ScanForPe(p, pid, base, (size_t)m.RegionSize, items);
             continue;
         }
 
@@ -421,8 +572,20 @@ void Evidence::ExitScan(uint32_t pid, std::vector<EvidenceItem>* items)
             continue;
         }
 
+        // the program's own (non-Windows) image code: Heaven's Gate stubs compiled into it
+        if (IsExec(m.Protect) && m.RegionSize <= (64u << 20) && file.find(L"\\Windows\\") == std::wstring::npos &&
+            _wcsicmp(name.c_str(), L"winbox_hook32.dll") != 0 && _wcsicmp(name.c_str(), L"winbox_hook.dll") != 0) {
+            std::vector<BYTE> code((size_t)m.RegionSize);
+            if (ReadRemote(p, base, code.data(), code.size())) {
+                const std::wstring gate = HeavensGateNote(code.data(), code.size());
+                if (!gate.empty() && done.insert(base).second)
+                    SaveBytes(pid, L"memory", L"exit-scan image code with a Heaven's Gate", name + L"_" + Hex(base), code, base,
+                              items, gate + L" in " + name);
+            }
+        }
         if (!IsExec(m.Protect) || _wcsicmp(name.c_str(), L"ntdll.dll") == 0 || _wcsicmp(name.c_str(), L"win32u.dll") == 0 ||
-            _wcsicmp(name.c_str(), L"winbox_hook.dll") == 0 || IsOwn(pid, allocBase))  // own = patched by system code itself
+            _wcsicmp(name.c_str(), L"winbox_hook.dll") == 0 || _wcsicmp(name.c_str(), L"winbox_hook32.dll") == 0 ||
+            IsOwn(pid, allocBase))  // own = patched by system code itself
             continue;  // ntdll / win32u: our own syscall hooks live there
         // Candidate pages: executable image pages no longer shared with the file mapping
         const size_t pages = (size_t)(m.RegionSize / 0x1000);
@@ -444,6 +607,11 @@ void Evidence::ExitScan(uint32_t pid, std::vector<EvidenceItem>* items)
         FileImage disk(file);
         if (!disk.ok())
             continue;
+        // addresses the sensor patched inside this image (the WoW64 syscall gate in wow64cpu.dll)
+        if (auto it = own_.find(pid); it != own_.end())
+            for (uint64_t a : it->second)
+                if (a > allocBase && a < base + m.RegionSize)
+                    disk.Exclude((uint32_t)(a - allocBase));
         size_t changedBytes = 0, changedPages = 0;
         uint32_t firstRva = 0;
         for (uint64_t page : candidates) {
@@ -503,6 +671,19 @@ void Evidence::CollectDroppedFiles(std::vector<EvidenceItem>* items)
             it.kind = L"file";
             it.path = full.substr(dir_.size() + 1);
             it.sha256 = Sha256File(full, &it.size);
+            if (yara_ && it.size && it.size <= (32u << 20)) {
+                std::string content;
+                if (ReadWholeFile(full, &content))
+                    it.yara = yara_->Scan((const BYTE*)content.data(), content.size());
+            }
+            if (!history) {  // planted by WinBox and left as it was: not the program's
+                std::wstring low = full;
+                for (wchar_t& c : low)
+                    c = (wchar_t)towlower(c);
+                auto pl = planted_.find(low);
+                if (pl != planted_.end() && pl->second == it.sha256)
+                    continue;
+            }
             // virtual path: fs\C\x\y -> C:\x\y
             std::wstring rel = full.substr(root.size() + 1);
             if (history)

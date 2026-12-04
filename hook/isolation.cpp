@@ -1,4 +1,4 @@
-﻿// isolation.cpp - copy-on-write redirection of the file system and the registry.
+// isolation.cpp - copy-on-write redirection of the file system and the registry.
 //
 // Files     \??\C:\dir\file  ->  <session>\fs\C\dir\file        (sandbox copy)
 //           deletions are recorded as marker files under <session>\deleted\C\dir\file
@@ -302,6 +302,30 @@ wchar_t g_regDelRoot[320];
 
 // ===================================================================== public: setup
 
+// Inside an AppContainer, LOCALAPPDATA / TEMP / TMP point into ...\Packages\<container>\AC - a
+// well-known sandbox fingerprint. With the copy-on-write layer the ordinary folders work just as
+// well (writes land in the session), so the program gets the paths of a normal machine.
+static void NormalizeEnvironment()
+{
+    if (!(g_cfg.flags & WB_CFG_CLEAN_VIEW) || !(g_cfg.flags & WB_CFG_ISOLATE_FS))
+        return;
+    wchar_t profile[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH))
+        return;
+    const struct {
+        const wchar_t* name;
+        const wchar_t* under;
+    } kVars[] = {{L"LOCALAPPDATA", L"\\AppData\\Local"}, {L"TEMP", L"\\AppData\\Local\\Temp"}, {L"TMP", L"\\AppData\\Local\\Temp"}};
+    for (const auto& v : kVars) {
+        wchar_t cur[MAX_PATH];
+        if (!GetEnvironmentVariableW(v.name, cur, MAX_PATH) || !WbContainsI(cur, L"\\Packages\\"))
+            continue;
+        wchar_t want[MAX_PATH];
+        _snwprintf_s(want, _TRUNCATE, L"%ls%ls", profile, v.under);
+        SetEnvironmentVariableW(v.name, want);
+    }
+}
+
 void WbIsolationInit()
 {
     if (g_cfg.sessionDir[0]) {
@@ -333,6 +357,7 @@ void WbIsolationInit()
     }
     if (!g_volCount)
         WbInfo(L"isolation: no drive letters could be resolved to volume devices (device-path opens are not redirected)");
+    NormalizeEnvironment();
 }
 
 bool WbFsActive() { return g_fs; }
@@ -428,9 +453,11 @@ static void FsPrepareImpl(POBJECT_ATTRIBUTES oa, ACCESS_MASK access, ULONG disp,
     const bool creates = disp == FILE_SUPERSEDE || disp == FILE_CREATE || disp == FILE_OPEN_IF || disp == FILE_OVERWRITE_IF;
     // Clean view: the user's own real files do not exist for the program. Reads of them fail
     // with "not found"; writes create a new file in the sandbox (never a copy of the real one).
-    const bool hidden = !RealVisible(dos);
+    const bool vmTrace = WbHwHiddenPath(dos);  // hardware profile: VM guest files do not exist
+    const bool hidden = !RealVisible(dos) || vmTrace;
     if (hidden && !inSandbox && !creates) {
         r->notFound = true;
+        r->vmHidden = vmTrace;
         return;
     }
     const bool realExists = !deleted && !hidden && Exists(dos, &realDir);

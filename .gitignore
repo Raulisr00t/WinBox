@@ -1,5 +1,6 @@
 # build output
 build/
+build32/
 out/
 *.obj
 *.pdb

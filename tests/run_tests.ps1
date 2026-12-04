@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     End-to-end tests for WinBox: runs the benign test programs inside the sandbox and checks that
     every expected detection, evidence file and safety property is present in the results.
@@ -57,11 +57,90 @@ Expect 'behavior' $b 'dropper fetched stage 2 over HTTP' { param($r) $r.Report.i
 Expect 'behavior' $b 'dropped stage 2 preserved after delete' { param($r) @($r.Report.evidence | Where-Object { $_.kind -eq 'file' -and $_.pe -and $_.path -like '*stage2.exe' }).Count -ge 1 }
 Expect 'behavior' $b 'stage 2 child instrumented'       { param($r) @($r.Report.processes | Where-Object { $_.image -like '*stage2.exe' -and $_.instrumented }).Count -ge 1 }
 Expect 'behavior' $b 'traffic.pcap written'             { param($r) (Get-Item (Join-Path $r.Dir 'net\traffic.pcap')).Length -gt 24 }
+Expect 'behavior' $b 'lived-in profile (documents present)' { param($r) (Get-Content (Join-Path $work 'behavior_sample.console.txt') -Raw) -match 'documents found: ([5-9]|\d\d)' }
+Expect 'behavior' $b 'no AppContainer path in LOCALAPPDATA' { param($r) (Get-Content (Join-Path $work 'behavior_sample.console.txt') -Raw) -match 'LOCALAPPDATA=C:\\Users\\[^\\]+\\AppData\\Local\r?\n' }
+Expect 'behavior' $b 'honeytoken read: passwords.txt'  { param($r) HasIndicator $r 'honeytoken: passwords.txt' }
+Expect 'behavior' $b 'honeytoken read: Chrome passwords' { param($r) HasIndicator $r 'honeytoken: Chrome saved passwords' }
+Expect 'behavior' $b 'honeytoken exfiltration detected' { param($r) HasIndicator $r 'exfiltration' }
+Expect 'behavior' $b 'ransomware canary tripped'       { param($r) HasIndicator $r 'decoy document changed' }
+Expect 'behavior' $b 'planted files not reported as drops' { param($r) @($r.Report.evidence | Where-Object { $_.kind -eq 'file' -and $_.path -like '*Tax Return*' }).Count -eq 0 }
+Expect 'behavior' $b 'decrypted C2 config captured'    { param($r) $r.Events -match '"api":"BCryptDecrypt"[^\n]*C2=http://winbox-test' }
+Expect 'behavior' $b 'decompressed PE flagged'         { param($r) HasIndicator $r 'decompressed PE image' }
+Expect 'behavior' $b 'buffers saved as evidence'       { param($r) @($r.Report.evidence | Where-Object { $_.kind -eq 'buffer' }).Count -ge 2 }
+Expect 'behavior' $b 'HTTPS terminated: plaintext seen' { param($r) $r.Report.iocs.urls -contains 'https://winbox-test.invalid/config.json' }
+Expect 'behavior' $b 'HTTPS answered (client accepted)' { param($r) (Get-Content (Join-Path $work 'behavior_sample.console.txt') -Raw) -match 'https reply: \d+ bytes "\{"status":"ok"\}"' }
+Expect 'behavior' $b 'in-memory PE rebuilt'            { param($r) @(Get-ChildItem (Join-Path $r.Dir 'evidence\memory') -Filter '*.rebuilt.exe_').Count -ge 1 -and @(Get-ChildItem (Join-Path $r.Dir 'evidence\memory') -Filter '*.imports.txt').Count -ge 1 }
+Expect 'behavior' $b 'simulated user: cursor + idle'   { param($r) (Get-Content (Join-Path $work 'behavior_sample.console.txt') -Raw) -match 'cursor moved: yes, idle \d{1,4} ms' }
+Expect 'behavior' $b 'dialog answered by the clicker'   { param($r) (Get-Content (Join-Path $work 'behavior_sample.console.txt') -Raw) -match 'message box answered: yes' }
+Expect 'behavior' $b 'clipper detected'                 { param($r) HasIndicator $r 'wallet address (clipper)' }
+Expect 'behavior' $b 'clipboard monitoring detected'    { param($r) HasIndicator $r 'clipboard monitoring' }
+Expect 'behavior' $b 'ransomware behaviour detected'    { param($r) HasIndicator $r 'ransomware-like behaviour' }
+Expect 'behavior' $b 'ransom note detected'             { param($r) HasIndicator $r 'ransom note written' }
+Expect 'behavior' $b 'built-in YARA matched in memory'  { param($r) HasIndicator $r 'rule WinBox_Test_Sample matched' }
 Expect 'behavior' $b 'report.html written'              { param($r) Test-Path (Join-Path $r.Dir 'report.html') }
 Expect 'behavior' $b 'real registry untouched'          { param($r) -not (Test-Path 'HKCU:\Software\WinBoxSample') }
 
 # ---------------------------------------------------------------- evasion suite
-$e = Invoke-Sandbox 'evasion_tests' @('--sleep-cap', '100')
+# ---------------------------------------------------------------- the same sample as a 32-bit (WoW64) program
+if (Test-Path (Join-Path $Bin 'behavior_sample32.exe')) {
+    $b32 = Invoke-Sandbox 'behavior_sample32' @('--sleep-cap', '100')
+    Expect 'wow64' $b32 'PE drop detected'                     { param($r) HasIndicator $r 'PE file written' }
+    Expect 'wow64' $b32 'shellcode syscall detected'           { param($r) HasIndicator $r 'unbacked code' }
+    Expect 'wow64' $b32 'direct syscall via the WoW64 gate'    { param($r) HasIndicator $r 'WoW64 gate' }
+    Expect 'wow64' $b32 'unhooking detected + restored'        { param($r) HasIndicator $r 'hook restored' }
+    Expect 'wow64' $b32 "Heaven's Gate found by the exit scan" { param($r) HasIndicator $r "Heaven's Gate" }
+    Expect 'wow64' $b32 'dropper fetched stage 2 over HTTP'    { param($r) $r.Report.iocs.urls -contains 'http://winbox-test.invalid/stage2.exe' }
+    Expect 'wow64' $b32 '64-bit child of a 32-bit parent instrumented' { param($r) @($r.Report.processes | Where-Object { $_.image -like '*stage2.exe' -and $_.instrumented }).Count -ge 1 }
+    Expect 'wow64' $b32 '32-bit cmd child instrumented'        { param($r) @($r.Report.processes | Where-Object { $_.image -like '*SysWOW64\cmd.exe' -and $_.instrumented }).Count -ge 1 }
+    Expect 'wow64' $b32 'no false gate / image alarms'         { param($r) -not (HasIndicator $r 'KERNELBASE') -and -not (HasIndicator $r 'differ from the file') -and -not (HasIndicator $r 'cross-process write') }
+} else {
+    $failures.Add('wow64: behavior_sample32.exe missing (build.cmd builds it)')
+}
+
+# ---------------------------------------------------------------- batch mode (parallel, cached by SHA-256)
+Write-Host "`n=== batch ===" -ForegroundColor Cyan
+$batchIn = Join-Path $work 'batch-in'
+$batchOut = Join-Path $work 'batch-out'
+New-Item -ItemType Directory -Path $batchIn | Out-Null
+Copy-Item "$env:SystemRoot\System32\whoami.exe", "$env:SystemRoot\System32\hostname.exe" $batchIn
+& $winbox --batch $batchIn --jobs 2 --out $batchOut --timeout 60 2>&1 | Out-Null
+$first = Get-Content (Join-Path $batchOut 'batch.json') -Raw | ConvertFrom-Json
+$again = (& $winbox --batch $batchIn --jobs 2 --out $batchOut --timeout 60 2>&1 | Out-String)
+Expect 'batch' $true 'two samples analysed in parallel' { @($first.samples | Where-Object { $_.verdict -and -not $_.error }).Count -eq 2 }
+Expect 'batch' $true 'second run served from the cache' { ([regex]::Matches($again, 'cached')).Count -eq 2 }
+
+# ---------------------------------------------------------------- REST API (--serve) + STIX / MISP
+Write-Host "`n=== api ===" -ForegroundColor Cyan
+$apiOut = Join-Path $work 'api'
+$apiPort = Get-Random -Minimum 20000 -Maximum 40000
+$srv = Start-Process $winbox -ArgumentList @('--serve', "$apiPort", '--out', $apiOut) -PassThru -WindowStyle Hidden
+for ($i = 0; $i -lt 40 -and -not (Test-Path (Join-Path $apiOut 'serve.token')); $i++) { Start-Sleep -Milliseconds 250 }
+$tok = Get-Content (Join-Path $apiOut 'serve.token') -Raw
+$h = @{ Authorization = "Bearer $tok" }
+$api = "http://127.0.0.1:$apiPort"
+$unauth = try { Invoke-WebRequest "$api/sessions" -UseBasicParsing | Out-Null; 'allowed' } catch { 'refused' }
+$sub = Invoke-RestMethod -Method Post -Headers $h -Uri ("$api/analyze?path=" + [uri]::EscapeDataString("$env:SystemRoot\System32\whoami.exe") + '&timeout=60')
+$st = $null
+for ($i = 0; $i -lt 120; $i++) { $st = Invoke-RestMethod -Headers $h -Uri "$api/status/$($sub.id)"; if ($st.status -eq 'done') { break }; Start-Sleep -Milliseconds 500 }
+$stix = try { Invoke-RestMethod -Headers $h -Uri "$api/stix/$($sub.id)" } catch { $null }
+$misp = try { Invoke-RestMethod -Headers $h -Uri "$api/misp/$($sub.id)" } catch { $null }
+Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+Expect 'api' $true 'requests without the token refused' { $unauth -eq 'refused' }
+Expect 'api' $true 'analysis via REST completes'        { $st.status -eq 'done' -and $st.score -ge 0 }
+Expect 'api' $true 'STIX 2.1 bundle served'             { $stix.type -eq 'bundle' -and @($stix.objects | Where-Object type -eq 'malware-analysis').Count -eq 1 }
+Expect 'api' $true 'MISP event served'                  { $misp.Event.Attribute.Count -ge 1 }
+
+# ---------------------------------------------------------------- console relay (private desktop, new console)
+$relayLog = Join-Path $work 'relay.log'
+$env:WINBOX_RELAY_LOG = $relayLog
+$env:WINBOX_RELAY_NOWAIT = '1'
+Write-Host "`n=== console relay ===" -ForegroundColor Cyan
+& $winbox --timeout 60 -q --session-dir (Join-Path $work 'relay') "$env:SystemRoot\System32\cmd.exe" /c "echo relay-ok-%PROCESSOR_ARCHITECTURE%" 2>&1 | Out-Null
+for ($i = 0; $i -lt 40 -and -not ((Test-Path $relayLog) -and ((Get-Content $relayLog -Raw) -match 'relay-ok')); $i++) { Start-Sleep -Milliseconds 250 }
+Remove-Item Env:\WINBOX_RELAY_LOG, Env:\WINBOX_RELAY_NOWAIT
+Expect 'relay' $true 'console program output reaches the relay window' { (Test-Path $relayLog) -and ((Get-Content $relayLog -Raw) -match 'relay-ok-AMD64') }
+
+$e = Invoke-Sandbox 'evasion_tests' @('--sleep-cap', '100', '--hw-profile', '32,512,8192,500')
 Expect 'evasion' $e 'TLS callback observed (sensor active before it)' { param($r) $r.Events -match '"origin":"evasion_tests\.exe\+0x[0-9a-f]+","detail":"class=7' }
 Expect 'evasion' $e 'TLS callback ran on the main thread' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'TLS callback ran: yes \(thread (\d+), main thread \1\)' }
 Expect 'evasion' $e 'indirect syscall detected'        { param($r) HasIndicator $r 'indirect syscall' }
@@ -75,6 +154,19 @@ Expect 'evasion' $e 'long wait capped + flagged'       { param($r) HasIndicator 
 Expect 'evasion' $e 'clocks advanced with the cap'     { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'GetTickCount64 says (59\d{4}|60\d{4}) ms passed, system time says (59\d{4}|60\d{4}) ms' }
 Expect 'evasion' $e 'random name got NXDOMAIN'         { param($r) HasIndicator $r 'NXDOMAIN' }
 Expect 'evasion' $e 'getpeername shows the real peer'  { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -notmatch 'getpeername -> 127\.0\.0\.1' }
+Expect 'evasion' $e 'hardware profile: believable machine' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'hardware: cores=(\d+) ram=(\d+)GB disk=(\d+)GB uptime=(\d+)h' -and [int]$Matches[1] -ge 32 -and [int]$Matches[2] -ge 500 -and [int]$Matches[3] -ge 8000 -and [int]$Matches[4] -ge 500 }
+Expect 'evasion' $e 'VM vendor strings scrubbed'       { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'disk identifier reads back as: DELL HARDDISK' }
+Expect 'evasion' $e 'sleep obfuscation detected'       { param($r) HasIndicator $r 'sleep obfuscation' }
+Expect 'evasion' $e 'RC4 over code memory flagged'     { param($r) HasIndicator $r 'RC4 over code memory' }
+Expect 'evasion' $e 'hardware breakpoint on AMSI'      { param($r) HasIndicator $r 'hardware breakpoint on an API' }
+Expect 'evasion' $e 'VEH in private memory'            { param($r) HasIndicator $r 'exception handler in private memory' }
+Expect 'evasion' $e 'guard page on code'               { param($r) HasIndicator $r 'guard page on code' }
+Expect 'evasion' $e 'call stack spoofing detected'     { param($r) HasIndicator $r 'call stack spoofing' }
+$realGuid = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+Expect 'evasion' $e 'identity: other computer name + MachineGuid' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'identity: name=(\S+) guid=(\S+) serial' -and $Matches[1] -ne $env:COMPUTERNAME -and $Matches[1].Length -eq $env:COMPUTERNAME.Length -and $Matches[2] -ne $realGuid -and $Matches[2].Length -eq 36 }
+Expect 'evasion' $e 'thread start spoofing detected'   { param($r) HasIndicator $r 'start address spoofing' }
+Expect 'evasion' $e 'crashed child reported'           { param($r) $r.Events -match '"api":"Process.Crash"[^\n]*access violation' }
+Expect 'evasion' $e 'private desktop: no foreign windows' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match "other programs' windows visible: 0" }
 Expect 'evasion' $e 'fake internet hidden'             { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'sandbox helpers visible: 0' }
 Expect 'evasion' $e 'handle name is the virtual path'  { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -notmatch 'handle says .*\\fs\\' }
 Expect 'evasion' $e 'keylogger polling detected'       { param($r) HasIndicator $r 'keyboard state polling' }
@@ -104,6 +196,40 @@ function Invoke-Program([string]$name, [string[]]$command) {
     if (-not (Test-Path $report)) { $failures.Add("${name}: no report.json"); return $null }
     [pscustomobject]@{ Dir = $dir; Report = Get-Content $report -Raw | ConvertFrom-Json; Output = $out }
 }
+
+# ---------------------------------------------------------------- diff of two runs
+if ($b -and $e) {
+    $diffOut = & $winbox --diff $b.Dir $e.Dir 2>&1 | Out-String
+    Expect 'diff' $true 'two sessions compared' { $diffOut -match '\d+ difference\(s\); score' -and (Test-Path (Join-Path $e.Dir 'diff.html')) }
+}
+
+# ---------------------------------------------------------------- WMI (AV discovery attempt; no escape through Win32_Process.Create)
+$wmiMarker = "$env:PUBLIC\winbox_wmi_" + [Guid]::NewGuid().ToString('N').Substring(0, 6) + ".txt"
+$wmiCmd = "try { Get-WmiObject -Namespace root\SecurityCenter2 AntiVirusProduct } catch { 'av: ' + `$_.Exception.Message }; " +
+          "try { ([wmiclass]'Win32_Process').Create('cmd /c echo x > $wmiMarker') } catch { 'create: ' + `$_.Exception.Message }"
+$wmiEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wmiCmd))
+$w = Invoke-Program 'wmi' @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", '-NoProfile', '-EncodedCommand', $wmiEnc)
+Start-Sleep -Seconds 2
+Expect 'wmi' $w 'AV discovery through WMI recorded'  { param($r) HasIndicator $r 'security software discovery (WMI)' }
+Expect 'wmi' $w 'no process started outside via WMI' { -not (Test-Path $wmiMarker) }
+Remove-Item $wmiMarker -ErrorAction SilentlyContinue
+
+# ---------------------------------------------------------------- .NET assembly loaded from bytes
+$netDll = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\Accessibility.dll"
+$netCmd = "`$a = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes('$netDll')); 'loaded ' + `$a.GetName().Name"
+$netEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($netCmd))
+$n = Invoke-Program 'netload' @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", '-NoProfile', '-EncodedCommand', $netEnc)
+Expect 'netload' $n 'assembly from bytes found in memory' { param($r) $r.Output -match 'loaded Accessibility' -and (HasIndicator $r '.NET assembly loaded from bytes') }
+
+# ---------------------------------------------------------------- documents / scripts as samples
+$jsFile = Join-Path $work 'dropper_test.js'
+Set-Content $jsFile 'var sh = new ActiveXObject("WScript.Shell"); sh.Run("cmd /c echo js-ok", 0, true);' -Encoding ascii
+$js = Invoke-Program 'jsfile' @($jsFile)
+Expect 'docs' $js '.js runs in wscript, child cmd seen' { param($r) @($r.Report.processes | Where-Object { $_.image -like '*wscript.exe' }).Count -ge 1 -and @($r.Report.processes | Where-Object { $_.image -like '*cmd.exe' }).Count -ge 1 }
+$batFile = Join-Path $work 'script_test.bat'
+Set-Content $batFile '@echo bat-ok' -Encoding ascii
+$bat = Invoke-Program 'batfile' @($batFile)
+Expect 'docs' $bat '.bat runs in cmd'                  { param($r) $r.Output -match 'bat-ok' }
 
 $marker = Join-Path $env:USERPROFILE ("winbox_cow_" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".txt")
 $c = Invoke-Program 'cmd' @("$env:SystemRoot\System32\cmd.exe", '/c', "echo sandboxed> `"$marker`" & type `"$marker`"")

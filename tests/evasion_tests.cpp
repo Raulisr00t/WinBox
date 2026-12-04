@@ -1,4 +1,4 @@
-﻿// evasion_tests.cpp - harmless implementations of evasion and spyware techniques, one per test,
+// evasion_tests.cpp - harmless implementations of evasion and spyware techniques, one per test,
 // so every WinBox detection can be checked end to end:
 //
 //   winbox --same-console --sleep-cap 100 build\bin\evasion_tests.exe
@@ -31,8 +31,13 @@ static void NTAPI TlsCallback(PVOID, DWORD reason, PVOID)
     DWORD_PTR port = 0;
     NtQueryInformationProcess(GetCurrentProcess(), (PROCESSINFOCLASS)7 /*ProcessDebugPort*/, &port, sizeof(port), nullptr);
 }
+#ifdef _WIN64
 #pragma comment(linker, "/INCLUDE:_tls_used")
 #pragma comment(linker, "/INCLUDE:g_tlsCallbackPtr")
+#else
+#pragma comment(linker, "/INCLUDE:__tls_used")
+#pragma comment(linker, "/INCLUDE:_g_tlsCallbackPtr")
+#endif
 #pragma const_seg(".CRT$XLB")
 extern "C" const PIMAGE_TLS_CALLBACK g_tlsCallbackPtr = TlsCallback;
 #pragma const_seg()
@@ -41,11 +46,53 @@ static void Step(const char* s) { printf("[evasion] %s\n", s); }
 
 typedef NTSTATUS(NTAPI* NtCompareObjects_t)(HANDLE, HANDLE);
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--crash") == 0) {  // a child that crashes (crash reporting test)
+        *(volatile int*)nullptr = 1;
+        return 1;
+    }
     printf("[evasion] TLS callback ran: %s (thread %lu, main thread %lu)\n", g_tlsCallbackRan ? "yes" : "no", g_tlsThread,
            GetCurrentThreadId());
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+
+    // ---------------------------------------------------------------- what the machine looks like
+    Step("vm checks: cores, memory, disk size, uptime, BIOS vendor (the hardware profile answers)");
+    {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        GlobalMemoryStatusEx(&ms);
+        ULARGE_INTEGER total{};
+        wchar_t sys[MAX_PATH];
+        GetSystemDirectoryW(sys, MAX_PATH);
+        GetDiskFreeSpaceExW(sys, nullptr, &total, nullptr);
+        wchar_t bios[128] = L"?";
+        DWORD sz = sizeof(bios);
+        RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", L"SystemManufacturer", RRF_RT_REG_SZ, nullptr, bios, &sz);
+        // a VM-looking disk identifier, written (into the sandbox) and read back
+        HKEY k = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WinBoxHwTest", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &k, nullptr) == 0) {
+            const wchar_t id[] = L"VBOX HARDDISK";
+            RegSetValueExW(k, L"Identifier", 0, REG_SZ, (const BYTE*)id, sizeof(id));
+            wchar_t back[64] = L"";
+            DWORD bsz = sizeof(back);
+            RegQueryValueExW(k, L"Identifier", nullptr, nullptr, (BYTE*)back, &bsz);
+            printf("[evasion]   disk identifier reads back as: %ls\n", back);
+            RegCloseKey(k);
+            RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\WinBoxHwTest");
+        }
+        wchar_t cname[64] = L"", guid[64] = L"";
+        DWORD cn = _countof(cname), gs = sizeof(guid), serial = 0;
+        GetComputerNameW(cname, &cn);
+        RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                     nullptr, guid, &gs);
+        GetVolumeInformationW(L"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
+        printf("[evasion]   identity: name=%ls guid=%ls serial=%08lX\n", cname, guid, serial);
+        printf("[evasion]   hardware: cores=%lu ram=%lluGB disk=%lluGB uptime=%lluh bios=%ls\n", si.dwNumberOfProcessors,
+               ms.ullTotalPhys >> 30, total.QuadPart >> 30, GetTickCount64() / 3600000, bios);
+    }
 
     // ---------------------------------------------------------------- indirect syscall
     Step("indirect syscall: NtYieldExecution's service number through the syscall instruction of hooked NtClose");
@@ -57,7 +104,7 @@ int main()
         DWORD ssn = 0xFFFF;
         {
             auto* base = (BYTE*)ntdll;
-            auto* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+            auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
             auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
             auto* names = (DWORD*)(base + exp->AddressOfNames);
             auto* ords = (WORD*)(base + exp->AddressOfNameOrdinals);
@@ -78,11 +125,21 @@ int main()
         (void)yield;
         BYTE* page = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (page && ssn != 0xFFFF) {
+#ifdef _WIN64
             // mov r10, rcx ; mov eax, ssn ; mov r11, close+0x12 ; jmp r11
             BYTE code[] = {0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x49, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xFF, 0xE3};
             *(DWORD*)(code + 4) = ssn;
             BYTE* target = close + 0x12;
             memcpy(code + 10, &target, sizeof(target));
+#else
+            // WoW64: mov eax, ssn ; mov ecx, NtTestAlert+5 ; jmp ecx  (its `mov edx ; call edx ; ret`,
+            // a stub without stack arguments so the plain `ret` matches our call)
+            BYTE code[] = {0xB8, 0, 0, 0, 0, 0xB9, 0, 0, 0, 0, 0xFF, 0xE1};
+            *(DWORD*)(code + 1) = ssn;
+            BYTE* target = (BYTE*)GetProcAddress(ntdll, "NtTestAlert") + 5;
+            memcpy(code + 6, &target, sizeof(target));
+            (void)close;
+#endif
             memcpy(page, code, sizeof(code));
             DWORD old;
             VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old);
@@ -90,6 +147,143 @@ int main()
             printf("[evasion]   status 0x%08lX\n", (unsigned long)st);
         }
         // page stays allocated on purpose: the exit scan collects it
+    }
+
+    // ---------------------------------------------------------------- sleep obfuscation (Ekko pattern)
+    Step("sleep obfuscation: hide a code page (RX->RW), RC4 it with SystemFunction032 and back, restore RX - twice");
+    {
+        struct UStr {
+            DWORD Length, MaximumLength;
+            PUCHAR Buffer;
+        };
+        typedef LONG(WINAPI * Rc4_t)(UStr*, const UStr*);
+        auto rc4 = (Rc4_t)GetProcAddress(LoadLibraryW(L"advapi32.dll"), "SystemFunction032");
+        BYTE* code = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (code && rc4) {
+            code[0] = 0xC3;  // ret
+            DWORD old;
+            VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
+            BYTE k[16] = {7, 1, 4, 2, 8, 5, 7, 1, 4, 2, 8, 5, 7, 1, 4, 2};
+            UStr key{sizeof(k), sizeof(k), k}, data{64, 64, code};
+            for (int i = 0; i < 2; ++i) {
+                VirtualProtect(code, 4096, PAGE_READWRITE, &old);
+                rc4(&data, &key);  // "encrypt" while asleep
+                Sleep(50);
+                rc4(&data, &key);  // and back
+                VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
+                ((void (*)())code)();
+            }
+            printf("[evasion]   code page toggled twice\n");
+        }
+    }
+
+    // ---------------------------------------------------------------- hook-free interception
+    Step("patchless hook: hardware breakpoint on amsi!AmsiScanBuffer in a (suspended, never run) thread");
+    {
+        HMODULE amsi = LoadLibraryW(L"amsi.dll");
+        void* target = amsi ? (void*)GetProcAddress(amsi, "AmsiScanBuffer") : nullptr;
+        HANDLE t = CreateThread(nullptr, 0, [](LPVOID) -> DWORD { return 0; }, nullptr, CREATE_SUSPENDED, nullptr);
+        if (t && target) {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            GetThreadContext(t, &ctx);
+            ctx.Dr0 = (DWORD_PTR)target;
+            ctx.Dr7 = 1;  // local enable, execute
+            SetThreadContext(t, &ctx);
+            TerminateThread(t, 0);
+        }
+        if (t)
+            CloseHandle(t);
+    }
+    Step("patchless hook: vectored exception handler in private memory (registered and removed)");
+    if (BYTE* h = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) {
+        h[0] = 0x31, h[1] = 0xC0, h[2] = 0xC3;  // xor eax, eax ; ret  (EXCEPTION_CONTINUE_SEARCH)
+        if (PVOID v = AddVectoredExceptionHandler(1, (PVECTORED_EXCEPTION_HANDLER)h))
+            RemoveVectoredExceptionHandler(v);
+    }
+    Step("patchless hook: PAGE_GUARD on amsi!AmsiScanString's code page (restored at once)");
+    if (HMODULE amsi = GetModuleHandleW(L"amsi.dll"))
+        if (void* fn = (void*)GetProcAddress(amsi, "AmsiScanString")) {
+            DWORD old, old2;
+            if (VirtualProtect(fn, 1, PAGE_EXECUTE_READ | PAGE_GUARD, &old))
+                VirtualProtect(fn, 1, old, &old2);
+        }
+#ifdef _WIN64
+    Step("call stack spoofing: NtYieldExecution 'returns' through a ret gadget inside kernelbase");
+    {
+        // a `ret` that does not follow a call: the tail of "add rsp, 28h ; ret"
+        BYTE* kb = (BYTE*)GetModuleHandleW(L"kernelbase.dll");
+        auto* nth = (IMAGE_NT_HEADERS*)(kb + ((IMAGE_DOS_HEADER*)kb)->e_lfanew);
+        BYTE* gadget = nullptr;
+        for (DWORD i = 0x1000; i + 5 < nth->OptionalHeader.SizeOfImage && !gadget; ++i) {
+            BYTE* q = kb + i;
+            MEMORY_BASIC_INFORMATION mbi;
+            if ((i & 0xFFF) == 0 && (!VirtualQuery(q, &mbi, sizeof(mbi)) || !(mbi.Protect & 0xF0))) {
+                i += 0xFFF;
+                continue;
+            }
+            if (q[0] == 0x48 && q[1] == 0x83 && q[2] == 0xC4 && q[3] == 0x28 && q[4] == 0xC3 && q[-1] != 0xE8 && q[-2] != 0xFF)
+                gadget = q + 4;
+        }
+        BYTE* page = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        void* yield = (void*)GetProcAddress(ntdll, "NtYieldExecution");
+        if (gadget && page && yield) {
+            // mov rax, gadget ; push rax ; push rax ; mov rax, NtYieldExecution ; jmp rax
+            BYTE code[] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x50, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+            memcpy(code + 2, &gadget, 8);
+            memcpy(code + 14, &yield, 8);
+            memcpy(page, code, sizeof(code));
+            DWORD old;
+            VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old);
+            ((void (*)())page)();
+            printf("[evasion]   returned through the gadget\n");
+        }
+    }
+#endif
+
+    // ---------------------------------------------------------------- thread start address spoofing
+    Step("thread start spoofing: suspended thread at ntdll!RtlExitUserThread, context pointed at private code");
+    if (BYTE* code = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) {
+#ifdef _WIN64
+        code[0] = 0x31, code[1] = 0xC0, code[2] = 0xC3;  // xor eax, eax ; ret
+#else
+        code[0] = 0x31, code[1] = 0xC0, code[2] = 0xC2, code[3] = 0x04, code[4] = 0x00;  // xor eax, eax ; ret 4
+#endif
+        auto start = (LPTHREAD_START_ROUTINE)GetProcAddress(ntdll, "RtlExitUserThread");
+        if (HANDLE t = CreateThread(nullptr, 0, start, nullptr, CREATE_SUSPENDED, nullptr)) {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            if (GetThreadContext(t, &ctx)) {
+#ifdef _WIN64
+                ctx.Rcx = (DWORD64)code;  // RtlUserThreadStart's start routine argument
+                ctx.Rip = (DWORD64)code;
+#else
+                ctx.Eax = (DWORD)code;
+                ctx.Eip = (DWORD)code;
+#endif
+                SetThreadContext(t, &ctx);
+            }
+            TerminateThread(t, 0);  // never run
+            CloseHandle(t);
+        }
+    }
+
+    // ---------------------------------------------------------------- a crashing child
+    Step("crash: start a copy of this program that dereferences a null pointer");
+    {
+        wchar_t self[MAX_PATH], cmd[MAX_PATH + 16];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        swprintf_s(cmd, L"\"%ls\" --crash", self);
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(self, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 20000);
+            DWORD code = 0;
+            GetExitCodeProcess(pi.hProcess, &code);
+            printf("[evasion]   child exit code 0x%08lX\n", code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
     }
 
     // ---------------------------------------------------------------- fresh ntdll copies
@@ -255,6 +449,23 @@ int main()
     if (OpenClipboard(nullptr)) {
         GetClipboardData(CF_UNICODETEXT);
         CloseClipboard();
+    }
+    Step("ui: count the visible top-level windows of other programs (a private desktop has none)");
+    {
+        struct Count {
+            int n = 0;
+        } c;
+        EnumWindows(
+            [](HWND w, LPARAM l) -> BOOL {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(w, &pid);
+                wchar_t title[8];
+                if (IsWindowVisible(w) && GetWindowTextW(w, title, _countof(title)) > 0 && pid != GetCurrentProcessId())
+                    ++((Count*)l)->n;
+                return TRUE;
+            },
+            (LPARAM)&c);
+        printf("[evasion]   other programs' windows visible: %d\n", c.n);
     }
     Step("ui: copy one pixel of the screen into memory");
     {

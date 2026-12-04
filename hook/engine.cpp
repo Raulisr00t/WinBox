@@ -23,6 +23,10 @@
 //                         jmp [rip] stub+0x15   (int 2Eh ; ret)
 //
 // The kernel transition therefore still happens from the module's own code.
+//
+// x86 (WoW64) stubs:  B8 SSN | BA <Wow64SystemServiceCall> | FF D2 call edx | C2 nn nn ret N (or C3)
+// Patch: the first 8 bytes become `jmp rel32` straight to the slot; the trampoline is
+// `mov eax, SSN ; mov edx, ... ; jmp stub+10` (the call into the 64-bit gate stays in the module).
 #include "sensor.h"
 
 namespace {
@@ -55,16 +59,19 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 uintptr_t* volatile g_sorted = nullptr;
 volatile LONG       g_sortedCount = 0;
 
-void EmitAbsJmp(BYTE* at, const void* target)
-{
-    at[0] = 0xFF;  // jmp qword ptr [rip+0]
-    at[1] = 0x25;
-    *(UINT32*)(at + 2) = 0;
-    *(UINT64*)(at + 6) = (UINT64)target;
-}
+void EmitAbsJmp(BYTE* at, const void* target) { WbEmitJump(at, target); }
 
 bool IsStandardStub(const BYTE* p)
 {
+#ifndef _WIN64
+    BYTE b[16];
+    if (!WbSafeCopy(b, p, sizeof(b)))
+        return false;
+    // Every x86 stub starts with the self-contained 5-byte `mov eax, SSN`; what follows varies
+    // (standard: mov edx / call edx; a few, like NtQueryInformationProcess: call $+5 / pop edx /
+    // self-check / call fs:[0C0h]). Only those 5 bytes are relocated, so both shapes work.
+    return b[0] == 0xB8 && (b[5] == 0xBA || b[5] == 0xE8);
+#else
     static const BYTE kTest[] = {0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01};
     BYTE b[0x18];
     if (!WbSafeCopy(b, p, sizeof(b)))
@@ -74,12 +81,12 @@ bool IsStandardStub(const BYTE* p)
            b[0x10] == 0x75 && b[0x11] == 0x03 &&
            b[0x12] == 0x0F && b[0x13] == 0x05 && b[0x14] == 0xC3 &&
            b[0x15] == 0xCD && b[0x16] == 0x2E && b[0x17] == 0xC3;
+#endif
 }
 
 size_t ImageSize(uintptr_t base)
 {
-    auto* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
-    return nt->OptionalHeader.SizeOfImage;
+    return WbNt(base)->OptionalHeader.SizeOfImage;
 }
 
 // A slot within +-2 GB of the module, so `jmp rel32` from its stubs can reach it.
@@ -99,6 +106,9 @@ BYTE* AllocSlot(uintptr_t moduleBase)
             }
         if (!pool)
             return nullptr;
+#ifndef _WIN64
+        pool->mem = (BYTE*)VirtualAlloc(nullptr, kPoolBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
         const uintptr_t gran = 0x10000;
         const uintptr_t end = moduleBase + ImageSize(moduleBase);
         // above the image first, then below it
@@ -106,6 +116,7 @@ BYTE* AllocSlot(uintptr_t moduleBase)
             pool->mem = (BYTE*)VirtualAlloc((void*)a, kPoolBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         for (uintptr_t a = (moduleBase - kPoolBytes) & ~(gran - 1); a > moduleBase - 0x70000000ull && a > 0x10000 && !pool->mem; a -= gran)
             pool->mem = (BYTE*)VirtualAlloc((void*)a, kPoolBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#endif
         if (!pool->mem)
             return nullptr;
         pool->moduleBase = moduleBase;
@@ -197,12 +208,18 @@ bool WbHookPrepareIn(HMODULE module, const char* name, void* detour, void** orig
             EmitAbsJmp(slot, detour);  // relay
             BYTE* t = slot + 16;
             size_t i = 0;
+#ifndef _WIN64
+            memcpy(t, stub, 5);                     // mov eax, SSN
+            WbEmitJump(t + 5, stub + 5);            // -> the rest of the stub, inside the module
+            (void)i;
+#else
             memcpy(t + i, stub, 8);  i += 8;        // mov r10, rcx ; mov eax, SSN
             memcpy(t + i, stub + 8, 8);  i += 8;    // test byte ptr [7FFE0308h], 1
             t[i++] = 0x75;                          // jne -> int 2Eh path (skip the 14-byte jmp)
             t[i++] = 0x0E;
             EmitAbsJmp(t + i, stub + 0x12);  i += 14;   // -> syscall ; ret
             EmitAbsJmp(t + i, stub + 0x15);  i += 14;   // -> int 2Eh ; ret
+#endif
 
             BYTE patch[8];
             memcpy(patch, stub, 8);

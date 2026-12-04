@@ -1,4 +1,4 @@
-﻿// evidence.h - evidence collected by the controller from sandboxed processes.
+// evidence.h - evidence collected by the controller from sandboxed processes.
 //
 // Memory is read by the controller itself (ReadProcessMemory on the lower-integrity container
 // process) and written to <session>\evidence, a folder the AppContainer cannot access, so a
@@ -7,6 +7,7 @@
 //   evidence\memory\   executable memory dumps (unpacked code, injected payloads, hollowed images)
 //   evidence\scripts\  content scanned by AMSI (deobfuscated scripts, in-memory .NET assemblies)
 #pragma once
+#include "yara.h"
 #include <windows.h>
 #include <stdint.h>
 #include <map>
@@ -26,10 +27,14 @@ struct EvidenceItem {
     uint64_t     address = 0;
     bool         pe = false;  // starts with an MZ/PE header
     std::wstring note;
+    std::vector<YaraHit> yara;  // built-in YARA rules that matched
 };
 
 class Evidence {
 public:
+    void SetYara(const YaraLite* y) { yara_ = y; }
+    // files planted before the run (lower-case fs path -> sha256): not "dropped" while unchanged
+    void SetPlanted(const std::map<std::wstring, std::wstring>& p) { planted_ = p; }
     void Init(const std::wstring& sessionDir);
     // Handles a WB_MSG_CAPTURE from pid. New items are appended to *items (for logging).
     WbCaptureReply Capture(uint32_t pid, const WbCapture& req, std::vector<EvidenceItem>* items);
@@ -50,6 +55,7 @@ private:
                    const std::vector<BYTE>& data, uint64_t address, std::vector<EvidenceItem>* items,
                    const std::wstring& note = L"");
     bool IsOwn(uint32_t pid, uint64_t base);
+    void ScanForPe(HANDLE p, uint32_t pid, uint64_t base, size_t size, std::vector<EvidenceItem>* items);
 
     std::mutex                             mu_;
     std::wstring                           dir_, evidenceDir_;
@@ -60,4 +66,6 @@ private:
     uint64_t                               totalBytes_ = 0;
     int                                    counter_ = 0;
     std::vector<EvidenceItem>              all_;
+    std::map<std::wstring, std::wstring> planted_;
+    const YaraLite* yara_ = nullptr;
 };

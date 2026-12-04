@@ -1,4 +1,4 @@
-﻿// rpc.cpp - which RPC interfaces and COM classes the program uses.
+// rpc.cpp - which RPC interfaces and COM classes the program uses.
 //
 // Services, scheduled tasks, WMI, the event log, LSA and the SAM are all driven over RPC / COM.
 // The AppContainer blocks most of these calls - but the ATTEMPT is exactly the behaviour an
@@ -208,6 +208,9 @@ CoGetObject_t        O_CoGetObject = nullptr;
 HRESULT STDAPICALLTYPE H_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD ctx, REFIID iid, LPVOID* out)
 {
     const HRESULT hr = O_CoCreateInstance(clsid, outer, ctx, iid, out);
+    void* obj = nullptr;
+    if (SUCCEEDED(hr) && out && WbSafeRead(out, obj) && obj)
+        WbWmiOnCreated(clsid, obj);
     WbGuard g;
     if (g)
         LogCom("COM.CoCreateInstance", &clsid, hr, _ReturnAddress());
@@ -217,6 +220,14 @@ HRESULT STDAPICALLTYPE H_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD
 HRESULT STDAPICALLTYPE H_CoCreateInstanceEx(REFCLSID clsid, IUnknown* outer, DWORD ctx, COSERVERINFO* server, DWORD n, MULTI_QI* qi)
 {
     const HRESULT hr = O_CoCreateInstanceEx(clsid, outer, ctx, server, n, qi);
+    if (SUCCEEDED(hr) && qi)
+        for (DWORD i = 0; i < n && i < 16; ++i) {
+            MULTI_QI q{};
+            if (WbSafeRead(&qi[i], q) && SUCCEEDED(q.hr) && q.pItf) {
+                WbWmiOnCreated(clsid, q.pItf);
+                break;
+            }
+        }
     WbGuard g;
     if (g) {
         wchar_t host[128] = L"";
@@ -267,13 +278,7 @@ void InstallRpc(HMODULE m)
             return;
         for (int i = 0; i < (int)_countof(kPre); ++i) {
             BYTE* t = g_preThunks + i * 32;
-            t[0] = 0x41;  // mov r11d, imm32
-            t[1] = 0xBB;
-            *(UINT32*)(t + 2) = (UINT32)i;
-            t[6] = 0xFF;  // jmp qword ptr [rip+0]
-            t[7] = 0x25;
-            *(UINT32*)(t + 8) = 0;
-            *(UINT64*)(t + 12) = (UINT64)&WbPreEntry;
+            WbEmitIndexThunk(t, (UINT32)i, (const void*)&WbPreEntry);
         }
         DWORD old;
         VirtualProtect(g_preThunks, 4096, PAGE_EXECUTE_READ, &old);

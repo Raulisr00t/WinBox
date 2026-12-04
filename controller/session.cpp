@@ -1,4 +1,4 @@
-﻿// session.cpp - pipe server, event processing, console output and summary.
+// session.cpp - pipe server, event processing, console output and summary.
 //
 // Every message comes from inside the AppContainer and is untrusted:
 //   * the sender's pid is the pipe client's pid (GetNamedPipeClientProcessId), never a field of
@@ -8,6 +8,7 @@
 //   * everything written to JSON is escaped.
 #include "session.h"
 #include "util.h"
+#include "../common/wb_inject.h"
 #include <stdio.h>
 #include <algorithm>
 #include <thread>
@@ -177,10 +178,12 @@ bool IsImportant(const WbEvent& e)
     return (e.flags & (WB_F_SUSPICIOUS | WB_F_UNBACKED | WB_F_BLOCKED | WB_F_EVIDENCE)) != 0;
 }
 
-// Pulls "http://host/path" out of a FakeNet.HTTP detail.
+// Pulls "http(s)://host/path" out of a FakeNet.HTTP detail.
 std::wstring ExtractUrl(const std::wstring& d)
 {
     size_t p = d.find(L"http://");
+    if (p == std::wstring::npos)
+        p = d.find(L"https://");
     if (p == std::wstring::npos)
         return {};
     size_t e = d.find_first_of(L" \t\"", p);
@@ -339,6 +342,15 @@ void Session::ClientLoop(HANDLE pipe)
                 wcsncpy_s(cfg.sessionDir, opts_.sessionDir.c_str(), _TRUNCATE);
                 wcsncpy_s(cfg.regRoot, opts_.regRoot.c_str(), _TRUNCATE);
                 cfg.traceLimit = opts_.traceLimit;
+                cfg.hwCores = opts_.hwCores;
+                cfg.hwRamMB = opts_.hwRamMB;
+                cfg.hwDiskGB = opts_.hwDiskGB;
+                cfg.hwUptimeSec = opts_.hwUptimeSec;
+                cfg.idSeed = opts_.idSeed;
+                {
+                    std::lock_guard<std::mutex> nlock(netMu_);
+                    memcpy(cfg.tlsKeyId, fnTlsKeyId_, sizeof(cfg.tlsKeyId));
+                }
                 cfg.view = opts_.view;
                 for (int d = 0; d < 26; ++d) {
                     const wchar_t drive[3] = {(wchar_t)(L'A' + d), L':', 0};
@@ -397,6 +409,13 @@ void Session::ClientLoop(HANDLE pipe)
                     WriteFile(pipe, reply.data(), (DWORD)reply.size(), &w, nullptr);
                 }
                 break;
+            case WB_MSG_INJECT:
+                if (!isFakenet && helloPid == 0 && n == sizeof(WbInjectRequest)) {
+                    const WbInjectReply reply = OnInject(clientPid, *(const WbInjectRequest*)buf.data());
+                    DWORD w = 0;
+                    WriteFile(pipe, &reply, sizeof(reply), &w, nullptr);
+                }
+                break;
             case WB_MSG_CAPTURE:
                 if (!isFakenet && n == sizeof(WbCapture)) {
                     std::vector<EvidenceItem> items;
@@ -412,6 +431,7 @@ void Session::ClientLoop(HANDLE pipe)
                     {
                         std::lock_guard<std::mutex> lock(netMu_);
                         memcpy(fnPorts_, hello->ports, sizeof(fnPorts_));
+                        memcpy(fnTlsKeyId_, hello->tlsKeyId, sizeof(fnTlsKeyId_));
                     }
                     if (fakenetCtrl_ != INVALID_HANDLE_VALUE)
                         fakenetReady_ = true;
@@ -573,6 +593,36 @@ std::wstring Lower(std::wstring s)
 // user's own files - a fresh-looking profile, a C:\ with only the standard folders. With
 // --real-listings it sees the real machine. Only names and metadata leave this function - never
 // file contents - and WinBox's own folders are always left out.
+// A sensor asks us to instrument its new child (other bitness). Only a suspended, not yet
+// initialised child of the asking process, inside the job and without a sensor, qualifies.
+WbInjectReply Session::OnInject(uint32_t clientPid, const WbInjectRequest& req)
+{
+    WbInjectReply rep{};
+    rep.h = {sizeof(rep), WB_MSG_INJECT_REPLY, WB_PROTOCOL_VERSION};
+    rep.error = ERROR_ACCESS_DENIED;
+    if (!req.pid || req.pid == clientPid || !InJob(req.pid) || SensorSeen(req.pid))
+        return rep;
+    HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, req.pid);
+    if (!h) {
+        rep.error = GetLastError();
+        return rep;
+    }
+    typedef NTSTATUS(NTAPI * Nqip_t)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+    static Nqip_t nqip = (Nqip_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    PROCESS_BASIC_INFORMATION pbi{};
+    wchar_t dll[MAX_PATH];
+    if (nqip && nqip(h, ProcessBasicInformation, &pbi, sizeof(pbi), nullptr) >= 0 &&
+        (uint32_t)(ULONG_PTR)pbi.Reserved3 == clientPid &&  // InheritedFromUniqueProcessId
+        WbSensorFor(h, opts_.sensorPath.c_str(), dll, _countof(dll))) {
+        const wchar_t* method = L"?";
+        const bool same = WbProcessBits(h) == 64;
+        rep.error = WbInjectSensor(h, dll, opts_.pipeName.c_str(), same ? opts_.sensorStartRva : 0, 15000, &method);
+        rep.ok = rep.error == ERROR_SUCCESS;
+    }
+    CloseHandle(h);
+    return rep;
+}
+
 std::vector<BYTE> Session::OnDirList(const WbDirListRequest& in)
 {
     WbDirListRequest req = in;
@@ -671,11 +721,56 @@ void Session::OnDisconnect(uint32_t pid)
     WriteJson("{\"type\":\"detach\",\"time\":\"" + IsoTime(Now()) + "\",\"pid\":" + std::to_string(pid) + "}");
 }
 
+// built-in YARA matches become indicators (high: a known-bad signature in what the program held)
+void Session::ReportYara(const std::vector<EvidenceItem>& items)
+{
+    for (const EvidenceItem& it : items)
+        for (const YaraHit& h : it.yara) {
+            std::wstring text = L"rule " + Widen(h.rule.c_str()) + L" matched " + it.path;
+            if (it.kind == L"file" && !it.note.empty())
+                text += L" (" + it.note + L")";
+            if (!h.description.empty())
+                text += L" [" + WideFromUtf8(h.description) + L"]";
+            ExternalIndicator(L"YARA.Match", text, h.attack.empty() ? nullptr : h.attack.c_str(), 3);
+        }
+}
+
+void Session::OnCrash(uint32_t pid, DWORD code)
+{
+    std::wstring image;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = procs_.find(pid);
+        if (it != procs_.end())
+            image = BaseName(it->second.image);
+    }
+    const wchar_t* what = code == 0xC0000005 ? L"access violation" : code == 0xC00000FD ? L"stack overflow"
+                        : code == 0xC0000374 ? L"heap corruption" : code == 0xC0000409 ? L"fail-fast / stack buffer overrun"
+                        : code == 0xC000001D ? L"illegal instruction" : code == 0x80000003 ? L"breakpoint"
+                        : code == 0xC0000094 ? L"divide by zero" : L"exception";
+    wchar_t hex[16];
+    swprintf_s(hex, L"0x%08lX", code);
+    WbEvent e{};
+    e.pid = pid;
+    e.time = Now();
+    e.category = WB_CAT_PROC;
+    e.status = (int32_t)code;
+    strcpy_s(e.api, "Process.Crash");
+    wcscpy_s(e.origin, L"controller");
+    const std::wstring d = (image.empty() ? L"pid " + std::to_wstring(pid) : image) + L" crashed: " + what + L" (" + hex +
+                           L") - its analysis may be incomplete";
+    wcsncpy_s(e.detail, d.c_str(), _TRUNCATE);
+    e.detailLen = (uint16_t)wcslen(e.detail);
+    OnEvent(e);
+    Note(d);
+}
+
 void Session::OnEvidence(const std::vector<EvidenceItem>& items)
 {
+    ReportYara(items);
     for (const EvidenceItem& it : items) {
-        if (it.kind == L"file")
-            continue;
+        if (it.kind == L"file" || it.kind == L"buffer")
+            continue;  // buffers: the sensor's own event names the file
         WbEvent e{};
         e.pid = it.pid;
         e.time = Now();
@@ -688,6 +783,8 @@ void Session::OnEvidence(const std::vector<EvidenceItem>& items)
         swprintf_s(addr, L" at 0x%llx", (unsigned long long)it.address);
         if (it.kind == L"memory")
             d += addr;
+        if (!it.note.empty())  // the reason first: indicator texts are shortened from the end
+            d += L" [" + it.note + L"]";
         d += L" size=" + std::to_wstring(it.size) + L" sha256=" + it.sha256 + L" -> " + it.path;
         if (it.pe) {
             d += L" [PE image in memory]";
@@ -695,12 +792,17 @@ void Session::OnEvidence(const std::vector<EvidenceItem>& items)
             strcpy_s(e.attack, "T1620");
         }
         if (!it.note.empty()) {
-            d += L" [" + it.note + L"]";
             e.flags |= WB_F_SUSPICIOUS;
             if (it.note.find(L"no file on disk") != std::wstring::npos)
                 strcpy_s(e.attack, "T1055.013");
             else if (it.note.find(L"differ from the file") != std::wstring::npos)
                 strcpy_s(e.attack, "T1055");
+            else if (it.note.find(L"Heaven's Gate") != std::wstring::npos)
+                strcpy_s(e.attack, "T1106,T1562.001");
+            else if (it.note.find(L".NET assembly") != std::wstring::npos)
+                strcpy_s(e.attack, "T1620");
+            else if (it.pe)
+                strcpy_s(e.attack, "T1620");
         }
         wcsncpy_s(e.detail, d.c_str(), _TRUNCATE);
         e.detailLen = (uint16_t)wcslen(e.detail);
@@ -730,8 +832,112 @@ void Session::AddIndicator(const std::wstring& text, const std::wstring& attack,
     }
 }
 
-void Session::OnEvent(const WbEvent& e)
+void Session::TagPlanted(WbEvent& e) const
 {
+    if (!livedIn_)
+        return;
+    std::wstring tag;
+    const char* attack = nullptr;
+    const char* api = e.api;
+    const bool ok = e.status >= 0;
+    if (e.category == WB_CAT_FILE) {
+        const PlantedFile* f = livedIn_->Match(e.detail);
+        if (!f)
+            return;
+        const bool changes = strcmp(api, "NtWriteFile") == 0 || strstr(api, "Rename") || strstr(api, "Delete");
+        const bool reads = strcmp(api, "NtCreateFile") == 0 || strcmp(api, "NtOpenFile") == 0 || strcmp(api, "NtReadFile") == 0;
+        if (f->decoy && changes && ok) {
+            tag = L"decoy document changed (ransomware?)";
+            attack = "T1486";
+        } else if (f->honey && (reads || changes) && ok) {
+            tag = L"honeytoken: " + f->what;
+            static thread_local std::string a;
+            a = Utf8(f->attack);
+            attack = a.c_str();
+        } else {
+            return;
+        }
+    } else if (e.category == WB_CAT_NET) {
+        if (!livedIn_->Secret(Utf8(e.detail)))
+            return;
+        tag = L"honeytoken secret sent over the network (exfiltration)";
+        attack = "T1041";
+    } else {
+        return;
+    }
+    e.flags |= WB_F_SUSPICIOUS;
+    if (attack)
+        strncpy_s(e.attack, attack, _TRUNCATE);
+    std::wstring d = std::wstring(e.detail) + L" [" + tag + L"]";
+    wcsncpy_s(e.detail, d.c_str(), _TRUNCATE);
+    e.detailLen = (uint16_t)wcslen(e.detail);
+}
+
+// Ransomware: what one process does to many files. Reported once per process when
+//   * 8+ different files were written with near-random content (entropy >= 7.5 bits/byte), or
+//   * 8+ files were renamed to the same new extension (.locked, .encrypted, random ones ...),
+// and ransom notes (README / DECRYPT / RECOVER / HOW_TO ... text or HTML files) are tagged.
+void Session::TrackRansomware(const WbEvent& e)
+{
+    if (e.category != WB_CAT_FILE || e.status < 0)
+        return;
+    const std::wstring d = e.detail;
+    Ransom& r = ransom_[e.pid];
+    auto lower = [](std::wstring s) {
+        for (wchar_t& c : s)
+            c = (wchar_t)towlower(c);
+        return s;
+    };
+    if (strcmp(e.api, "NtWriteFile") == 0) {
+        const std::wstring path = Before(d, L" len=");
+        const size_t ep = d.find(L" entropy=");
+        if (ep != std::wstring::npos && _wtof(d.c_str() + ep + 9) >= 7.5 && path.find(L"<") != 0)
+            r.encrypted.insert(lower(path));
+        const std::wstring name = lower(path.substr(path.find_last_of(L'\\') + 1));
+        static const wchar_t* const kNote[] = {L"readme", L"read_me", L"decrypt", L"recover", L"restore", L"how_to", L"howto",
+                                               L"instruction", L"ransom", L"unlock", L"!!!"};
+        const bool text = name.size() > 4 && (name.rfind(L".txt") == name.size() - 4 || name.rfind(L".html") == name.size() - 5 ||
+                                               name.rfind(L".hta") == name.size() - 4);
+        if (text)
+            for (const wchar_t* k : kNote)
+                if (name.find(k) != std::wstring::npos)
+                    r.notes.insert(path);
+    } else if (strcmp(e.api, "NtSetInformationFile.Rename") == 0) {
+        const size_t arrow = d.find(L" -> ");
+        if (arrow != std::wstring::npos) {
+            const std::wstring from = lower(d.substr(0, arrow)), to = lower(Before(d.substr(arrow + 4), L" ["));
+            const size_t dotTo = to.find_last_of(L'.'), slashTo = to.find_last_of(L'\\');
+            if (dotTo != std::wstring::npos && (slashTo == std::wstring::npos || dotTo > slashTo) && to.rfind(from, 0) == 0)
+                ++r.renamedTo[to.substr(dotTo)];  // "x.docx" -> "x.docx.locked": an extension appended
+        }
+    } else {
+        return;
+    }
+    int worstRename = 0;
+    std::wstring ext;
+    for (const auto& [x, n] : r.renamedTo)
+        if (n > worstRename)
+            worstRename = n, ext = x;
+    if (!r.reported && (r.encrypted.size() >= 8 || worstRename >= 8)) {
+        r.reported = true;
+        std::wstring text = L"Ransomware.Behaviour  ransomware-like behaviour: ";
+        if (r.encrypted.size() >= 8)
+            text += std::to_wstring(r.encrypted.size()) + L" files overwritten with encrypted-looking data";
+        if (worstRename >= 8)
+            text += (r.encrypted.size() >= 8 ? L", " : L"") + std::to_wstring(worstRename) + L" files renamed to *" + ext;
+        AddIndicator(text, L"T1486", L"", 3, e.pid);
+        WriteConsoleLine(L"‼ " + text, "\x1b[91m");
+    }
+    if (!r.noteReported && !r.notes.empty() && (r.reported || r.notes.size() >= 2)) {
+        r.noteReported = true;
+        AddIndicator(L"Ransomware.Note  ransom note written: " + PrettyPath(*r.notes.begin()), L"T1486", L"", 3, e.pid);
+    }
+}
+
+void Session::OnEvent(const WbEvent& in)
+{
+    WbEvent e = in;
+    TagPlanted(e);
     const std::wstring detail = e.detail;
     const std::wstring origin = e.origin;
     const std::wstring attack = Widen(e.attack);
@@ -741,6 +947,7 @@ void Session::OnEvent(const WbEvent& e)
 
     std::lock_guard<std::mutex> lock(mu_);
     ++totalEvents_;
+    TrackRansomware(e);
     apiCounts_[e.api]++;
 
     // ---- severity: sensor heuristics, raised by matching rules

@@ -1,4 +1,4 @@
-﻿// sensor.h - internal interfaces of winbox_hook.dll (the in-process sensor).
+// sensor.h - internal interfaces of winbox_hook.dll (the in-process sensor).
 //
 // Rules for anything reachable from a detour:
 //   * no heap allocation (a detour may run while the caller holds the heap lock)
@@ -7,6 +7,7 @@
 #pragma once
 #include "../common/wb_nt.h"
 #include "../common/wb_protocol.h"
+#include "arch.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -64,6 +65,7 @@ void WbModulesOnUnload(uintptr_t base);
 bool WbLookupAddress(const void* addr, WbModInfo* out);
 // True if kernelbase!CreateProcessInternalW is on the current call stack.
 extern uintptr_t g_createProcessInternalW;
+extern uintptr_t g_createProcessInternalEnd;
 bool WbInCreateProcess();
 // Names a handle the table does not know (console, pipe, disk file, directory object...).
 bool WbResolveHandle(HANDLE h, wchar_t* out, size_t cch);
@@ -89,6 +91,7 @@ void WbHandleDel(HANDLE h);
 struct WbRedirect {
     bool              redirect = false;  // use oa instead of the caller's attributes
     bool              notFound = false;  // object was deleted inside the sandbox
+    bool              vmHidden = false;  // notFound because it is a VM guest artefact (hardware profile)
     bool              toReal = false;    // redirect is to the real object by absolute path (the
                                          // caller's RootDirectory was a sandbox handle)
     ACCESS_MASK       access = 0;        // access mask to pass on (may have write rights removed)
@@ -143,6 +146,7 @@ bool WbHookExportByName(const wchar_t* moduleName, const char* name, void* detou
 void WbPatchImports(void* original, void* detour);
 // Is addr on a page of our export stubs? Names the hooked export (what the program believes it patches).
 bool WbExportStubAt(const void* addr, const char** name, const wchar_t** module);
+bool WbExportName(const void* addr, wchar_t* out, size_t cch);  // "amsi.dll!AmsiScanBuffer"
 // Watchdog: restores overwritten export stubs, calls onTampered for each.
 int  WbExportStubsVerify(void (*onTampered)(const char* name, const wchar_t* module));
 
@@ -157,6 +161,29 @@ void WbUiInit();
 void WbUiOnModule(HMODULE module, const wchar_t* baseName);
 void WbTimeInit();
 void WbTimeOnModule(HMODULE module, const wchar_t* baseName);
+
+// ---------------------------------------------------------------- hardware profile (hwprofile.cpp)
+bool     WbHwActive();
+void     WbHwInit();
+void     WbEvasionInit();
+void     WbIdInit();                                       // identity.cpp
+void     WbIdFixValue(const wchar_t* key, PCUNICODE_STRING valueName, ULONG cls, PVOID info, ULONG length);
+void     WbIdFixVolume(ULONG cls, PVOID info, ULONG length);
+void     WbIdFixMac(BYTE* mac, ULONG len);
+void     WbUserInit();                                     // user.cpp: cursor / input / clipboard
+void     WbUserOnModule(HMODULE module, const wchar_t* baseName);
+void     WbWmiOnCreated(REFCLSID clsid, void* obj);          // wmi.cpp: a WbemLocator was created
+void     WbHwScrubW(wchar_t* s, size_t n);                                  // evasion.cpp: VEH registration
+void     WbTlsInit();                                      // tlsaccept.cpp
+void     WbTlsOnModule(HMODULE module, const wchar_t* baseName);
+void     WbCryptInit();                                    // cryptbuf.cpp
+void     WbCryptOnModule(HMODULE module, const wchar_t* baseName);
+void     WbHwOnModule(HMODULE module, const wchar_t* baseName);
+bool     WbHwHiddenPath(const wchar_t* path);              // VM guest artefact (file / key) - does not exist
+LONGLONG WbHwUptimeBoost();                                // 100 ns added to tick clocks
+void     WbHwFixSystemInformation(ULONG cls, PVOID info, ULONG length);
+void     WbHwFixVolumeSize(ULONG cls, PVOID info, ULONG length);
+void     WbHwFixValue(ULONG cls, PVOID info, ULONG length);  // registry value data
 
 // ---------------------------------------------------------------- time warp (timewarp.cpp)
 // Shortens a relative timeout longer than the configured cap (and at least minMs).

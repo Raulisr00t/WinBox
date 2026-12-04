@@ -1,4 +1,4 @@
-﻿// ipc.cpp - named-pipe client, event queue and event builder.
+// ipc.cpp - named-pipe client, event queue and event builder.
 //
 // Events are variable-length (WbEventSize) and normally go through an in-process queue that a
 // sender thread packs into WB_MSG_EVENTS batches: detours never wait for the controller. The
@@ -252,6 +252,81 @@ bool WbIpcCapture(uint32_t kind, const void* addr, uint64_t size, const char* re
 
 // ======================================================================= event builder
 
+// ---- call-stack spoofing
+//
+// A return address always points right behind a call instruction. Stack spoofing (fake frames
+// that make shellcode look like it was called from a DLL, "return address spoofing" through a
+// `ret` / `jmp [reg]` gadget) puts addresses there that do not. Frames the kernel enters
+// directly (exception / APC / callback dispatchers, thread start) are not calls and are skipped.
+static bool FollowsCall(uintptr_t r)
+{
+    BYTE b[8];  // b[8 - k] is the byte k positions before r
+    if (r < 0x10000 || !WbSafeCopy(b, (const void*)(r - 8), sizeof(b)))
+        return true;  // unreadable: no verdict
+    return b[3] == 0xE8 ||                                   // call rel32
+           (b[6] == 0x0F && b[7] == 0x05) ||                 // syscall: kernel -> user callbacks return here
+           (b[6] == 0xCD && b[7] == 0x2E) ||                 // int 2Eh
+           (b[2] == 0xFF && b[3] == 0x15) ||                 // call [rip+disp32] / [abs32]
+           (b[6] == 0xFF && (b[7] & 0xF8) == 0xD0) ||        // call reg   (also REX-prefixed)
+           (b[6] == 0xFF && (b[7] & 0xF8) == 0x10) ||        // call [reg]
+           (b[5] == 0xFF && b[6] == 0x14) ||                 // call [reg+reg*s]
+           (b[5] == 0xFF && (b[6] & 0xF8) == 0x50) ||        // call [reg+disp8]
+           (b[4] == 0xFF && b[5] == 0x54) ||                 // call [reg+reg*s+disp8]
+           (b[2] == 0xFF && (b[3] & 0xF8) == 0x90) ||        // call [reg+disp32]
+           (b[1] == 0xFF && (b[2] == 0x94 || b[2] == 0x14)); // call [sib+disp32]
+}
+
+static bool KernelEnteredFrame(uintptr_t r)
+{
+    static uintptr_t starts[8];
+    static LONG ready = 0;
+    if (!ready) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        const char* const names[] = {"KiUserExceptionDispatcher", "KiUserApcDispatcher", "KiUserCallbackDispatcher",
+                                     "LdrInitializeThunk",        "RtlUserThreadStart",  "KiRaiseUserExceptionDispatcher"};
+        for (size_t i = 0; i < _countof(names); ++i)
+            starts[i] = (uintptr_t)GetProcAddress(nt, names[i]);
+        ready = 1;
+    }
+    for (uintptr_t s : starts)
+        if (s && r >= s && r < s + 0x200)
+            return true;
+    return false;
+}
+
+// Flags the event when a return address on its stack does not follow a call (once per address).
+static void CheckReturnAddresses(WbEv& ev, void* const* frames, USHORT count)
+{
+    static uintptr_t seen[64];
+    static LONG seenCount = 0;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    for (USHORT i = 0; i < count && i < 24; ++i) {
+        const uintptr_t r = (uintptr_t)frames[i];
+        if (!r || FollowsCall(r) || KernelEnteredFrame(r) || WbIsSelf(r))
+            continue;
+        bool fresh = true;
+        AcquireSRWLockExclusive(&lock);
+        for (LONG k = 0; k < seenCount && fresh; ++k)
+            fresh = seen[k] != r;
+        if (fresh && seenCount < (LONG)_countof(seen))
+            seen[seenCount++] = r;
+        ReleaseSRWLockExclusive(&lock);
+        if (!fresh)
+            return;
+        WbModInfo mi;
+        wchar_t where[160];
+        if (WbLookupAddress((void*)r, &mi))
+            _snwprintf_s(where, _TRUNCATE, L"%ls+0x%llx", mi.name, (unsigned long long)(r - mi.base));
+        else
+            _snwprintf_s(where, _TRUNCATE, L"0x%p", (void*)r);
+        wchar_t tag[220];
+        _snwprintf_s(tag, _TRUNCATE, L"call stack spoofing: return address %ls does not follow a call", where);
+        ev.e.flags &= ~WB_F_TRACE;
+        ev.Flag(WB_F_SUSPICIOUS, tag, "T1562.001");
+        return;
+    }
+}
+
 void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret, bool stackWalk)
 {
     memset(&e, 0, offsetof(WbEvent, detail) + sizeof(wchar_t));
@@ -288,6 +363,14 @@ void WbEv::Begin(const char* api, uint16_t category, NTSTATUS status, void* ret,
         }
     if (start == count)  // return address not found in the walk - use it alone
         count = 0, start = 0;
+    {
+        void* chain[25];
+        USHORT k = 0;
+        chain[k++] = ret;
+        for (USHORT i = start; i < count && k < _countof(chain); ++i)
+            chain[k++] = frames[i];
+        CheckReturnAddresses(*this, chain, k);
+    }
 
     WbModInfo mi{}, last{};
     bool haveLast = false;

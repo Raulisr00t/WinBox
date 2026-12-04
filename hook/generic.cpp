@@ -1,4 +1,4 @@
-﻿// generic.cpp - log-only hooks for every system call without a dedicated detour.
+// generic.cpp - log-only hooks for every system call without a dedicated detour.
 //
 // Covers every standard syscall stub of ntdll (Nt*) and win32u (NtUser*, NtGdi*, ...), except the
 // few control-flow calls that never return to their caller (NtContinue, NtCallbackReturn, ...).
@@ -12,6 +12,7 @@ extern "C" void WbGenericEntry();
 
 constexpr int kMaxGeneric = 2560;  // ~480 ntdll + ~1400 win32u stubs, with room to spare
 extern "C" void* g_genericOriginal[kMaxGeneric] = {};  // trampolines, indexed by hook index
+extern "C" ULONG g_genericArgc[kMaxGeneric] = {};      // x86: stack arguments (from the stub's `ret N`)
 
 namespace {
 
@@ -115,7 +116,7 @@ static int PrepareIn(HMODULE module, bool ui)
     }
     WbOwnRegion(thunks);
     const uintptr_t base = (uintptr_t)module;
-    auto* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    auto* nt = WbNt(base);
     auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
     auto* names = (DWORD*)(base + exp->AddressOfNames);
     int added = 0;
@@ -125,13 +126,17 @@ static int PrepareIn(HMODULE module, bool ui)
             continue;
         const int index = g_genericCount;
         BYTE* t = thunks + (size_t)(index - first) * 32;
-        t[0] = 0x41;  // mov r11d, imm32
-        t[1] = 0xBB;
-        *(UINT32*)(t + 2) = (UINT32)index;
-        t[6] = 0xFF;  // jmp qword ptr [rip+0]
-        t[7] = 0x25;
-        *(UINT32*)(t + 8) = 0;
-        *(UINT64*)(t + 12) = (UINT64)&WbGenericEntry;
+        WbEmitIndexThunk(t, (UINT32)index, (const void*)&WbGenericEntry);
+#ifndef _WIN64
+        {
+            const BYTE* stub = (const BYTE*)GetProcAddress(module, name);
+            BYTE b[15] = {};
+            // generic hooks need the standard shape: the argument count comes from its `ret N`
+            if (!stub || !WbSafeCopy(b, stub, sizeof(b)) || b[5] != 0xBA || b[10] != 0xFF || (b[12] != 0xC2 && b[12] != 0xC3))
+                continue;
+            g_genericArgc[index] = b[12] == 0xC2 ? (ULONG)(*(USHORT*)(b + 13) / 4) : 0;
+        }
+#endif
         // Fails for stubs that are already prepared (dedicated detours) or non-standard ones.
         if (WbHookPrepareIn(module, name, t, &g_genericOriginal[index])) {
             g_genericName[index] = name;

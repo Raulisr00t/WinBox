@@ -1,9 +1,6 @@
-﻿cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.20)
 project(WinBox LANGUAGES CXX ASM_MASM)
 
-if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "WinBox currently builds for x64 only")
-endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +13,51 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/permissive-> $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 
-# ---- in-process sensor
+# ---- in-process sensor (x64: winbox_hook.dll; the x86 configuration builds winbox_hook32.dll
+# for 32-bit programs under WoW64 - see build.cmd)
+set(WB_SENSOR_SOURCES
+    hook/dllmain.cpp
+    hook/engine.cpp
+    hook/detours.cpp
+    hook/ipc.cpp
+    hook/runtime.cpp
+    hook/isolation.cpp
+    hook/dirmerge.cpp
+    hook/exports.cpp
+    hook/extras.cpp
+    hook/memory.cpp
+    hook/timewarp.cpp
+    hook/amsi.cpp
+    hook/rpc.cpp
+    hook/ui.cpp
+    hook/dns.cpp
+    hook/monitor.cpp
+    hook/generic.cpp
+    hook/hwprofile.cpp
+    hook/cryptbuf.cpp
+    hook/tlsaccept.cpp
+    hook/evasion.cpp
+    hook/wmi.cpp
+    hook/user.cpp
+    hook/identity.cpp
+)
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(CMAKE_ASM_MASM_FLAGS "${CMAKE_ASM_MASM_FLAGS} /safeseh")
+    add_library(winbox_hook32 SHARED ${WB_SENSOR_SOURCES}
+        hook/x86/precall_thunk32.asm hook/x86/generic_thunk32.asm hook/x86/gate32.asm)
+    target_link_libraries(winbox_hook32 PRIVATE ntdll)
+    # frame pointers: RtlCaptureStackBackTrace walks EBP chains on x86 - without them the walk
+    # stops inside the sensor and origin attribution never reaches the program's own frames
+    target_compile_options(winbox_hook32 PRIVATE /Oy-)
+    target_link_options(winbox_hook32 PRIVATE /INCREMENTAL:NO /SAFESEH)
+    # 32-bit test programs
+    add_executable(behavior_sample32 tests/behavior_sample.cpp)
+    target_link_libraries(behavior_sample32 PRIVATE ws2_32 bcrypt crypt32)
+    add_executable(evasion_tests32 tests/evasion_tests.cpp)
+    target_link_libraries(evasion_tests32 PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
+    return()
+endif()
+
 add_library(winbox_hook SHARED
     hook/dllmain.cpp
     hook/engine.cpp
@@ -38,6 +79,13 @@ add_library(winbox_hook SHARED
     hook/monitor_thunk.asm
     hook/generic.cpp
     hook/generic_thunk.asm
+    hook/hwprofile.cpp
+    hook/cryptbuf.cpp
+    hook/tlsaccept.cpp
+    hook/evasion.cpp
+    hook/wmi.cpp
+    hook/user.cpp
+    hook/identity.cpp
 )
 target_link_libraries(winbox_hook PRIVATE ntdll)
 target_link_options(winbox_hook PRIVATE /INCREMENTAL:NO)
@@ -50,15 +98,24 @@ add_executable(winbox
     controller/rules.cpp
     controller/report.cpp
     controller/console.cpp
+    controller/desktop.cpp
+    controller/livedin.cpp
+    controller/batch.cpp
+    controller/perebuild.cpp
+    controller/stix.cpp
+    controller/server.cpp
+    controller/yara.cpp
+    controller/hosts.cpp
+    controller/diff.cpp
     controller/util.cpp
 )
 target_compile_options(winbox PRIVATE /sdl /guard:cf)
 target_link_options(winbox PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT)
-target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32)
+target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32)
 add_dependencies(winbox winbox_hook)
 
 # ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload
-add_executable(winbox_fakenet fakenet/main.cpp)
+add_executable(winbox_fakenet fakenet/main.cpp fakenet/tls.cpp)
 target_compile_options(winbox_fakenet PRIVATE /sdl /guard:cf)
 target_link_options(winbox_fakenet PRIVATE /guard:cf)
 target_link_libraries(winbox_fakenet PRIVATE ws2_32)
@@ -69,12 +126,13 @@ add_dependencies(winbox winbox_fakenet winbox_fakepayload)
 add_custom_target(winbox_rules ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin/rules
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/rules/default.rules ${CMAKE_BINARY_DIR}/bin/rules/default.rules
-    DEPENDS ${CMAKE_SOURCE_DIR}/rules/default.rules)
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/rules/default.yar ${CMAKE_BINARY_DIR}/bin/rules/default.yar
+    DEPENDS ${CMAKE_SOURCE_DIR}/rules/default.rules ${CMAKE_SOURCE_DIR}/rules/default.yar)
 
 # ---- tests: a benign sample that exercises every detection, an evasion-technique suite and a
 # protocol fuzzer for the controller
 add_executable(behavior_sample tests/behavior_sample.cpp)
-target_link_libraries(behavior_sample PRIVATE ws2_32)
+target_link_libraries(behavior_sample PRIVATE ws2_32 bcrypt crypt32)
 add_executable(evasion_tests tests/evasion_tests.cpp)
 target_link_libraries(evasion_tests PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
 add_executable(proto_fuzz tests/proto_fuzz.cpp)

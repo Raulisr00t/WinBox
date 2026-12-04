@@ -1,4 +1,4 @@
-﻿// winbox_fakenet.exe - the simulated internet of a WinBox session.
+// winbox_fakenet.exe - the simulated internet of a WinBox session.
 //
 //   winbox_fakenet --pipe \\.\pipe\<name> --net-dir <session>\net
 //
@@ -22,6 +22,7 @@
 #include <thread>
 #include "../common/wb_protocol.h"
 #include "../common/wb_fakeip.h"
+#include "tls.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -207,11 +208,19 @@ private:
     uint32_t cseq_ = 0, sseq_ = 0;
 };
 
-// A server-side socket that records everything it sends and receives.
+// A server-side socket that records everything it sends and receives (the pcap gets the
+// bytes as they cross the wire; with TLS terminated, Recv / Send carry the plaintext).
 struct Conn {
-    SOCKET    s;
-    TcpTrace* trace;
+    SOCKET     s;
+    TcpTrace*  trace;
+    TlsServer* tls = nullptr;
     int Recv(char* buf, int len)
+    {
+        if (tls)
+            return tls->Read(buf, len);
+        return RawRecv(buf, len);
+    }
+    int RawRecv(char* buf, int len)
     {
         int n = recv(s, buf, len, 0);
         if (n > 0)
@@ -219,6 +228,12 @@ struct Conn {
         return n;
     }
     void Send(const std::string& data)
+    {
+        if (tls)
+            return tls->Write(data);
+        RawSend(data);
+    }
+    void RawSend(const std::string& data)
     {
         size_t off = 0;
         while (off < data.size()) {
@@ -334,7 +349,9 @@ bool EndsWithI(const std::string& s, const char* suffix)
     return s.size() >= n && _stricmp(s.c_str() + s.size() - n, suffix) == 0;
 }
 
-void ServeHttp(Conn& c, const Mapping& m, std::string data)
+bool g_tlsReady = false;  // the TLS key and certificate could be created
+
+void ServeHttp(Conn& c, const Mapping& m, std::string data, bool https = false)
 {
     // read until end of headers
     while (data.find("\r\n\r\n") == std::string::npos && data.size() < 64 * 1024) {
@@ -363,7 +380,7 @@ void ServeHttp(Conn& c, const Mapping& m, std::string data)
     const std::string host = HeaderValue(head, "host");
     const std::string agent = HeaderValue(head, "user-agent");
 
-    std::wstring text = Widen(method) + L" http://" + Widen(host.empty() ? "?" : host) + Widen(path);
+    std::wstring text = Widen(method) + (https ? L" https://" : L" http://") + Widen(host.empty() ? "?" : host) + Widen(path);
     if (!agent.empty())
         text += L"  UA=\"" + Widen(agent) + L"\"";
     if (!body.empty())
@@ -470,9 +487,30 @@ void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
             return;
         }
     if (n >= 6 && (unsigned char)first[0] == 0x16 && first[1] == 0x03) {
-        std::wstring sni = TlsSni(first);
-        Log(m, "FakeNet.TLS", L"ClientHello SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) +
-                                  L" (TLS is not terminated; connection closed)");
+        // TLS: terminated here, so the simulated server sees (and answers) the plaintext
+        TlsServer tls;
+        tls.rawRecv = [&c](char* b, int l) { return c.RawRecv(b, l); };
+        tls.rawSend = [&c](const std::string& d) { c.RawSend(d); };
+        std::wstring sni = TlsSni(first), problem = L"TLS server unavailable";
+        if (!g_tlsReady || !tls.Handshake(first, &sni, &problem)) {
+            Log(m, "FakeNet.TLS", L"ClientHello SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + L" - not terminated: " + problem);
+            closesocket(s);
+            return;
+        }
+        c.tls = &tls;
+        Log(m, "FakeNet.TLS", L"SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + L" - handshake completed, TLS terminated");
+        char pbuf[8192];
+        const int pn = c.Recv(pbuf, sizeof(pbuf));
+        if (pn > 0) {
+            const std::string plain(pbuf, (size_t)pn);
+            bool http = false;
+            for (const char* meth : kMethods)
+                http |= plain.rfind(meth, 0) == 0;
+            if (http)
+                ServeHttp(c, m, plain, true);
+            else
+                Log(m, "FakeNet.TLS", L"inside TLS: " + std::to_wstring(pn) + L" bytes: \"" + Printable(plain.data(), plain.size(), 160) + L"\"");
+        }
         closesocket(s);
         return;
     }
@@ -657,6 +695,9 @@ int wmain(int argc, wchar_t** argv)
     WbFakeNetHello hello{};
     hello.h = {sizeof(hello), WB_MSG_FAKENET_HELLO, WB_PROTOCOL_VERSION};
     hello.pid = GetCurrentProcessId();
+    g_tlsReady = TlsServer::Init(hello.tlsKeyId);
+    if (!g_tlsReady)
+        memset(hello.tlsKeyId, 0, sizeof(hello.tlsKeyId));
     for (int kind = 0; kind < WB_FN_KINDS; ++kind) {
         const bool v6 = kind == WB_FN_TCP6 || kind == WB_FN_UDP6;
         const bool udp = kind == WB_FN_UDP4 || kind == WB_FN_UDP6;

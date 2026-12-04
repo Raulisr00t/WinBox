@@ -1,4 +1,4 @@
-﻿// main.cpp - winbox.exe: runs a program inside a disposable AppContainer under the WinBox sensor
+// main.cpp - winbox.exe: runs a program inside a disposable AppContainer under the WinBox sensor
 // and reports its behaviour.
 //
 // Session layout (%LOCALAPPDATA%\WinBox\sessions\<time>_<id>\, override with --session-dir):
@@ -16,6 +16,15 @@
 #include <string>
 #include <vector>
 #include "../common/wb_inject.h"
+#include "desktop.h"
+#include "livedin.h"
+#include "batch.h"
+#include "hosts.h"
+#include "diff.h"
+#include <thread>
+#include "yara.h"
+#include "server.h"
+#include <bcrypt.h>
 #include "session.h"
 #include "util.h"
 
@@ -26,14 +35,10 @@ namespace {
 
 struct Options {
     SessionOptions session;
-    DWORD          timeoutSec = 0;
-    bool           sameConsole = false;
-    int            copyMode = 0;  // 0 auto, 1 copy, -1 in place
+    DWORD          timeoutSec = 0;        // --timeout (0: until the program ends or Ctrl+C)
+    bool           sameConsole = false;   // internal: batch / API / tests run without a window
+    bool           plainConsole = false;  // internal: no console title
     bool           clean = false;
-    bool           injectThread = false;  // --inject-thread: remote-thread injection only
-    bool           plainConsole = false;  // --plain-console: no "sandbox" console title
-    std::wstring   yaraRules;
-    std::wstring   yaraExe;
     std::wstring   program;
     std::vector<std::wstring> args;
 };
@@ -52,45 +57,19 @@ BOOL WINAPI OnCtrl(DWORD type)
 void Usage()
 {
     fwprintf(stderr,
-             L"WinBox - user-mode application sandbox and behaviour analyser for Windows x64\n\n"
-             L"usage: winbox [options] <program> [args...]\n"
-             L"       winbox --clean            remove all stored sessions (folders + registry shadows)\n\n"
-             L"run control\n"
-             L"  --timeout <sec>         stop after <sec> seconds (memory of running processes is scanned first)\n"
-             L"  --sleep-cap <ms>        shorten sleeps / waits longer than <ms>; clocks are advanced to match\n"
-             L"  --same-console          run console programs in this console (default: a new console)\n"
-             L"  --copy | --in-place     run a copy of the program from a neutral temp folder (default for files\n"
-             L"                          outside Windows / Program Files) or from where it is\n\n"
-             L"output\n"
-             L"  --session-dir <dir>     where the session goes (default %%LOCALAPPDATA%%\\WinBox\\sessions\\<time>)\n"
-             L"  -o, --out <file>        event log (default <session>\\events.jsonl)\n"
-             L"  -v, --verbose           print every event (default hides noisy reads / lookups)\n"
-             L"  -q, --quiet             print only flagged events and the summary\n"
-             L"  --rules <file>          detection rules (default rules\\default.rules next to winbox.exe)\n"
-             L"  --yara <rules>          scan dropped files and memory dumps with YARA (needs yara64.exe on PATH,\n"
-             L"                          or --yara-exe <path>)\n\n"
-             L"sensor\n"
-             L"  --no-children           do not follow child processes\n"
-             L"  --no-stack              no call-stack origin attribution (faster)\n"
-             L"  --log-reads             also log NtReadFile\n"
-             L"  --no-syscall-monitor    no direct / indirect syscall detection\n"
-             L"  --no-trace-all          only decoded syscalls, no log-only hooks on the other Nt* calls\n"
-             L"  --trace-limit <n>       log-only traces logged per syscall and process (default 25, 0 = all);\n"
-             L"                          every call is still counted in the summary\n"
-             L"  --no-dumps              do not dump suspicious executable memory\n"
-             L"  --no-amsi               do not capture script content seen by AMSI\n"
-             L"  --no-timewarp           do not advance clocks when sleeps are capped\n"
-             L"  --no-ui                 no keyboard / clipboard / screen / window hooks\n"
-             L"  --no-rpc                no RPC interface / COM class logging\n"
-             L"  --resolve-all           answer random-looking (DGA / kill-switch) names too (default: NXDOMAIN)\n"
-             L"  --real-listings         let the program see the names of your real files (default: a clean\n"
-             L"                          view - the real Windows folders, but an empty-looking user profile)\n"
-             L"  --no-real-listings      show only what the program created in folders it may not list\n"
-             L"  --plain-console         no \"[WinBox sandbox]\" console title (a sample can read the title)\n"
-             L"  --inject-thread         load the sensor from a remote thread after process start-up instead of\n"
-             L"                          through the import table (compatibility; misses TLS callbacks)\n\n"
-             L"isolation is always on: a fresh AppContainer per run, copy-on-write file system and registry,\n"
-             L"a simulated internet (DNS, HTTP, mail/FTP/IRC greetings, TLS SNI capture). Nothing leaves the machine.\n");
+             L"WinBox - user-mode malware analysis sandbox for Windows (x64 and 32-bit programs)\n\n"
+             L"  winbox <file> [args...]           analyse a program, script, document or shortcut\n"
+             L"                                    (.exe .dll .ps1 .js .vbs .hta .bat .msi .chm .lnk .docx .pdf ...)\n"
+             L"  winbox --batch <folder|list.txt>  analyse many samples in parallel (cached by SHA-256)\n"
+             L"  winbox --serve [port]             local HTTP/JSON API on 127.0.0.1 (default 8770)\n"
+             L"  winbox --diff <session> <session> what changed between two analyses\n"
+             L"  winbox --clean                    remove all stored sessions\n\n"
+             L"  --timeout <sec>   stop after <sec> seconds (default: when the program ends, or Ctrl+C)\n"
+             L"  -v | -q           every event | only what matters\n\n"
+             L"Every analysis has everything on: own AppContainer, copy-on-write files and registry, private\n"
+             L"desktop, simulated internet with TLS, believable hardware and identity, a used-looking profile\n"
+             L"with honeytokens, simulated user, all syscalls traced, memory / buffer / script evidence,\n"
+             L"YARA (rules\\*.yar), detection rules, report.html / .json / STIX / MISP. Nothing leaves the machine.\n");
 }
 
 bool ParseArgs(int argc, wchar_t** argv, Options& o)
@@ -98,66 +77,42 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         auto next = [&]() -> const wchar_t* { return i + 1 < argc ? argv[++i] : nullptr; };
-        auto clear = [&](uint32_t f) { o.session.configFlags &= ~f; };
         if (!o.program.empty()) {
             o.args.push_back(a);
-        } else if (a == L"-o" || a == L"--out") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            o.session.jsonlPath = v;
         } else if (a == L"--timeout") {
             const wchar_t* v = next();
             if (!v) return false;
             o.timeoutSec = wcstoul(v, nullptr, 10);
-        } else if (a == L"--sleep-cap") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            o.session.sleepCapMs = wcstoul(v, nullptr, 10);
-        } else if (a == L"--rules") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            o.session.rulesPath = FullPath(v);
-        } else if (a == L"--yara") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            o.yaraRules = FullPath(v);
-        } else if (a == L"--yara-exe") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            o.yaraExe = FullPath(v);
-        } else if (a == L"--trace-limit") {
-            const wchar_t* v = next();
-            if (!v) return false;
-            o.session.traceLimit = wcstoul(v, nullptr, 10);
+        } else if (a == L"-v" || a == L"--verbose") {
+            o.session.console = ConsoleMode::Verbose;
+        } else if (a == L"-q" || a == L"--quiet") {
+            o.session.console = ConsoleMode::Quiet;
+        } else if (a == L"--clean") {
+            o.clean = true;
+        // ---- internal (batch mode, the API and the test suite; not shown in the help)
         } else if (a == L"--session-dir") {
             const wchar_t* v = next();
             if (!v) return false;
             o.session.sessionDir = v;
-        } else if (a == L"--no-children") clear(WB_CFG_FOLLOW_CHILDREN);
-        else if (a == L"--no-stack") clear(WB_CFG_STACKWALK);
-        else if (a == L"--no-trace-all") clear(WB_CFG_TRACE_ALL);
-        else if (a == L"--no-syscall-monitor") clear(WB_CFG_SYSCALL_MONITOR);
-        else if (a == L"--no-dumps") clear(WB_CFG_DUMPS);
-        else if (a == L"--no-amsi") clear(WB_CFG_AMSI);
-        else if (a == L"--no-timewarp") clear(WB_CFG_TIMEWARP);
-        else if (a == L"--no-ui") clear(WB_CFG_UI);
-        else if (a == L"--no-rpc") clear(WB_CFG_RPC);
-        else if (a == L"--no-real-listings") clear(WB_CFG_REAL_LISTINGS);
-        else if (a == L"--real-listings") { o.session.realListings = true; clear(WB_CFG_CLEAN_VIEW); }
-        else if (a == L"--plain-console") o.plainConsole = true;
-        else if (a == L"--resolve-all") clear(WB_CFG_DNS_NX_RANDOM);
-        else if (a == L"--log-reads") o.session.configFlags |= WB_CFG_LOG_READS;
-        else if (a == L"-v" || a == L"--verbose") o.session.console = ConsoleMode::Verbose;
-        else if (a == L"-q" || a == L"--quiet") o.session.console = ConsoleMode::Quiet;
-        else if (a == L"--same-console") o.sameConsole = true;
-        else if (a == L"--copy") o.copyMode = 1;
-        else if (a == L"--in-place") o.copyMode = -1;
-        else if (a == L"--clean") o.clean = true;
-        else if (a == L"--inject-thread") o.injectThread = true;
-        else if (a == L"-h" || a == L"--help" || (a.size() > 1 && a[0] == L'-'))
+        } else if (a == L"--same-console") {
+            o.sameConsole = true;
+        } else if (a == L"--plain-console") {
+            o.plainConsole = true;
+        } else if (a == L"--sleep-cap") {
+            const wchar_t* v = next();
+            if (!v) return false;
+            o.session.sleepCapMs = wcstoul(v, nullptr, 10);
+        } else if (a == L"--hw-profile") {
+            const wchar_t* v = next();
+            if (!v) return false;
+            unsigned c = 0, ram = 0, disk = 0, up = 0;
+            if (swscanf_s(v, L"%u,%u,%u,%u", &c, &ram, &disk, &up) != 4) return false;
+            o.session.hwCores = c, o.session.hwRamMB = ram * 1024, o.session.hwDiskGB = disk, o.session.hwUptimeSec = up * 3600;
+        } else if (a == L"-h" || a == L"--help" || (a.size() > 1 && a[0] == L'-')) {
             return false;
-        else
+        } else {
             o.program = a;
+        }
     }
     return o.clean || !o.program.empty();
 }
@@ -276,6 +231,25 @@ bool BuildPipeSecurity(SECURITY_ATTRIBUTES& sa, PSID container)
 }
 
 // RVA of the sensor's WbStartRemote export (fallback injection), without running its DllMain.
+// Windows-subsystem (GUI) program? Console programs get a console (or a relay window).
+bool IsGuiProgram(const std::wstring& path)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    BYTE h[0x400];
+    DWORD n = 0;
+    const BOOL ok = ReadFile(f, h, sizeof(h), &n, nullptr);
+    CloseHandle(f);
+    if (!ok || n < 0x40 || h[0] != 'M' || h[1] != 'Z')
+        return false;
+    const DWORD lfanew = *(DWORD*)(h + 0x3C);
+    // Subsystem: OptionalHeader + 68 in both PE32 and PE32+ (NT signature 4 + file header 20)
+    if (lfanew + 24 + 70 > n)
+        return false;
+    return *(WORD*)(h + lfanew + 24 + 68) == IMAGE_SUBSYSTEM_WINDOWS_GUI;
+}
+
 DWORD SensorStartRva(const std::wstring& dll)
 {
     HMODULE m = LoadLibraryExW(dll.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
@@ -343,44 +317,6 @@ std::string RunAndCapture(const std::wstring& cmdline, DWORD timeoutMs)
 }
 
 // YARA over the collected evidence and the dropped files. Each match becomes a high indicator.
-void RunYara(Session& session, const Options& o)
-{
-    std::wstring exe = o.yaraExe;
-    if (exe.empty()) {
-        wchar_t found[MAX_PATH];
-        if (SearchPathW(nullptr, L"yara64.exe", nullptr, MAX_PATH, found, nullptr) ||
-            SearchPathW(nullptr, L"yara.exe", nullptr, MAX_PATH, found, nullptr))
-            exe = found;
-    }
-    if (exe.empty()) {
-        session.Note(L"YARA: yara64.exe not found (put it on PATH or pass --yara-exe) - scan skipped");
-        return;
-    }
-    const std::wstring& dir = o.session.sessionDir;
-    int matches = 0;
-    for (const wchar_t* sub : {L"\\evidence", L"\\fs"}) {
-        const std::string out = RunAndCapture(Quote(exe) + L" -r -w " + Quote(o.yaraRules) + L" " + Quote(dir + sub), 120000);
-        size_t start = 0;
-        for (size_t i = 0; i <= out.size(); ++i) {
-            if (i < out.size() && out[i] != '\n')
-                continue;
-            std::string line = out.substr(start, i - start);
-            start = i + 1;
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
-                line.pop_back();
-            const size_t sp = line.find(' ');
-            if (sp == std::string::npos || line.rfind("error", 0) == 0 || line.rfind("warning", 0) == 0)
-                continue;
-            std::wstring rule = WideFromUtf8(line.substr(0, sp)), file = WideFromUtf8(line.substr(sp + 1));
-            if (StartsWithI(file, dir + L"\\"))
-                file = file.substr(dir.size() + 1);
-            session.ExternalIndicator(L"YARA.Match", L"rule " + rule + L" matched " + file, nullptr, 3);
-            ++matches;
-        }
-    }
-    session.Note(L"YARA: " + std::to_wstring(matches) + L" match(es) with " + o.yaraRules);
-}
-
 // ---- --clean ---------------------------------------------------------------------------
 
 std::wstring IniValue(const std::string& ini, const char* key)
@@ -426,8 +362,71 @@ int CleanSessions()
 
 }  // namespace
 
+static LivedIn g_livedIn;  // planted profile (decoys, honeytokens)
+static YaraLite g_yara;    // built-in YARA rules (rules\*.yar, --yara)
+
 int wmain(int argc, wchar_t** argv)
 {
+    if (argc > 1 && wcscmp(argv[1], L"--console-relay") == 0)
+        return RunConsoleRelay(argc, argv);
+    if (argc == 4 && wcscmp(argv[1], L"--diff") == 0)
+        return RunDiff(FullPath(argv[2]), FullPath(argv[3]));
+    // --serve [port] [--out dir]: local HTTP/JSON API; every other option goes to each analysis
+    for (int i = 1; i < argc; ++i)
+        if (wcscmp(argv[i], L"--serve") == 0) {
+            int port = 8770;
+            std::wstring out;
+            std::vector<std::wstring> pass;
+            for (int k = 1; k < argc; ++k) {
+                const std::wstring a = argv[k];
+                if (k == i)
+                    continue;
+                if (k == i + 1 && iswdigit(a[0])) {
+                    port = _wtoi(a.c_str());
+                    continue;
+                }
+                if (a == L"--out" && k + 1 < argc) {
+                    out = FullPath(argv[++k]);
+                    continue;
+                }
+                pass.push_back(a);
+            }
+            if (out.empty()) {
+                wchar_t local[MAX_PATH] = L"";
+                GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+                out = std::wstring(local) + L"\\WinBox\\api";
+            }
+            return RunServer(port, out, pass, ExeDir() + L"\\winbox.exe");
+        }
+    // --batch <folder | list.txt> [--jobs N] [--out dir]: every other option goes to each sample's run
+    for (int i = 1; i < argc; ++i)
+        if (wcscmp(argv[i], L"--batch") == 0 && i + 1 < argc) {
+            std::wstring input = FullPath(argv[i + 1]), out;
+            SYSTEM_INFO si;
+            GetSystemInfo(&si);
+            int jobs = (int)std::max<DWORD>(1, std::min<DWORD>(4, si.dwNumberOfProcessors / 2));
+            std::vector<std::wstring> pass;
+            for (int k = 1; k < argc; ++k) {
+                const std::wstring a = argv[k];
+                if (k == i || k == i + 1)
+                    continue;
+                if ((a == L"--jobs" || a == L"--out") && k + 1 < argc) {
+                    if (a == L"--jobs")
+                        jobs = _wtoi(argv[k + 1]);
+                    else
+                        out = FullPath(argv[k + 1]);
+                    ++k;
+                    continue;
+                }
+                pass.push_back(a);
+            }
+            if (out.empty()) {
+                wchar_t local[MAX_PATH] = L"";
+                GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+                out = std::wstring(local) + L"\\WinBox\\batch";
+            }
+            return RunBatch(input, jobs, out, pass, ExeDir() + L"\\winbox.exe");
+        }
     Options o;
     if (!ParseArgs(argc, argv, o)) {
         Usage();
@@ -444,6 +443,16 @@ int wmain(int argc, wchar_t** argv)
         fwprintf(stderr, L"winbox: sensor not found: %ls\n", dll.c_str());
         return 1;
     }
+    const std::wstring dll32 = exeDir + L"\\winbox_hook32.dll";
+    o.session.sensorPath = dll;
+    BCryptGenRandom(nullptr, (PUCHAR)&o.session.idSeed, sizeof(o.session.idSeed), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    o.session.idSeed |= 1;
+    if (!o.session.hwUptimeSec) {  // a machine booted 2-9 hours ago (one value for the whole session)
+        BYTE rnd[2];
+        BCryptGenRandom(nullptr, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        o.session.hwUptimeSec = 2 * 3600 + (*(USHORT*)rnd % (7 * 3600));
+    }
+    o.session.sensorStartRva = SensorStartRva(dll);
     if (o.session.rulesPath.empty()) {
         const std::wstring def = exeDir + L"\\rules\\default.rules";
         if (GetFileAttributesW(def.c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -513,6 +522,8 @@ int wmain(int argc, wchar_t** argv)
     // Access for this container only; every grant is revoked again at the end.
     AccessGrants grants(acSid);
     grants.Read(dll);
+    if (GetFileAttributesW(dll32.c_str()) != INVALID_FILE_ATTRIBUTES)
+        grants.Read(dll32);
     grants.Read(fakenet);
     grants.Read(payload);
     grants.Write(sdir + L"\\fs");
@@ -535,7 +546,7 @@ int wmain(int argc, wchar_t** argv)
         ~WorkDirCleanup() { DeleteTree(dir); }
     } workDirCleanup{workDir};
 
-    const bool copy = o.copyMode > 0 || (o.copyMode == 0 && !IsInstalledLocation(original));
+    const bool copy = !IsInstalledLocation(original);
     std::wstring program = original;
     if (copy) {
         program = workDir + L"\\" + BaseName(original);
@@ -548,6 +559,22 @@ int wmain(int argc, wchar_t** argv)
         grants.Read(program);
     }
 
+    // documents, scripts and shortcuts run in the program that opens them (wscript, mshta, Word ...)
+    {
+        HostPlan plan;
+        std::wstring herr;
+        if (!HostFor(program, L"", &plan, &herr)) {
+            fwprintf(stderr, L"winbox: %ls\n", herr.c_str());
+            return 1;
+        }
+        if (!plan.host.empty()) {
+            std::vector<std::wstring> args = plan.args;
+            args.insert(args.end(), o.args.begin(), o.args.end());
+            o.args = args;
+            program = plan.host;
+        }
+    }
+
     // clean view: the working folder, the program's own folder (in place) and the container's
     // profile folder are shown as they are
     {
@@ -558,6 +585,18 @@ int wmain(int argc, wchar_t** argv)
             CoTaskMemFree(acPath);
         }
         WbViewInit(&o.session.view, workDir.c_str(), copy ? L"" : DirName(program).c_str(), acFolder.c_str(), exeDir.c_str());
+        // a used-looking profile with honeytokens (clean view only: otherwise the real profile shows)
+        if (o.session.configFlags & WB_CFG_CLEAN_VIEW) {
+            wchar_t profile[MAX_PATH] = L"";
+            GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+            wchar_t* acLocal = nullptr;
+            std::wstring acLocalDir;
+            if (!acSidText.empty() && SUCCEEDED(GetAppContainerFolderPath(acSidText.c_str(), &acLocal)) && acLocal) {
+                acLocalDir = acLocal;
+                CoTaskMemFree(acLocal);
+            }
+            g_livedIn.Plant(sdir + L"\\fs", profile, acLocalDir);
+        }
     }
     {
         const std::string ini = "[session]\r\nregistry=" + Utf8(regRel) + "\r\nworkdir=" + Utf8(workDir) + "\r\ncontainer=" +
@@ -577,6 +616,22 @@ int wmain(int argc, wchar_t** argv)
         fwprintf(stderr, L"winbox: %ls\n", err.c_str());
         return 1;
     }
+    session.SetLivedIn(&g_livedIn);
+    {
+        std::wstring log;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((exeDir + L"\\rules\\*.yar").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do
+                g_yara.Load(exeDir + L"\\rules\\" + fd.cFileName, &log);
+            while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (g_yara.Rules())
+            session.SetYara(&g_yara);
+        if (g_yara.Skipped())
+            session.Note(L"YARA: " + std::to_wstring(g_yara.Skipped()) + L" rule(s) use syntax the built-in engine does not support:\n" + log);
+    }
 
     // ---- job object: contains the whole tree, kills it when we exit, keeps it off the desktop
     // settings and the user's clipboard, and suppresses crash dialogs.
@@ -590,10 +645,32 @@ int wmain(int argc, wchar_t** argv)
         JOBOBJECT_BASIC_UI_RESTRICTIONS ui{};
         ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS | JOB_OBJECT_UILIMIT_EXITWINDOWS |
                                  JOB_OBJECT_UILIMIT_GLOBALATOMS | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS |
-                                 JOB_OBJECT_UILIMIT_READCLIPBOARD;
+                                 JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
         SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof(ui));
     }
     session.SetJob(job);
+    // crashes inside the job: JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS through a completion port
+    {
+        HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT acp{(PVOID)1, port};
+        if (port && SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &acp, sizeof(acp)))
+            std::thread([port, &session] {
+                DWORD msg = 0;
+                ULONG_PTR key = 0;
+                LPOVERLAPPED ov = nullptr;
+                while (GetQueuedCompletionStatus(port, &msg, &key, &ov, INFINITE)) {
+                    if (msg != JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS)
+                        continue;
+                    const DWORD pid = (DWORD)(ULONG_PTR)ov;
+                    DWORD code = 0;
+                    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                        GetExitCodeProcess(h, &code);
+                        CloseHandle(h);
+                    }
+                    session.OnCrash(pid, code);
+                }
+            }).detach();
+    }
 
     // ---- process attributes: the AppContainer, no capabilities (so no network of its own:
     // everything it sends goes to winbox_fakenet in the same container)
@@ -603,12 +680,32 @@ int wmain(int argc, wchar_t** argv)
     si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
     {
         SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        // AppContainer, mitigations, LPAC policy (+ pseudoconsole, added later)
+        InitializeProcThreadAttributeList(nullptr, 4, 0, &size);
         attrBuf.resize(size);
         si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
-        InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
+        InitializeProcThreadAttributeList(si.lpAttributeList, 4, 0, &size);
         caps.AppContainerSid = acSid;
         UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps), nullptr, nullptr);
+        // mitigations: no images from network shares, no legacy extension points (AppInit DLLs,
+        // global window-hook DLLs, legacy IMEs) loaded into the sandboxed processes
+        static DWORD64 mitigations = PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON |
+                                     PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON;
+        UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigations, sizeof(mitigations),
+                                  nullptr, nullptr);
+    }
+
+    // ---- the sandbox desktop (the fake internet and the whole tree live there)
+    PrivateDesktop desktop;
+    std::wstring desktopInfo = L"shared with you (--desktop shared)";
+    {
+        std::wstring derr;
+        if (desktop.Create(acSid, &derr)) {
+            si.StartupInfo.lpDesktop = const_cast<wchar_t*>(desktop.Path().c_str());
+            desktopInfo = L"private - it cannot see or type into yours; Ctrl+Alt+B switches between them";
+        } else {
+            session.Note(L"warning: no private desktop (" + derr + L") - the program shares your desktop");
+        }
     }
 
     // ---- the fake internet, inside the same container, started before the sample
@@ -634,8 +731,30 @@ int wmain(int argc, wchar_t** argv)
     for (const auto& a : o.args)
         cmd += L" " + Quote(a);
     DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-    if (!o.sameConsole)
+    // A console program on the private desktop would get its console window there: give it a
+    // pseudoconsole instead, shown by a relay window on the user's desktop.
+    const bool guiProgram = IsGuiProgram(program);
+    ConsoleRelay relay;
+    bool relayed = false;
+    if (!o.sameConsole && !guiProgram && !si.StartupInfo.lpDesktop) {
         flags |= CREATE_NEW_CONSOLE;
+    } else if (!o.sameConsole && !guiProgram) {
+        std::wstring rerr;
+        if (relay.Start(ExeDir() + L"\\winbox.exe", L"[WinBox sandbox] " + BaseName(original), &rerr) &&
+            UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, relay.Handle(),
+                                      sizeof(HPCON), nullptr, nullptr)) {
+            relayed = true;
+            // without this, a controller whose own output is redirected hands those handles to the
+            // program instead of the pseudoconsole
+            si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = nullptr;
+        } else {
+            session.Note(L"warning: console relay unavailable (" + rerr + L") - the console opens on the sandbox desktop");
+            flags |= CREATE_NEW_CONSOLE;
+        }
+    } else if (!o.sameConsole) {
+        flags |= CREATE_NEW_CONSOLE;  // GUI program: no console is created anyway
+    }
     // Make it obvious which window is the sandbox.
     std::wstring title = L"[WinBox sandbox] " + BaseName(original);
     wchar_t oldTitle[512] = L"";
@@ -654,23 +773,35 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
     AssignProcessToJobObject(job, pi.hProcess);
-    if (!WbIsX64Process(pi.hProcess)) {
-        fwprintf(stderr, L"winbox: %ls is not an x64 program; this build instruments x64 only\n", program.c_str());
+    const int bits = WbProcessBits(pi.hProcess);
+    wchar_t sensor[MAX_PATH];
+    if (!bits || !WbSensorFor(pi.hProcess, dll.c_str(), sensor, _countof(sensor)) ||
+        GetFileAttributesW(sensor) == INVALID_FILE_ATTRIBUTES) {
+        fwprintf(stderr, bits ? L"winbox: %ls is a 32-bit program and winbox_hook32.dll is missing (build.cmd builds it)\n"
+                              : L"winbox: %ls is neither an x64 nor an x86 program\n",
+                 program.c_str());
         TerminateJobObject(job, 1);
         return 1;
     }
 
-    session.PrintBanner(original, sampleSha, cmd, copy, containerName.substr(0, 8) + L"\u2026");
+    session.PrintBanner(original, sampleSha, cmd, copy, containerName.substr(0, 8) + L"\u2026", bits, desktopInfo);
     const wchar_t* method = L"?";
-    DWORD injErr = o.injectThread
-                       ? (method = L"thread", WbInjectViaThread(pi.hProcess, dll.c_str(), o.session.pipeName.c_str(), SensorStartRva(dll), 15000))
-                       : WbInjectSensor(pi.hProcess, dll.c_str(), o.session.pipeName.c_str(), SensorStartRva(dll), 15000, &method);
+    const DWORD startRva = bits == 64 ? o.session.sensorStartRva : 0;
+    DWORD injErr = WbInjectSensor(pi.hProcess, sensor, o.session.pipeName.c_str(), startRva, 15000, &method);
     if (injErr != ERROR_SUCCESS) {
         fwprintf(stderr, L"winbox: sensor injection failed (%ls)\n", Win32Error(injErr).c_str());
         TerminateJobObject(job, 1);
         return 1;
     }
     ResumeThread(pi.hThread);
+    if (si.StartupInfo.lpDesktop) {
+        for (int i = 0; i < 20 && !desktop.HotkeyReady(); ++i)
+            Sleep(10);
+        if (!desktop.HotkeyReady())
+            session.Note(L"Ctrl+Alt+B is taken by another program: the sandbox desktop is not shown (it closes when the program ends)");
+        else if (guiProgram)
+            desktop.Show(true);  // a GUI program: show it (Ctrl+Alt+B returns to your desktop)
+    }
     for (int i = 0; i < 200 && !session.SensorSeen(pi.dwProcessId); ++i) {
         if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0)
             break;
@@ -712,6 +843,9 @@ int wmain(int argc, wchar_t** argv)
     for (int i = 0; i < 40 && session.ConnectedSensors() > 0; ++i)
         Sleep(50);
 
+    desktop.Close();  // back to the user's desktop
+    if (relayed)
+        relay.Finish();
     DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     session.Note(L"root process exited with code " + std::to_wstring(exitCode));
@@ -728,8 +862,6 @@ int wmain(int argc, wchar_t** argv)
     }
 
     session.CollectDroppedFiles();
-    if (!o.yaraRules.empty())
-        RunYara(session, o);
     session.Finish(original, sampleSha, exitCode, killed);
     session.Close();
 

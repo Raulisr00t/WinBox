@@ -1,4 +1,4 @@
-﻿// console.cpp - how WinBox looks in the terminal.
+// console.cpp - how WinBox looks in the terminal.
 //
 //   â•­â”€ WinBox sandbox â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â•®   banner: what runs where
 //   â€¼ 12:01:31  4321  FILE  write file      ~\AppData\...\stage2.exe  144 KB  PE file written  sandboxed
@@ -296,7 +296,8 @@ std::wstring Session::Short(const std::wstring& s) const
 // ---------------------------------------------------------------- banner
 
 void Session::PrintBanner(const std::wstring& sample, const std::wstring& sha, const std::wstring& cmd, bool copy,
-                          const std::wstring& container)
+                          const std::wstring& container, int bits,
+                          const std::wstring& desktopInfo)
 {
     std::lock_guard<std::mutex> lock(mu_);
     const int width = std::min(ConsoleWidth(out_), 110);
@@ -306,11 +307,13 @@ void Session::PrintBanner(const std::wstring& sample, const std::wstring& sha, c
         WriteSegments({{L"\u2502 ", frame}, {Pad(key, 10), kDim}, {Fit(value, (size_t)width - 14), color}});
     };
     WriteSegments({{L"\u256D\u2500 ", frame}, {L"WinBox sandbox", kBold}, {L" " + h.substr(0, width - 19), frame}});
-    row(L"program", Short(sample), kWhite);
+    row(L"program", Short(sample) + (bits == 32 ? L"   (32-bit, WoW64)" : L"   (64-bit)"), kWhite);
     row(L"sha256", sha);
     row(L"runs as", Short(cmd) + (copy ? L"   (copy in a neutral folder)" : L"   (in place)"));
     row(L"session", opts_.sessionDir);
     row(L"isolation", L"AppContainer " + container + L" \u00B7 copy-on-write files & registry \u00B7 clean machine view");
+    if (!desktopInfo.empty())
+        row(L"desktop", desktopInfo);
     row(L"network", L"simulated - nothing leaves this computer");
     std::wstring sensors = L"syscalls";
     if (opts_.configFlags & WB_CFG_TRACE_ALL) sensors += L" (all)";
@@ -320,6 +323,10 @@ void Session::PrintBanner(const std::wstring& sample, const std::wstring& sha, c
     if (opts_.configFlags & WB_CFG_DUMPS) sensors += L" \u00B7 memory dumps";
     if (opts_.sleepCapMs) sensors += L" \u00B7 sleeps capped at " + std::to_wstring(opts_.sleepCapMs) + L" ms";
     row(L"watching", sensors);
+    if (opts_.configFlags & WB_CFG_HW_PROFILE)
+        row(L"machine", L"shown with at least " + std::to_wstring(opts_.hwCores) + L" cores, " + std::to_wstring(opts_.hwRamMB / 1024) +
+                            L" GB RAM, " + std::to_wstring(opts_.hwDiskGB) + L" GB disk, up " + std::to_wstring(opts_.hwUptimeSec / 3600) +
+                            L" h; VM traces hidden");
     WriteSegments({{L"\u2570" + h + L"\u256F", frame}});
 }
 
@@ -588,11 +595,11 @@ void Session::PrintSummary(int score, const std::wstring& verdict)
     // ---- evidence
     const std::vector<EvidenceItem> ev = evidence_.All();
     if (!ev.empty()) {
-        size_t mem = 0, scr = 0, fil = 0;
+        size_t mem = 0, scr = 0, fil = 0, buf = 0;
         for (const auto& it : ev)
-            (it.kind == L"memory" ? mem : it.kind == L"script" ? scr : fil)++;
-        heading(L"Evidence: " + std::to_wstring(mem) + L" memory dumps \u00B7 " + std::to_wstring(scr) + L" scripts \u00B7 " +
-                std::to_wstring(fil) + L" files");
+            (it.kind == L"memory" ? mem : it.kind == L"script" ? scr : it.kind == L"buffer" ? buf : fil)++;
+        heading(L"Evidence: " + std::to_wstring(mem) + L" memory dumps \u00B7 " + std::to_wstring(buf) + L" decrypted buffers \u00B7 " +
+                std::to_wstring(scr) + L" scripts \u00B7 " + std::to_wstring(fil) + L" files");
         size_t shown = 0;
         for (const auto& it : ev) {
             if (it.kind == L"file" && !it.pe)

@@ -1,4 +1,4 @@
-﻿// monitor.cpp - detection of syscalls that bypass the hooks, and of tampering with the sensor.
+// monitor.cpp - detection of syscalls that bypass the hooks, and of tampering with the sensor.
 //
 // Instrumentation callback (ProcessInstrumentationCallback): runs on every kernel -> user
 // return with the resume address.
@@ -22,7 +22,22 @@
 #include "sensor.h"
 #include <wchar.h>
 
+//
+// x86 (WoW64) build: there is no instrumentation callback for 32-bit code. Instead every syscall
+// passes the gate in front of wow64cpu's far jump to 64-bit mode (gate32.asm); a caller outside
+// ntdll / win32u is a direct syscall. The watchdog re-checks that the gate is still in place and
+// that ntdll!Wow64Transition / fs:[0C0h] still lead to it. A program doing its own far jump to
+// 64-bit code ("Heaven's Gate") skips the gate; the controller's exit scan looks for that code.
+#ifdef _WIN64
 extern "C" void WbInstrumentationThunk();
+#else
+extern "C" void WbGate32();
+extern "C" {
+uintptr_t     g_gateLo1 = 0, g_gateHi1 = 0, g_gateLo2 = 0, g_gateHi2 = 0;
+void*         g_gateContinue = nullptr;  // copy of the original far jump
+volatile LONG g_gateTicks = 0;
+}
+#endif
 
 namespace {
 
@@ -90,7 +105,7 @@ Range TextSection(HMODULE m)
     if (!m)
         return r;
     auto* dos = (IMAGE_DOS_HEADER*)m;
-    auto* nt = (IMAGE_NT_HEADERS64*)((BYTE*)m + dos->e_lfanew);
+    auto* nt = (IMAGE_NT_HEADERS*)((BYTE*)m + dos->e_lfanew);
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
         if (memcmp(sec->Name, ".text", 5) == 0) {
@@ -125,16 +140,16 @@ void Describe(WbEv& ev, uintptr_t addr)
         ev.Add(L"private memory 0x%p", (void*)addr);
 }
 
-enum class Kind { Direct, Indirect, FromUnbacked };
+enum class Kind { Direct, Indirect, FromUnbacked, Gate };
 
 void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall)
 {
-    const char* api = kind == Kind::Direct ? "Syscall.Direct" : kind == Kind::Indirect ? "Syscall.Indirect" : "Syscall.FromUnbacked";
+    const char* api = kind == Kind::Direct || kind == Kind::Gate ? "Syscall.Direct" : kind == Kind::Indirect ? "Syscall.Indirect" : "Syscall.FromUnbacked";
     WbEv ev;
     ev.Begin(api, WB_CAT_SYS, 0, (void*)(returnTo ? returnTo : site));
     ev.e.flags |= WB_F_SUSPICIOUS | WB_F_PRECALL;
     WbModInfo mi;
-    const uintptr_t codeAt = kind == Kind::Direct ? site : returnTo;
+    const uintptr_t codeAt = kind == Kind::Direct || kind == Kind::Gate ? site : returnTo;
     const bool backed = WbLookupAddress((void*)codeAt, &mi);
     if (!backed)
         ev.e.flags |= WB_F_UNBACKED;
@@ -145,6 +160,13 @@ void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall)
         if (syscall)
             ev.Add(L" (%hs)", syscall);
         ev.Flag(0, L"direct syscall: ntdll bypassed", "T1106,T1562.001");
+        break;
+    case Kind::Gate:
+        ev.Add(L"64-bit syscall gate entered from ");
+        Describe(ev, site);
+        if (syscall)
+            ev.Add(L" (%hs)", syscall);
+        ev.Flag(0, L"direct syscall (WoW64 gate): ntdll bypassed", "T1106,T1562.001");
         break;
     case Kind::Indirect:
         ev.Add(L"jumped to the syscall instruction of hooked %hs, returning to ", syscall ? syscall : "stub");
@@ -162,7 +184,7 @@ void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall)
     // the capture's own syscalls from re-entering.
     if (!backed) {
         wchar_t file[260];
-        if (WbDumpRegion((const void*)codeAt, kind == Kind::Direct ? "direct syscall site" : "code making syscalls from private memory",
+        if (WbDumpRegion((const void*)codeAt, kind == Kind::Direct || kind == Kind::Gate ? "direct syscall site" : "code making syscalls from private memory",
                          file, _countof(file)))
             ev.Flag(WB_F_EVIDENCE, file);
     }
@@ -171,6 +193,7 @@ void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall)
 
 }  // namespace
 
+#ifdef _WIN64
 // Called from WbInstrumentationThunk on every kernel -> user transition. Keep it cheap.
 extern "C" void WbInstrumentationHandler(uintptr_t resume, uintptr_t* userRsp)
 {
@@ -213,13 +236,28 @@ extern "C" void WbInstrumentationHandler(uintptr_t resume, uintptr_t* userRsp)
     }
     t_inCallback = 0;
 }
+#else
+// Called by WbGate32 when the gate's caller is not ntdll / win32u code.
+extern "C" void WbGateHandler(uintptr_t returnTo, ULONG eax)
+{
+    if (!g_monitorActive || !WbTlsReady() || t_inCallback || WbInTrustedRegion((void*)returnTo))
+        return;
+    WbModInfo mi;
+    if (WbLookupAddress((void*)returnTo, &mi) && mi.system)
+        return;  // Windows' own DLLs (kernelbase's process-creation path) use the gate directly
+    t_inCallback = 1;
+    if (FirstReport(returnTo))
+        Report(Kind::Gate, returnTo, 0, NameForSsn(eax));
+    t_inCallback = 0;
+}
+#endif
 
 void WbSyscallTableInit()
 {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     g_ntdllText = TextSection(ntdll);
     const uintptr_t base = (uintptr_t)ntdll;
-    auto* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
     auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
     auto* names = (DWORD*)(base + exp->AddressOfNames);
     auto* ords = (WORD*)(base + exp->AddressOfNameOrdinals);
@@ -229,13 +267,77 @@ void WbSyscallTableInit()
         if (name[0] != 'N' || name[1] != 't')
             continue;
         const BYTE* stub = (const BYTE*)(base + funcs[ords[i]]);
+#ifdef _WIN64
         if (stub[0] == 0x4C && stub[1] == 0x8B && stub[2] == 0xD1 && stub[3] == 0xB8)
             g_names[g_nameCount++] = {(uintptr_t)stub, *(const DWORD*)(stub + 4), name};
+#else
+        if (stub[0] == 0xB8)
+            g_names[g_nameCount++] = {(uintptr_t)stub, *(const DWORD*)(stub + 1), name};
+#endif
     }
 }
 
 const char* WbSyscallNameForStub(const void* stub) { return NameForStub((uintptr_t)stub); }
 
+#ifndef _WIN64
+// The far jump ntdll!Wow64Transition points at: EA <offset32> 33 00  (jmp 0033:offset).
+static BYTE*  g_gateSite = nullptr;
+static UINT64 g_gatePatch = 0;
+static void** g_wow64Transition = nullptr;
+
+static bool WriteGate()
+{
+    DWORD old;
+    if (!VirtualProtect(g_gateSite, 8, PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    InterlockedExchange64((volatile LONG64*)g_gateSite, (LONG64)g_gatePatch);
+    VirtualProtect(g_gateSite, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), g_gateSite, 8);
+    return true;
+}
+
+static NTSTATUS ArmCallback()
+{
+    if (g_gateSite)  // re-arm: restore the patch
+        return WriteGate() ? 0 : (NTSTATUS)0xC0000022;
+    g_wow64Transition = (void**)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "Wow64Transition");
+    if (!g_wow64Transition || !*g_wow64Transition)
+        return (NTSTATUS)0xC0000034;
+    BYTE* site = (BYTE*)*g_wow64Transition;
+    BYTE orig[8];
+    if (!WbSafeCopy(orig, site, 8) || orig[0] != 0xEA || orig[5] != 0x33 || orig[6] != 0x00 || ((uintptr_t)site & 7))
+        return (NTSTATUS)0xC00000BB;  // unknown gate shape: not supported
+    BYTE* copy = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!copy)
+        return (NTSTATUS)0xC0000017;
+    memcpy(copy, orig, 7);  // jmp far 0033:offset - absolute, runs from anywhere
+    DWORD old;
+    VirtualProtect(copy, 4096, PAGE_EXECUTE_READ, &old);
+    WbOwnRegion(copy);
+    g_gateContinue = copy;
+    g_ntdllText = TextSection(GetModuleHandleW(L"ntdll.dll"));
+    g_gateLo1 = g_ntdllText.start;
+    g_gateHi1 = g_ntdllText.end;
+    g_gateLo2 = g_win32uText.start;
+    g_gateHi2 = g_win32uText.end;
+    BYTE patch[8];
+    memcpy(patch, orig, 8);
+    patch[0] = 0xE9;
+    *(INT32*)(patch + 1) = (INT32)((intptr_t)&WbGate32 - ((intptr_t)site + 5));
+    memcpy(&g_gatePatch, patch, 8);
+    g_gateSite = site;
+    WbOwnRegion(site);  // a patch site, not an allocation: the exit scan excludes these 8 bytes
+    return WriteGate() ? 0 : (NTSTATUS)0xC0000022;
+}
+
+// Still armed? The patch, and both ways 32-bit code finds the gate.
+static bool GateIntact()
+{
+    UINT64 now = 0;
+    return WbSafeCopy(&now, g_gateSite, 8) && now == g_gatePatch && *g_wow64Transition == g_gateSite &&
+           (BYTE*)__readfsdword(0xC0) == g_gateSite;
+}
+#else
 static NTSTATUS ArmCallback()
 {
     typedef NTSTATUS(NTAPI * SetInfo_t)(HANDLE, ULONG, PVOID, ULONG);
@@ -249,6 +351,7 @@ static NTSTATUS ArmCallback()
     return setInfo ? setInfo(GetCurrentProcess(), 40 /*ProcessInstrumentationCallback*/, &info, sizeof(info))
                    : (NTSTATUS)0xC0000002;
 }
+#endif
 
 static void OnTampered(const char* name)
 {
@@ -286,12 +389,29 @@ static DWORD WINAPI Watchdog(LPVOID)
         if (g_monitorActive) {
             // The return from our own Sleep passes through the callback. No tick at all means
             // the process's instrumentation callback is no longer ours.
-            if (g_icTicks == before && !reportedBlind) {
+#ifdef _WIN64
+            const bool blind = g_icTicks == before;
+#else
+            (void)before;
+            const bool blind = !GateIntact();
+            if (blind && *g_wow64Transition != g_gateSite) {  // pointed elsewhere: back to the gated jump
+                DWORD old;
+                if (VirtualProtect(g_wow64Transition, sizeof(void*), PAGE_READWRITE, &old)) {
+                    *g_wow64Transition = g_gateSite;
+                    VirtualProtect(g_wow64Transition, sizeof(void*), old, &old);
+                }
+            }
+#endif
+            if (blind && !reportedBlind) {
                 reportedBlind = true;
                 WbEv ev;
                 ev.Begin("Monitor.CallbackRemoved", WB_CAT_SYS, 0, nullptr);
                 ev.e.flags |= WB_F_PRECALL;
+#ifdef _WIN64
                 ev.Add(L"the instrumentation callback was removed or replaced (direct NtSetInformationProcess?) - re-armed");
+#else
+                ev.Add(L"the WoW64 syscall gate was restored or redirected (Wow64Transition / fs:[0xC0] patched) - re-armed");
+#endif
                 ev.Flag(WB_F_SUSPICIOUS, L"anti-monitoring", "T1562.001");
                 ev.Send();
             }
@@ -331,6 +451,11 @@ void WbSyscallMonitorInit()
 
 void WbSyscallMonitorOnModule(const wchar_t* baseName, HMODULE module)
 {
-    if (_wcsicmp(baseName, L"win32u.dll") == 0)
+    if (_wcsicmp(baseName, L"win32u.dll") == 0) {
         g_win32uText = TextSection(module);
+#ifndef _WIN64
+        g_gateLo2 = g_win32uText.start;
+        g_gateHi2 = g_win32uText.end;
+#endif
+    }
 }

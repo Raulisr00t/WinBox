@@ -1,4 +1,4 @@
-﻿// dllmain.cpp - sensor bootstrap: find the boot block, connect to the controller, map modules,
+// dllmain.cpp - sensor bootstrap: find the boot block, connect to the controller, map modules,
 // install hooks.
 //
 // Two ways in (see common/wb_inject.h):
@@ -22,7 +22,15 @@ static PVOID g_dllCookie = nullptr;
 static volatile LONG g_started = 0;
 
 // Import-table injection binds to this export by ordinal; it is never called.
-extern "C" __declspec(dllexport) void WINAPI WbImportAnchor() {}
+#ifdef _WIN64
+#define WB_EXPORT __declspec(dllexport)
+#else
+// x86: export undecorated names (stdcall would export _Name@N), the anchor as ordinal 1
+#define WB_EXPORT
+#pragma comment(linker, "/EXPORT:WbImportAnchor=_WbImportAnchor@0,@1")
+#pragma comment(linker, "/EXPORT:WbStartRemote=_WbStartRemote@4,@2")
+#endif
+extern "C" WB_EXPORT void WINAPI WbImportAnchor() {}
 #pragma comment(linker, "/EXPORT:WbImportAnchor,@1")
 
 static VOID CALLBACK OnDllNotification(ULONG reason, const WB_LDR_DLL_NOTIFICATION_DATA* data, PVOID)
@@ -100,8 +108,23 @@ static BOOL Start(const WbBoot& boot, const wchar_t* method)
     WbModulesInit();
     WbHandlesInit();
     WbIsolationInit();
-    if (HMODULE kb = GetModuleHandleW(L"kernelbase.dll"))
+    if (HMODULE kb = GetModuleHandleW(L"kernelbase.dll")) {
         g_createProcessInternalW = (uintptr_t)GetProcAddress(kb, "CreateProcessInternalW");
+        // x86 has no unwind data to find the function's end: the next exported function bounds it
+        const uintptr_t base = (uintptr_t)kb;
+        const IMAGE_DATA_DIRECTORY& ed = WbNt(base)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (g_createProcessInternalW && ed.VirtualAddress) {
+            auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + ed.VirtualAddress);
+            auto* funcs = (DWORD*)(base + exp->AddressOfFunctions);
+            uintptr_t end = g_createProcessInternalW + 0x10000;
+            for (DWORD i = 0; i < exp->NumberOfFunctions; ++i) {
+                const uintptr_t f = base + funcs[i];
+                if (f > g_createProcessInternalW && f < end && (funcs[i] < ed.VirtualAddress || funcs[i] >= ed.VirtualAddress + ed.Size))
+                    end = f;  // (forwarders point into the export directory: not code)
+            }
+            g_createProcessInternalEnd = end;
+        }
+    }
 
     auto reg = (WB_LdrRegisterDllNotification_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
     if (reg)
@@ -127,7 +150,7 @@ static BOOL Start(const WbBoot& boot, const wchar_t* method)
 }
 
 // Fallback path: called in a remote thread after LoadLibraryW.
-extern "C" __declspec(dllexport) DWORD WINAPI WbStartRemote(LPVOID param)
+extern "C" WB_EXPORT DWORD WINAPI WbStartRemote(LPVOID param)
 {
     WbBoot boot{};
     if (!WbSafeRead((const WbBoot*)param, boot) || boot.magic != WB_BOOT_MAGIC)
@@ -142,7 +165,7 @@ static bool FindBoot(WbBoot* out)
     const uintptr_t exe = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock->Reserved3[1];  // ImageBaseAddress
     if (!exe)
         return false;
-    auto* nt = (IMAGE_NT_HEADERS64*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
+    auto* nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
     IMAGE_DATA_DIRECTORY* dirs = nt->OptionalHeader.DataDirectory;
     const DWORD rva = dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
     if (!rva)
@@ -176,7 +199,7 @@ static void InitSelf(HMODULE module)
 {
     g_self = module;
     GetModuleFileNameW(module, g_selfPath, MAX_PATH);
-    auto* nt = (IMAGE_NT_HEADERS64*)((BYTE*)module + ((IMAGE_DOS_HEADER*)module)->e_lfanew);
+    auto* nt = (IMAGE_NT_HEADERS*)((BYTE*)module + ((IMAGE_DOS_HEADER*)module)->e_lfanew);
     g_selfEnd = (uintptr_t)module + nt->OptionalHeader.SizeOfImage;
 }
 

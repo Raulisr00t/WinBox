@@ -14,6 +14,12 @@ void WbExtrasInit()
     WbTimeInit();
     WbRpcInit();
     WbUiInit();
+    WbIdInit();
+    WbHwInit();
+    WbCryptInit();
+    WbTlsInit();
+    WbEvasionInit();
+    WbUserInit();
     WbOwnRegionsPublish();
 }
 
@@ -24,6 +30,10 @@ void WbOnModuleLoaded(HMODULE module, const wchar_t* baseName)
     WbTimeOnModule(module, baseName);
     WbRpcOnModule(module, baseName);
     WbUiOnModule(module, baseName);
+    WbHwOnModule(module, baseName);
+    WbCryptOnModule(module, baseName);
+    WbTlsOnModule(module, baseName);
+    WbUserOnModule(module, baseName);
     WbSyscallMonitorOnModule(baseName, module);
     WbOwnRegionsPublish();
 }

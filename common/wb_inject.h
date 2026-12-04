@@ -1,4 +1,4 @@
-﻿// wb_inject.h - sensor injection into a new (suspended, not yet initialised) process.
+// wb_inject.h - sensor injection into a new (suspended, not yet initialised) process.
 // Shared by the controller (root process) and the sensor (child processes).
 //
 // Primary method: import-table injection (the technique of Detours' DetourUpdateProcessWithDll).
@@ -79,24 +79,61 @@ inline ULONG_PTR AllocAfterImage(HANDLE p, ULONG_PTR base, ULONG_PTR imageSize, 
 
 }  // namespace wbinject
 
-// Import-table injection. Returns ERROR_SUCCESS or a Win32 error; the process must not have
-// run yet (PEB->Ldr still null).
-inline DWORD WbInjectViaImports(HANDLE hProcess, const wchar_t* dllPath, const wchar_t* pipe)
+// Where the loader of a not-yet-started process keeps its state: PEB address (64- or 32-bit
+// PEB) and whether the process is a 32-bit (WoW64) one.
+struct WbTargetPeb {
+    ULONG_PTR peb = 0;
+    bool      wow64 = false;
+};
+
+// Machine of a process: 64 (x64 native), 32 (x86 under WoW64), 0 (anything else: ARM64, ...).
+inline int WbProcessBits(HANDLE hProcess)
 {
-    using namespace wbinject;
-    ULONG_PTR peb = 0, ldr = 0, base = 0;
-    if (!WbRemotePeb(hProcess, &peb) || !Read(hProcess, peb + 0x18, &ldr, sizeof(ldr)) ||
-        !Read(hProcess, peb + 0x10, &base, sizeof(base)) || !base)
+    USHORT procMachine = 0, nativeMachine = 0;
+    if (!IsWow64Process2(hProcess, &procMachine, &nativeMachine) || nativeMachine != IMAGE_FILE_MACHINE_AMD64)
+        return 0;
+    if (procMachine == IMAGE_FILE_MACHINE_UNKNOWN)
+        return 64;
+    return procMachine == IMAGE_FILE_MACHINE_I386 ? 32 : 0;
+}
+
+namespace wbinject {
+
+inline bool TargetPeb(HANDLE p, WbTargetPeb* out)
+{
+    typedef NTSTATUS(NTAPI * Nqip_t)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+    static Nqip_t nqip = (Nqip_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    const int bits = WbProcessBits(p);
+    if (!nqip || !bits || (bits == 64 && sizeof(void*) == 4))
+        return false;
+    out->wow64 = bits == 32;
+    if (out->wow64 && sizeof(void*) == 8) {
+        ULONG_PTR peb32 = 0;  // ProcessWow64Information: the 32-bit PEB
+        if (nqip(p, (PROCESSINFOCLASS)26, &peb32, sizeof(peb32), nullptr) < 0 || !peb32)
+            return false;
+        out->peb = peb32;
+        return true;
+    }
+    return WbRemotePeb(p, &out->peb);
+}
+
+// The import-table rewrite for one PE flavour: NtHdr = IMAGE_NT_HEADERS64 / 32, Ptr = the
+// target's pointer type (thunk slots), PebLdr / PebBase = offsets in the target's PEB.
+template <class NtHdr, class Ptr, WORD Magic, size_t PebLdr, size_t PebBase, ULONGLONG OrdFlag>
+DWORD InjectImports(HANDLE hProcess, ULONG_PTR peb, const wchar_t* dllPath, const wchar_t* pipe, ULONG_PTR addressLimit)
+{
+    Ptr ldr = 0, base0 = 0;
+    if (!Read(hProcess, peb + PebLdr, &ldr, sizeof(ldr)) || !Read(hProcess, peb + PebBase, &base0, sizeof(base0)) || !base0)
         return ERROR_PARTIAL_COPY;
     if (ldr)
         return ERROR_ALREADY_INITIALIZED;  // the loader has run: imports will not be processed again
+    const ULONG_PTR base = (ULONG_PTR)base0;
 
     IMAGE_DOS_HEADER dos{};
-    IMAGE_NT_HEADERS64 nt{};
+    NtHdr nt{};
     if (!Read(hProcess, base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
         !Read(hProcess, base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE ||
-        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)
+        nt.OptionalHeader.Magic != Magic || nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)
         return ERROR_BAD_EXE_FORMAT;
 
     const IMAGE_DATA_DIRECTORY imp = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -133,11 +170,17 @@ inline DWORD WbInjectViaImports(HANDLE hProcess, const wchar_t* dllPath, const w
     const size_t offDesc = (sizeof(WbBoot) + 15) & ~(size_t)15;
     const size_t descBytes = (origCount + 2) * sizeof(IMAGE_IMPORT_DESCRIPTOR);
     const size_t offInt = (offDesc + descBytes + 15) & ~(size_t)15;
-    const size_t offIat = offInt + 2 * sizeof(ULONGLONG);
-    const size_t offName = offIat + 2 * sizeof(ULONGLONG);
+    const size_t offIat = offInt + 2 * sizeof(Ptr);
+    const size_t offName = offIat + 2 * sizeof(Ptr);
     const size_t total = offName + (size_t)nameLen;
 
-    const ULONG_PTR block = AllocAfterImage(hProcess, base, nt.OptionalHeader.SizeOfImage, total);
+    ULONG_PTR block = 0;
+    {
+        const ULONG_PTR gran = 0x10000;
+        for (ULONG_PTR a = (base + nt.OptionalHeader.SizeOfImage + gran - 1) & ~(gran - 1);
+             a + total < base + 0x7FF00000ull && a + total < addressLimit && !block; a += gran)
+            block = (ULONG_PTR)VirtualAllocEx(hProcess, (LPVOID)a, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
     if (!block)
         return ERROR_NOT_ENOUGH_MEMORY;
     const DWORD blockRva = (DWORD)(block - base);
@@ -169,8 +212,8 @@ inline DWORD WbInjectViaImports(HANDLE hProcess, const wchar_t* dllPath, const w
         if (desc[i].TimeDateStamp)
             desc[i].TimeDateStamp = 0;
 
-    ((ULONGLONG*)(local + offInt))[0] = IMAGE_ORDINAL_FLAG64 | 1;  // sensor export ordinal #1
-    ((ULONGLONG*)(local + offIat))[0] = IMAGE_ORDINAL_FLAG64 | 1;
+    ((Ptr*)(local + offInt))[0] = (Ptr)(OrdFlag | 1);  // sensor export ordinal #1
+    ((Ptr*)(local + offIat))[0] = (Ptr)(OrdFlag | 1);
     memcpy(local + offName, name, (size_t)nameLen);
 
     if (!Write(hProcess, block, local, total)) {
@@ -181,7 +224,7 @@ inline DWORD WbInjectViaImports(HANDLE hProcess, const wchar_t* dllPath, const w
     IMAGE_DATA_DIRECTORY dirs[2] = {};
     dirs[0].VirtualAddress = blockRva + (DWORD)offDesc;
     dirs[0].Size = (DWORD)descBytes;
-    const ULONG_PTR dirAt = base + dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader.DataDirectory);
+    const ULONG_PTR dirAt = base + dos.e_lfanew + offsetof(NtHdr, OptionalHeader.DataDirectory);
     const IMAGE_DATA_DIRECTORY noBound{};
     if (!WriteProtected(hProcess, dirAt + IMAGE_DIRECTORY_ENTRY_IMPORT * sizeof(IMAGE_DATA_DIRECTORY), &dirs[0], sizeof(dirs[0])) ||
         !WriteProtected(hProcess, dirAt + IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT * sizeof(IMAGE_DATA_DIRECTORY), &noBound, sizeof(noBound))) {
@@ -189,6 +232,44 @@ inline DWORD WbInjectViaImports(HANDLE hProcess, const wchar_t* dllPath, const w
         return ERROR_PARTIAL_COPY;
     }
     return ERROR_SUCCESS;
+}
+
+}  // namespace wbinject
+
+// Import-table injection. Returns ERROR_SUCCESS or a Win32 error; the process must not have
+// run yet (PEB->Ldr still null). x64 targets need the x64 sensor, 32-bit (WoW64) targets the
+// x86 one - dllPath must match (see WbSensorFor).
+inline DWORD WbInjectViaImports(HANDLE hProcess, const wchar_t* dllPath, const wchar_t* pipe)
+{
+    using namespace wbinject;
+    WbTargetPeb t;
+    if (!TargetPeb(hProcess, &t))
+        return ERROR_NOT_SUPPORTED;
+    if (t.wow64)  // 32-bit PEB: Ldr +0x0C, ImageBaseAddress +0x08; block below 2 GB
+        return InjectImports<IMAGE_NT_HEADERS32, DWORD, IMAGE_NT_OPTIONAL_HDR32_MAGIC, 0x0C, 0x08, IMAGE_ORDINAL_FLAG32>(
+            hProcess, t.peb, dllPath, pipe, 0x7FFF0000);
+#ifdef _WIN64
+    return InjectImports<IMAGE_NT_HEADERS64, ULONGLONG, IMAGE_NT_OPTIONAL_HDR64_MAGIC, 0x18, 0x10, IMAGE_ORDINAL_FLAG64>(
+        hProcess, t.peb, dllPath, pipe, ~(ULONG_PTR)0);
+#else
+    return ERROR_NOT_SUPPORTED;
+#endif
+}
+
+// The sensor matching a process: winbox_hook.dll (x64) or winbox_hook32.dll (x86), next to
+// each other. x64Path names the x64 one.
+inline bool WbSensorFor(HANDLE hProcess, const wchar_t* x64Path, wchar_t* out, size_t cch)
+{
+    const int bits = WbProcessBits(hProcess);
+    if (!bits || wcsncpy_s(out, cch, x64Path, _TRUNCATE))
+        return false;
+    if (bits == 32) {
+        wchar_t* dot = wcsrchr(out, L'.');
+        if (!dot || (size_t)(dot - out) + 7 >= cch)
+            return false;
+        wcscpy_s(dot, cch - (size_t)(dot - out), L"32.dll");
+    }
+    return true;
 }
 
 // Remote base address of a loaded module, by file name.
@@ -273,5 +354,7 @@ inline DWORD WbInjectSensor(HANDLE hProcess, const wchar_t* dllPath, const wchar
     }
     if (method)
         *method = L"thread";
+    if (WbProcessBits(hProcess) != (int)(sizeof(void*) * 8))
+        return err;  // the remote-thread fallback needs a target of our own bitness
     return startRva ? WbInjectViaThread(hProcess, dllPath, pipe, startRva, timeoutMs) : err;
 }

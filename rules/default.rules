@@ -1,4 +1,4 @@
-﻿# WinBox default detection rules
+# WinBox default detection rules
 #
 # Evaluated by the controller on every event, in addition to the sensor's built-in heuristics.
 # Format: see controller/rules.h. Matching is case-insensitive on the event's detail text.
@@ -222,3 +222,9 @@ api:      DNS.*, FakeNet.*
 contains: .onion
 severity: high
 attack:   T1090.003
+
+rule:     Sleep obfuscation (code encrypted while idle)
+api:      Memory.SleepObfuscation, SystemFunction032
+contains: sleep obfuscation
+severity: high
+attack:   T1027

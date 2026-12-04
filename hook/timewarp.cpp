@@ -1,4 +1,4 @@
-﻿// timewarp.cpp - keeps the program's clocks consistent with shortened sleeps and waits.
+// timewarp.cpp - keeps the program's clocks consistent with shortened sleeps and waits.
 //
 // --sleep-cap shortens long sleeps, waits and timers so time-bomb malware runs on. On its own
 // that is easy to detect: compare GetTickCount() before and after Sleep(600000) and only 100 ms
@@ -46,6 +46,9 @@ LONGLONG      g_qpcFreq = 0;
 
 LONGLONG Skew() { return g_skew; }
 DWORD SkewMs() { return (DWORD)(g_skew / 10000); }
+// Tick clocks (time since boot) also carry the hardware profile's uptime boost.
+LONGLONG TickAdd() { return g_skew + WbHwUptimeBoost(); }
+DWORD TickAddMs() { return (DWORD)(TickAdd() / 10000); }
 
 GetFt_t AnyFt()
 {
@@ -93,13 +96,13 @@ void VirtualFileTime(LPFILETIME f)
     {                                                                                                        \
         TimeNest n;                                                                                          \
         const DWORD v = g_##o.tick();                                                                        \
-        return n.outer ? v + SkewMs() : v;                                                                   \
+        return n.outer ? v + TickAddMs() : v;                                                                \
     }                                                                                                        \
     ULONGLONG WINAPI H_GetTickCount64_##o()                                                                  \
     {                                                                                                        \
         TimeNest n;                                                                                          \
         const ULONGLONG v = g_##o.tick64();                                                                  \
-        return n.outer ? v + (ULONGLONG)(g_skew / 10000) : v;                                                \
+        return n.outer ? v + (ULONGLONG)(TickAdd() / 10000) : v;                                             \
     }                                                                                                        \
     VOID WINAPI H_GetSystemTimeAsFileTime_##o(LPFILETIME f)                                                  \
     {                                                                                                        \
@@ -141,8 +144,8 @@ BOOL WINAPI H_RtlQueryPerformanceCounter(LARGE_INTEGER* c)
 {
     TimeNest n;
     const BOOL r = O_RtlQpc(c);
-    if (r && n.outer && g_skew && c && g_qpcFreq)
-        c->QuadPart += (LONGLONG)((double)g_skew * (double)g_qpcFreq / 1e7);
+    if (r && n.outer && TickAdd() && c && g_qpcFreq)
+        c->QuadPart += (LONGLONG)((double)TickAdd() * (double)g_qpcFreq / 1e7);
     return r;
 }
 
@@ -150,7 +153,7 @@ DWORD WINAPI H_timeGetTime()
 {
     TimeNest n;
     const DWORD v = O_timeGetTime();
-    return n.outer ? v + SkewMs() : v;
+    return n.outer ? v + TickAddMs() : v;
 }
 
 void HookSet(HMODULE m, Orig& o, void* tick, void* tick64, void* ft, void* ftp, void* st, void* lt)
@@ -215,8 +218,9 @@ LONGLONG WbTimeVirtualNow() { return NowReal() + Skew(); }
 
 void WbTimeInit()
 {
-    if (!(g_cfg.flags & WB_CFG_TIMEWARP) || !g_cfg.sleepCapMs)
-        return;  // without capped sleeps the clock never needs to move
+    const bool warp = (g_cfg.flags & WB_CFG_TIMEWARP) && g_cfg.sleepCapMs;
+    if (!warp && !WbHwUptimeBoost())
+        return;  // without capped sleeps or an uptime boost the clocks never need to move
     LARGE_INTEGER f{};
     QueryPerformanceFrequency(&f);
     g_qpcFreq = f.QuadPart;
@@ -229,7 +233,8 @@ void WbTimeInit()
     WbHookExport(GetModuleHandleW(L"ntdll.dll"), "RtlQueryPerformanceCounter", (void*)H_RtlQueryPerformanceCounter, (void**)&O_RtlQpc);
     if (HMODULE w = GetModuleHandleW(L"winmm.dll"))
         WbHookExport(w, "timeGetTime", (void*)H_timeGetTime, (void**)&O_timeGetTime);
-    WbInfo(L"time warp active: clocks advance by the time skipped in shortened sleeps and waits");
+    if (warp)
+        WbInfo(L"time warp active: clocks advance by the time skipped in shortened sleeps and waits");
 }
 
 void WbTimeOnModule(HMODULE module, const wchar_t* baseName)

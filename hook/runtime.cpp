@@ -1,4 +1,4 @@
-﻿// runtime.cpp - reentrancy guard, safe memory helpers, module map, handle table.
+// runtime.cpp - reentrancy guard, safe memory helpers, module map, handle table.
 #include "sensor.h"
 #include <wchar.h>
 #include <psapi.h>
@@ -10,10 +10,10 @@ static thread_local LONG t_depth = 0;   // constant-initialised -> static TLS, n
 
 bool WbTlsReady()
 {
-    // TEB->ThreadLocalStoragePointer (x64 offset 0x58). During early thread initialisation
+    // TEB->ThreadLocalStoragePointer (kTebTlsPointer). During early thread initialisation
     // the loader may not have allocated this module's TLS block yet; touching t_depth then
     // would fault, so check first.
-    void** slots = *(void***)((BYTE*)NtCurrentTeb() + 0x58);
+    void** slots = *(void***)((BYTE*)NtCurrentTeb() + kTebTlsPointer);
     return slots && slots[_tls_index];
 }
 
@@ -211,8 +211,8 @@ size_t ImageSize(uintptr_t base)
     IMAGE_DOS_HEADER dos;
     if (!WbSafeRead((const IMAGE_DOS_HEADER*)base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE)
         return 0;
-    IMAGE_NT_HEADERS64 nt;
-    if (!WbSafeRead((const IMAGE_NT_HEADERS64*)(base + dos.e_lfanew), nt) || nt.Signature != IMAGE_NT_SIGNATURE)
+    IMAGE_NT_HEADERS nt;
+    if (!WbSafeRead((const IMAGE_NT_HEADERS*)(base + dos.e_lfanew), nt) || nt.Signature != IMAGE_NT_SIGNATURE)
         return 0;
     return nt.OptionalHeader.SizeOfImage;
 }
@@ -324,8 +324,12 @@ bool WbLookupAddress(const void* addr, WbModInfo* out)
 
 // Start address of the function containing pc, following chained unwind info so that
 // split (hot/cold) function bodies map to their primary entry point.
-static uintptr_t FunctionStart(const void* pc)
+[[maybe_unused]] static uintptr_t FunctionStart(const void* pc)
 {
+#ifndef _WIN64
+    // x86 has no unwind tables: WbInCreateProcess compares against a size window instead.
+    return (uintptr_t)pc;
+#else
     DWORD64 imageBase = 0;
     PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)pc, &imageBase, nullptr);
     for (int i = 0; rf && i < 16; ++i) {
@@ -340,9 +344,11 @@ static uintptr_t FunctionStart(const void* pc)
         rf = (PRUNTIME_FUNCTION)(ui + 4 + codeSlots * 2);
     }
     return rf ? (uintptr_t)(imageBase + rf->BeginAddress) : 0;
+#endif
 }
 
 uintptr_t g_createProcessInternalW = 0;  // resolved in DllMain
+uintptr_t g_createProcessInternalEnd = 0;
 
 bool WbInCreateProcess()
 {
@@ -352,8 +358,13 @@ bool WbInCreateProcess()
     void* frames[64];
     USHORT n = RtlCaptureStackBackTrace(0, _countof(frames), frames, nullptr);
     for (USHORT i = 0; i < n; ++i)
+#ifdef _WIN64
         if (FunctionStart(frames[i]) == target)
             return true;
+#else
+        if ((uintptr_t)frames[i] > target && (uintptr_t)frames[i] < g_createProcessInternalEnd)
+            return true;  // inside CreateProcessInternalW (bounded by the next export)
+#endif
     return false;
 }
 

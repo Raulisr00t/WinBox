@@ -6,15 +6,21 @@ on:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    # syscall stub shapes, structure offsets and loader behaviour change between Windows
+    # releases: build and run the whole suite on each
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build (x64 Release)
+      - name: Build (x64 controller + sensors, x86 sensor and test programs)
         shell: cmd
         run: build.cmd
 
-      - name: End-to-end tests (sandbox, detections, evidence, controller fuzzing)
+      - name: End-to-end tests (sandbox, detections, evidence, WoW64, API, controller fuzzing)
         shell: pwsh
         run: ./tests/run_tests.ps1 -Bin build/bin -Keep
 
@@ -22,6 +28,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: winbox-test-sessions
+          name: winbox-test-sessions-${{ matrix.os }}
           path: ${{ runner.temp }}/winbox-tests-*
           if-no-files-found: ignore

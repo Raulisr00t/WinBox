@@ -1,4 +1,4 @@
-﻿// exports.cpp - hooking ordinary DLL exports (not syscall stubs).
+// exports.cpp - hooking ordinary DLL exports (not syscall stubs).
 //
 // An export is redirected in two places:
 //   * the export table (EAT) of its DLL, so GetProcAddress callers and modules that import it
@@ -50,11 +50,17 @@ BYTE* AllocStub(uintptr_t base, size_t imageSize, const void* target)
             SYSTEM_INFO si;
             GetSystemInfo(&si);
             const uintptr_t gran = si.dwAllocationGranularity;
+#ifndef _WIN64
+            pool->mem = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            (void)gran;
+            (void)imageSize;
+#else
             for (uintptr_t a = (base + imageSize + gran - 1) & ~(gran - 1); a < base + 0x7FF00000ull; a += gran) {
                 pool->mem = (BYTE*)VirtualAlloc((void*)a, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 if (pool->mem)
                     break;
             }
+#endif
             if (pool->mem) {
                 pool->moduleBase = base;
                 WbOwnRegion(pool->mem);
@@ -65,10 +71,7 @@ BYTE* AllocStub(uintptr_t base, size_t imageSize, const void* target)
             pool->used += 16;
             DWORD old;
             VirtualProtect(pool->mem, 4096, PAGE_READWRITE, &old);
-            stub[0] = 0xFF;  // jmp qword ptr [rip+0]
-            stub[1] = 0x25;
-            *(UINT32*)(stub + 2) = 0;
-            *(UINT64*)(stub + 6) = (UINT64)target;
+            WbEmitJump(stub, target);
             VirtualProtect(pool->mem, 4096, PAGE_EXECUTE_READ, &old);
             FlushInstructionCache(GetCurrentProcess(), stub, 16);
         }
@@ -77,11 +80,7 @@ BYTE* AllocStub(uintptr_t base, size_t imageSize, const void* target)
     return stub;
 }
 
-IMAGE_NT_HEADERS64* NtHeaders(uintptr_t base)
-{
-    auto* dos = (IMAGE_DOS_HEADER*)base;
-    return (IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
-}
+WbNtHeaders* NtHeaders(uintptr_t base) { return WbNt(base); }
 
 }  // namespace
 
@@ -101,13 +100,13 @@ void WbPatchImports(void* original, void* detour)
             continue;
         __try {
             for (auto* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + imp.VirtualAddress); d->Name; ++d) {
-                for (auto* t = (IMAGE_THUNK_DATA64*)(base + d->FirstThunk); t->u1.Function; ++t) {
+                for (auto* t = (WbThunkData*)(base + d->FirstThunk); t->u1.Function; ++t) {
                     if ((void*)t->u1.Function != original)
                         continue;
                     DWORD old;
-                    if (VirtualProtect(&t->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &old)) {
-                        t->u1.Function = (ULONGLONG)detour;
-                        VirtualProtect(&t->u1.Function, sizeof(ULONGLONG), old, &old);
+                    if (VirtualProtect(&t->u1.Function, sizeof(t->u1.Function), PAGE_READWRITE, &old)) {
+                        t->u1.Function = (ULONG_PTR)detour;
+                        VirtualProtect(&t->u1.Function, sizeof(t->u1.Function), old, &old);
                     }
                 }
             }
@@ -205,6 +204,38 @@ int WbExportStubsVerify(void (*onTampered)(const char* name, const wchar_t* modu
         }
     }
     return restored;
+}
+
+// "module!Export" for an address that is an exported function's entry (or our stub for one).
+bool WbExportName(const void* addr, wchar_t* out, size_t cch)
+{
+    const char* name = nullptr;
+    const wchar_t* module = nullptr;
+    if (WbExportStubAt(addr, &name, &module) && name) {
+        _snwprintf_s(out, cch, _TRUNCATE, L"%ls!%hs", module, name);
+        return true;
+    }
+    WbModInfo mi;
+    if (!WbLookupAddress(addr, &mi))
+        return false;
+    __try {
+        const uintptr_t base = mi.base;
+        const IMAGE_DATA_DIRECTORY& d = NtHeaders(base)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!d.VirtualAddress)
+            return false;
+        auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + d.VirtualAddress);
+        auto* names = (DWORD*)(base + exp->AddressOfNames);
+        auto* ords = (WORD*)(base + exp->AddressOfNameOrdinals);
+        auto* funcs = (DWORD*)(base + exp->AddressOfFunctions);
+        const DWORD rva = (DWORD)((uintptr_t)addr - base);
+        for (DWORD i = 0; i < exp->NumberOfNames; ++i)
+            if (funcs[ords[i]] == rva) {
+                _snwprintf_s(out, cch, _TRUNCATE, L"%ls!%hs", mi.name, (const char*)(base + names[i]));
+                return true;
+            }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
 }
 
 bool WbHookExportByName(const wchar_t* moduleName, const char* name, void* detour, void** original)
