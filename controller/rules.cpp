@@ -80,6 +80,11 @@ bool Rules::Load(const std::wstring& path, std::wstring* error)
         *error = L"cannot read " + path;
         return false;
     }
+    return LoadText(raw, path, error);
+}
+
+bool Rules::LoadText(std::string raw, const std::wstring& path, std::wstring* error)
+{
     if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF)
         raw.erase(0, 3);
     const std::wstring text = WideFromUtf8(raw);

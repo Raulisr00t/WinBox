@@ -219,6 +219,12 @@ Expect 'fuzz' $z 'controller survived (report written)' { param($r) $true }
 Expect 'fuzz' $z 'hostile messages rejected'            { param($r) $r.Report.stats.rejected_messages -gt 0 }
 Expect 'fuzz' $z 'no forged data in the event log'       { param($r) $r.Events -notmatch 'FORGED-BY-FUZZER' }
 Expect 'fuzz' $z 'no forged data in the report'          { param($r) (Get-Content (Join-Path $r.Dir 'report.json') -Raw) -notmatch 'FORGED-BY-FUZZER' }
+# the parsers of sample-controlled data: TLS ClientHello, YARA (rules and scan, regex), rules, config extractor
+Write-Host "`n=== parser fuzz ===" -ForegroundColor Cyan
+$pfOut = & (Join-Path $Bin 'parser_fuzz.exe') (Join-Path $Bin 'rules') 3 2>&1 | Out-String
+$pfExit = $LASTEXITCODE
+Write-Host $pfOut
+Expect 'fuzz' $true 'parsers survive mutated input'     { $pfExit -eq 0 -and $pfOut -match 'parser fuzz ok \d+' }
 
 # ---------------------------------------------------------------- real programs (compatibility)
 function Invoke-Program([string]$name, [string[]]$command) {

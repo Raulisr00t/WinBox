@@ -17,6 +17,7 @@ public:
     // Adds the rules of a .yar file. Rules using syntax outside the supported subset are skipped
     // (counted, and named in *log).
     bool Load(const std::wstring& path, std::wstring* log);
+    bool LoadText(const std::string& text, std::wstring* log);  // the same, from memory
     std::vector<YaraHit> Scan(const BYTE* data, size_t size) const;
     size_t Rules() const { return rules_.size(); }
     size_t Skipped() const { return skipped_; }

@@ -61,6 +61,7 @@ class Rules {
 public:
     // Returns false and fills *error (file:line: message) on a syntax error.
     bool Load(const std::wstring& path, std::wstring* error);
+    bool LoadText(std::string text, const std::wstring& name, std::wstring* error);  // from memory
     size_t Count() const { return rules_.size(); }
     // Rules matched by (or, for sequences, completed with) this event.
     void Match(const WbEvent& e, std::vector<const Rule*>* out);

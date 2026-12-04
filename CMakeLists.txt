@@ -152,4 +152,7 @@ add_executable(evasion_tests tests/evasion_tests.cpp)
 target_link_libraries(evasion_tests PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
 add_executable(tls_selftest tests/tls_selftest.cpp fakenet/tls.cpp)
 target_link_libraries(tls_selftest PRIVATE ws2_32)
+add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
+               controller/util.cpp)
+target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
 add_executable(proto_fuzz tests/proto_fuzz.cpp)
