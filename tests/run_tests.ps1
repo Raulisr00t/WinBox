@@ -290,6 +290,15 @@ if ($py) {
     Expect 'tls' $true 'OpenSSL: 1.3 / 1.2 ECDHE (x25519, P-256) / 1.2 RSA' { ([regex]::Matches($pyOut, '\| tls-ok')).Count -eq 5 }
 }
 
+# ---------------------------------------------------------------- HTTPS with Schannel's own certificate validation (curl)
+$curl = "$env:SystemRoot\System32\curl.exe"
+if (Test-Path $curl) {
+    $c = Invoke-Program 'curl' @($curl, '-sS', '-o', 'curl.out', 'https://winbox-test.invalid/stage.bin')
+    Expect 'curl' $c 'automatic Schannel validation accepts the fake server' { param($r) $r.Events -match 'FakeNet.TLS[^\n]*handshake completed' -and $r.Events -match '"api":"Net.TlsCertificate"' -and $r.Events -match 'FakeNet.HTTP[^\n]*stage.bin' }
+    $ck = Invoke-Program 'curl-k' @($curl, '-k', '-sS', '-o', 'curl.out', 'https://winbox-test.invalid/stage.bin')
+    Expect 'curl' $ck 'manual validation (-k) still works'            { param($r) $r.Events -match 'FakeNet.HTTP[^\n]*stage.bin' }
+}
+
 # ---------------------------------------------------------------- WMI (AV discovery attempt; no escape through Win32_Process.Create)
 $wmiMarker = "$env:PUBLIC\winbox_wmi_" + [Guid]::NewGuid().ToString('N').Substring(0, 6) + ".txt"
 $wmiCmd = "try { Get-WmiObject -Namespace root\SecurityCenter2 AntiVirusProduct } catch { 'av: ' + `$_.Exception.Message }; " +

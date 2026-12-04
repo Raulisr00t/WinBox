@@ -440,7 +440,9 @@ sensor) - an inherent property of in-process user-mode monitoring.
   AppContainer's (writes outside the sandbox fail instead of being redirected).
 - **TLS** is terminated for clients that offer TLS 1.3 `TLS_AES_128_GCM_SHA256`, TLS 1.2
   `ECDHE_RSA_WITH_AES_128_GCM_SHA256` (x25519 or P-256) or `RSA_WITH_AES_128_GCM_SHA256` - every
-  Windows, .NET, OpenSSL and Go client does - and validate certificates through crypt32. Programs with their own TLS
+  Windows, .NET, OpenSSL and Go client does - and validate certificates through crypt32 or
+  leave validation to Schannel (curl and most C / C++ clients: the sensor moves that check into
+  the program and accepts only this run's certificate). Programs with their own TLS
   stack and certificate pinning (e.g. bundled OpenSSL) fail the handshake; the SNI is recorded.
 - **Clock warp** covers the Win32 / ntdll clock APIs; `RDTSC` and direct reads of
   `KUSER_SHARED_DATA` still show real time. Code that uses them (TSC pairs, `RDTSC`-`CPUID`-`RDTSC`,
