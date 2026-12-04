@@ -428,6 +428,27 @@ int main(int argc, char** argv)
         if (buf)
             VirtualFree(buf, 0, MEM_RELEASE);
     }
+    Step("registry: a handle opened before the key was copied into the sandbox sees later writes and deletion");
+    {
+        HKEY reader = nullptr, writer = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Mouse", 0, KEY_READ, &reader) == ERROR_SUCCESS &&
+            RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Mouse", 0, KEY_SET_VALUE, &writer) == ERROR_SUCCESS) {
+            const wchar_t v[] = L"fresh";
+            RegSetValueExW(writer, L"WinBoxStaleCheck", 0, REG_SZ, (const BYTE*)v, sizeof(v));
+            wchar_t got[32] = L"";
+            DWORD cb = sizeof(got);
+            const LONG r = RegQueryValueExW(reader, L"WinBoxStaleCheck", nullptr, nullptr, (BYTE*)got, &cb);
+            printf("[evasion]   earlier handle reads: %ls (%ld)\n", r == ERROR_SUCCESS ? got : L"<missing>", r);
+            RegCloseKey(writer);
+            const LONG d = RegDeleteKeyW(HKEY_CURRENT_USER, L"Control Panel\\Mouse");
+            cb = sizeof(got);
+            const LONG after = RegQueryValueExW(reader, L"WinBoxStaleCheck", nullptr, nullptr, (BYTE*)got, &cb);
+            printf("[evasion]   key deleted (%ld), earlier handle now gets %ld\n", d, after);
+        }
+        if (reader)
+            RegCloseKey(reader);
+    }
+
     Step("fingerprint: the name of a file I write must be the path I asked for");
     {
         wchar_t tmp[MAX_PATH], file[MAX_PATH], final[MAX_PATH] = L"?";

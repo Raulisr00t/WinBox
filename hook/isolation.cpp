@@ -723,8 +723,11 @@ HANDLE WbRegReadTarget(HANDLE key, bool* mustClose, NTSTATUS* failure)
         WbHandleSet(key, virt, flags & 0xFFFF);
     }
     HANDLE shadow;
-    if (!NT_SUCCESS(OpenKeyRaw(shadowPath, KEY_READ, &shadow)))
+    if (!NT_SUCCESS(OpenKeyRaw(shadowPath, KEY_READ, &shadow))) {
+        if (IsRegTombstone(marker))  // the shadow copy was deleted since: so was the key
+            *failure = (NTSTATUS)0xC000017C;
         return key;
+    }
     *mustClose = true;
     return shadow;
 }

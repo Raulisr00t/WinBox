@@ -88,7 +88,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 | **Clean sandbox view** | The program sees a fresh-looking machine: the real Windows installation (`Windows`, `Program Files`, `ProgramData`), a `C:\` with only the standard folders, and a user profile and `C:\Users\Public` with the standard, empty folders (`Desktop`, `Documents`, `Downloads`, ...) - **none of your own files or folders are visible, listable or openable** (enforced inside the program for listings, opens and attribute queries, and by the controller), and other users do not exist. The rule is defined once in `common/wb_view.h`. Listings of folders the container may not read are supplied by the controller (names and metadata only, never contents). Everything the program writes appears in its view and lands in the session. |
 | **Sandbox console** | The console window is titled `[WinBox sandbox] <program>`. |
 | **Soft deletes** | A file the program deletes is hidden behind a marker but **its content is kept** - droppers that delete their payload leave it behind as evidence. Overwritten or re-created sandbox files keep their earlier version in `<session>\history`. |
-| **Registry** | Copy-on-write into a random shadow key under `HKCU\Software`, hidden from the program's enumeration. Deleted keys are tombstoned. |
+| **Registry** | Copy-on-write into a random shadow key under `HKCU\Software`, hidden from the program's enumeration. Deleted keys are tombstoned. Handles opened earlier - even by Windows before the sensor loaded - follow the key into the sandbox (reads see later writes, a deleted key's handle fails). |
 | **Process tree** | A job object contains every process, kills the tree on timeout or Ctrl+C, limits the process count, blocks desktop switching, display/system settings, global atoms, shutdown and reading the user's clipboard, and suppresses crash dialogs. |
 | **Sample location** | A sample outside Windows / Program Files runs from a **copy** in a neutral `%TEMP%\<random>` folder, so it never sees the analyst's folder or file names. |
 
@@ -393,8 +393,6 @@ sensor) - an inherent property of in-process user-mode monitoring.
 - **Processes started outside the job** (services, WMI providers, the task scheduler, COM
   out-of-process servers) are not monitored - the *request* is recorded through the RPC/COM
   logging, and the AppContainer denies most of them.
-- **Registry handles opened before the sensor loaded** may show stale values after a sandboxed
-  write.
 - `GetFinalPathNameByHandle` with drive-letter output fails inside any AppContainer (no access
   to the mount manager); `VOLUME_NAME_NT` works and shows the virtual path.
 

@@ -176,6 +176,9 @@ Expect 'evasion' $e 'thread start spoofing detected'   { param($r) HasIndicator 
 Expect 'evasion' $e 'crashed child reported'           { param($r) $r.Events -match '"api":"Process.Crash"[^\n]*access violation' }
 Expect 'evasion' $e 'private desktop: no foreign windows' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match "other programs' windows visible: 0" }
 Expect 'evasion' $e 'fake internet hidden'             { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'sandbox helpers visible: 0' }
+Expect 'evasion' $e 'older key handle sees sandboxed write' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'earlier handle reads: fresh \(0\)' }
+Expect 'evasion' $e 'older key handle sees deletion'   { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'key deleted \(0\), earlier handle now gets 1018' }
+Expect 'evasion' $e 'real Control Panel\Mouse untouched' { param($r) (Test-Path 'HKCU:\Control Panel\Mouse') -and $null -eq (Get-ItemProperty 'HKCU:\Control Panel\Mouse' -Name WinBoxStaleCheck -ErrorAction SilentlyContinue) }
 Expect 'evasion' $e 'handle name is the virtual path'  { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -notmatch 'handle says .*\\fs\\' }
 Expect 'evasion' $e 'keylogger polling detected'       { param($r) HasIndicator $r 'keyboard state polling' }
 Expect 'evasion' $e 'keyboard hook detected'           { param($r) HasIndicator $r 'keyboard hook' }
