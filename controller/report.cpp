@@ -111,7 +111,21 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
     std::string graphJson;
     std::wstring graphHtml;
     WriteGraph(&graphJson, &graphHtml);
-    j += "\n],\n\"graph\":" + graphJson + ",\n\"iocs\":{\"domains\":" + JsonArray(domains_) + ",\"urls\":" + JsonArray(urls_) + ",\"endpoints\":" +
+    j += "\n],\n\"graph\":" + graphJson + ",\n\"configs\":[";
+    for (size_t i = 0; i < extraction_.configs.size(); ++i) {
+        const ExtractedConfig& c = extraction_.configs[i];
+        j += std::string(i ? "," : "") + "{\"family\":" + JsonStr(c.family) + ",\"source\":" + JsonStr(c.source) + ",\"fields\":{";
+        for (size_t k = 0; k < c.fields.size(); ++k)
+            j += std::string(k ? "," : "") + JsonStr(c.fields[k].first) + ":" + JsonStr(c.fields[k].second);
+        j += "}}";
+    }
+    j += "],\n\"extracted\":[";
+    for (size_t i = 0; i < extraction_.findings.size(); ++i) {
+        const ExtractedFinding& f = extraction_.findings[i];
+        j += std::string(i ? "," : "") + "{\"kind\":" + JsonStr(f.kind) + ",\"value\":" + JsonStr(f.value) + ",\"source\":" +
+             JsonStr(f.source) + ",\"detail\":" + JsonStr(f.detail) + "}";
+    }
+    j += "],\n\"iocs\":{\"domains\":" + JsonArray(domains_) + ",\"urls\":" + JsonArray(urls_) + ",\"endpoints\":" +
          JsonArray(ips_) + ",\"mutexes\":" + JsonArray(mutexes_) + "},\n";
     j += "\"files\":{\"written\":" + JsonArray(filesWritten_) + ",\"deleted\":" + JsonArray(filesDeleted_) +
          ",\"renamed\":" + JsonArray(filesRenamed_) + "},\n";
@@ -224,6 +238,31 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
             node(pid);
     h += L"</ul></div>";
     h += L"<h2>Behaviour graph</h2>" + graphHtml;
+
+    // extracted configuration
+    if (!extraction_.configs.empty() || !extraction_.findings.empty()) {
+        h += L"<h2>Extracted from the evidence</h2>";
+        for (const ExtractedConfig& c : extraction_.configs) {
+            h += L"<div class=card><b>" + HtmlEscape(c.family) + L" configuration</b> <span class='muted mono'>" + HtmlEscape(c.source) +
+                 L"</span><table>";
+            for (const auto& [k, v] : c.fields)
+                h += L"<tr><th>" + HtmlEscape(k) + L"</th><td class=mono>" + HtmlEscape(v) + L"</td></tr>";
+            h += L"</table></div>";
+        }
+        if (!extraction_.findings.empty()) {
+            h += L"<div class=wrap><table><tr><th>Kind</th><th>Value</th><th>How</th><th>Found in</th></tr>";
+            size_t n = 0;
+            for (const ExtractedFinding& f : extraction_.findings) {
+                if (++n > 300) {
+                    h += L"<tr><td colspan=4 class=muted>... see evidence\\configs.json</td></tr>";
+                    break;
+                }
+                h += L"<tr><td>" + HtmlEscape(f.kind) + L"</td><td class=mono>" + HtmlEscape(f.value) + L"</td><td>" + HtmlEscape(f.detail) +
+                     L"</td><td class=mono>" + HtmlEscape(f.source) + L"</td></tr>";
+            }
+            h += L"</table></div>";
+        }
+    }
 
     // evidence
     h += L"<h2>Evidence</h2>";

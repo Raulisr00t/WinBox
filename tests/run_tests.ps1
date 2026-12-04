@@ -81,6 +81,9 @@ Expect 'behavior' $b 'report.html written'              { param($r) Test-Path (J
 Expect 'behavior' $b 'real registry untouched'          { param($r) -not (Test-Path 'HKCU:\Software\WinBoxSample') }
 Expect 'behavior' $b 'graph: dropped stage 2 linked to its process' { param($r) $g = $r.Report.graph; $f = @($g.nodes | Where-Object { $_.type -eq 'file' -and $_.label -like '*stage2.exe' }); $f.Count -ge 1 -and @($g.edges | Where-Object { $_.type -eq 'executed' -and $_.from -eq $f[0].id }).Count -ge 1 -and @($g.edges | Where-Object { $_.type -eq 'connected' }).Count -ge 1 }
 Expect 'behavior' $b 'graph drawn in report.html'       { param($r) (Get-Content (Join-Path $r.Dir 'report.html') -Raw) -match '<svg class=graph' }
+Expect 'behavior' $b 'config: Cobalt Strike settings decoded' { param($r) @($r.Report.configs | Where-Object { $_.family -eq 'CobaltStrike' -and $_.fields.C2Server -like 'cs.winbox-test.invalid*' -and $_.fields.BeaconType -eq 'HTTPS' -and $_.fields.Port -eq '443' }).Count -ge 1 -and (HasIndicator $r 'CobaltStrike configuration') }
+Expect 'behavior' $b 'config: XOR and Base64 URLs found' { param($r) @($r.Report.extracted | Where-Object { $_.kind -eq 'hidden-url' -and $_.detail -eq 'XOR key 0x5a' -and $_.value -like '*gate.winbox-test.invalid*' }).Count -ge 1 -and @($r.Report.extracted | Where-Object { $_.kind -eq 'hidden-url' -and $_.detail -eq 'Base64' }).Count -ge 1 -and $r.Report.iocs.domains -contains 'gate.winbox-test.invalid' }
+Expect 'behavior' $b 'config: Telegram token and wallet found' { param($r) (HasIndicator $r 'Telegram bot token') -and @($r.Report.extracted | Where-Object { $_.kind -eq 'wallet' -and $_.value -eq 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq' }).Count -ge 1 }
 Expect 'behavior' $b 'no false timing-check alarm'      { param($r) -not (HasIndicator $r 'Evasion.TimingCheck') }
 
 # ---------------------------------------------------------------- evasion suite

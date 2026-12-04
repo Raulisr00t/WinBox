@@ -150,6 +150,10 @@ Collected by the **controller** (outside the sandbox, in folders the container c
 - **Script content** (`evidence\scripts`) from AMSI.
 - **Dropped files** - everything in `fs\` and `history\`, hashed (SHA-256), PE files marked.
 - **YARA** on all of it, live, with the built-in engine (`rules\*.yar`).
+- **Configurations and hidden indicators** in all of it, at the end (`evidence\configs.json`):
+  Cobalt Strike beacon settings, URLs hidden with single-byte XOR or Base64, C2 URLs and
+  `IP:port` endpoints, Telegram bot tokens, Discord webhooks, Bitcoin / Ethereum / Monero
+  wallets. They are added to the IOCs and reported as indicators.
 
 ---
 
@@ -214,6 +218,7 @@ read of caller memory is SEH-protected.
 | `iocs.txt` | Domains, URLs, endpoints, mutexes, SHA-256 of PE evidence |
 | `events.jsonl` | Every event (see [Output formats](#output-formats)) |
 | `evidence\memory\`, `evidence\scripts\` | Memory dumps and AMSI content (collected by the controller) |
+| `evidence\configs.json` | Configurations and hidden indicators extracted from all evidence |
 | `fs\C\...` | Every file the program created or changed, laid out by drive |
 | `deleted\` | Deletion markers (the deleted files themselves stay in `fs\`) |
 | `history\` | Earlier versions of files the program overwrote or re-created |

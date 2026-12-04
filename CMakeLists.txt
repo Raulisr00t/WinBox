@@ -107,6 +107,7 @@ add_executable(winbox
     controller/stix.cpp
     controller/server.cpp
     controller/yara.cpp
+    controller/config.cpp
     controller/hosts.cpp
     controller/diff.cpp
     controller/util.cpp

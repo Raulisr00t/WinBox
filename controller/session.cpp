@@ -1193,12 +1193,67 @@ void Session::ExternalIndicator(const std::wstring& api, const std::wstring& tex
         indicators_[it->second].severity = severity;
 }
 
+// Configurations and hidden indicators in everything collected (config.cpp): indicators, IOCs,
+// evidence\configs.json.
+void Session::ExtractFromEvidence()
+{
+    Extraction x = ExtractConfigs(opts_.sessionDir, evidence_.All());
+    for (const ExtractedConfig& c : x.configs) {
+        std::wstring text = c.family + L" configuration in " + c.source + L":";
+        for (const auto& [k, v] : c.fields)
+            if (k == L"C2Server" || k == L"BeaconType" || k == L"Port" || k == L"UserAgent")
+                text += L" " + k + L"=" + v;
+        ExternalIndicator(L"Config.Extracted", text, "T1071.001", 3);
+    }
+    for (const ExtractedFinding& f : x.findings) {
+        if (f.kind == L"hidden-url")
+            ExternalIndicator(L"Config.HiddenUrl", L"URL hidden with " + f.detail + L" in " + f.source + L": " + f.value, "T1027", 2);
+        else if (f.kind == L"telegram")
+            ExternalIndicator(L"Config.Exfil", L"Telegram bot token in " + f.source + L": " + f.value, "T1102.002,T1567", 3);
+        else if (f.kind == L"discord")
+            ExternalIndicator(L"Config.Exfil", L"Discord webhook in " + f.source + L": " + f.value, "T1102.002,T1567", 3);
+        else if (f.kind == L"wallet")
+            ExternalIndicator(L"Config.Wallet", f.detail + L" wallet address in " + f.source + L": " + f.value, "T1657", 1);
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    std::string j = "{\"configs\":[";
+    for (size_t i = 0; i < x.configs.size(); ++i) {
+        j += std::string(i ? "," : "") + "\n {\"family\":" + JsonStr(x.configs[i].family) + ",\"source\":" + JsonStr(x.configs[i].source) +
+             ",\"fields\":{";
+        for (size_t k = 0; k < x.configs[i].fields.size(); ++k)
+            j += std::string(k ? "," : "") + JsonStr(x.configs[i].fields[k].first) + ":" + JsonStr(x.configs[i].fields[k].second);
+        j += "}}";
+    }
+    j += "\n],\"findings\":[";
+    for (size_t i = 0; i < x.findings.size(); ++i) {
+        const ExtractedFinding& f = x.findings[i];
+        j += std::string(i ? "," : "") + "\n {\"kind\":" + JsonStr(f.kind) + ",\"value\":" + JsonStr(f.value) + ",\"source\":" +
+             JsonStr(f.source) + ",\"detail\":" + JsonStr(f.detail) + "}";
+        if (f.kind == L"url" || f.kind == L"hidden-url" || f.kind == L"discord") {
+            urls_.insert(f.value);
+            const size_t s = f.value.find(L"://");
+            if (s != std::wstring::npos) {
+                std::wstring host = f.value.substr(s + 3);
+                host = host.substr(0, host.find_first_of(L":/?#"));
+                if (!host.empty() && !iswdigit(host[0]))
+                    domains_.insert(host);
+            }
+        } else if (f.kind == L"endpoint") {
+            ips_.insert(f.value);
+        }
+    }
+    j += "\n]}\n";
+    WriteWholeFile(opts_.sessionDir + L"\\evidence\\configs.json", j.data(), j.size());
+    extraction_ = std::move(x);
+}
+
 void Session::Finish(const std::wstring& samplePath, const std::wstring& sampleSha, DWORD exitCode, bool killed)
 {
     if (!droppedCollected_) {
         std::vector<EvidenceItem> files;
         evidence_.CollectDroppedFiles(&files);
     }
+    ExtractFromEvidence();
 
     int score = 0;
     {

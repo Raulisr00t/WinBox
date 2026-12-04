@@ -10,6 +10,7 @@
 #include <winhttp.h>
 #include <vector>
 #include <string>
+using namespace std::string_literals;
 #include <bcrypt.h>
 #include <wincrypt.h>
 
@@ -462,6 +463,46 @@ int main()
         swprintf_s(from, L"%ls\\Documents\\Budget 2026.xlsx", profile);
         swprintf_s(to2, L"%ls\\Documents\\Budget 2026.xlsx.locked", profile);
         printf("[sample]   rename -> %s\n", MoveFileW(from, to2) ? "ok" : "failed");
+    }
+
+    Step("config: drop settings.dat - an encoded C2 configuration (test values only, .invalid hosts)");
+    {
+        std::string blob = "SETTINGS\0\0"s;
+        // a URL XOR-encoded with 0x5a
+        for (char c : std::string("http://gate.winbox-test.invalid/panel/gate.php"))
+            blob += (char)(c ^ 0x5a);
+        blob += "\0\0"s;
+        // a URL in Base64
+        blob += "aHR0cHM6Ly9iNjQud2luYm94LXRlc3QuaW52YWxpZC9wYXlsb2FkLmJpbg==";
+        blob += "\0\0"s;
+        // a Cobalt-Strike-format settings block (TLV, XOR 0x2e)
+        auto setting = [&](unsigned id, unsigned type, const std::string& v) {
+            std::string s;
+            s += (char)(id >> 8), s += (char)id, s += (char)(type >> 8), s += (char)type;
+            s += (char)(v.size() >> 8), s += (char)v.size();
+            s += v;
+            for (char& c : s)
+                c ^= 0x2e;
+            blob += s;
+        };
+        setting(1, 1, "\x00\x08"s);                                     // BeaconType HTTPS
+        setting(2, 1, "\x01\xBB"s);                                     // Port 443
+        setting(3, 2, "\x00\x00\xEA\x60"s);                             // SleepTime 60000
+        setting(8, 3, "cs.winbox-test.invalid,/jquery-3.3.1.min.js\0"s);  // C2Server
+        setting(9, 3, "Mozilla/5.0 (WinBox test)\0"s);                  // UserAgent
+        blob += "\0\0"s;
+        // exfiltration channel and payment address, in the clear
+        blob += "bot=1234567890:AAEhBP0av28Wt3Lz1Kh6QqBvTXhOzmAbcde;wallet=bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq\0"s;
+        wchar_t cfgPath[MAX_PATH];
+        GetTempPathW(MAX_PATH, cfgPath);
+        wcscat_s(cfgPath, L"settings.dat");
+        HANDLE cfg = CreateFileW(cfgPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        DWORD w = 0;
+        if (cfg != INVALID_HANDLE_VALUE) {
+            WriteFile(cfg, blob.data(), (DWORD)blob.size(), &w, nullptr);
+            CloseHandle(cfg);
+        }
+        printf("[sample]   wrote %lu bytes\n", w);
     }
 
     Step("done");
