@@ -52,7 +52,9 @@ int main(int argc, char** argv)
             char req[4096];
             const int n = tls.Read(req, sizeof(req));
             const std::wstring w = tls.Negotiated();
-            const std::string what(w.begin(), w.end());
+            std::string what;
+            for (wchar_t c : w)
+                what += (char)c;  // ASCII
             const std::string body = "tls-ok " + what;
             tls.Write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + std::to_string(body.size()) +
                       "\r\nConnection: close\r\n\r\n" + body);

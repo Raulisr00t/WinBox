@@ -385,8 +385,9 @@ sensor) - an inherent property of in-process user-mode monitoring.
   from code that looks for it.
 - **Direct syscalls are detected, not intercepted.** Isolation for such calls is the
   AppContainer's (writes outside the sandbox fail instead of being redirected).
-- **TLS** is terminated for clients that offer `TLS_RSA_WITH_AES_128_GCM_SHA256` (every Windows
-  TLS client does) and validate certificates through crypt32. Programs with their own TLS
+- **TLS** is terminated for clients that offer TLS 1.3 `TLS_AES_128_GCM_SHA256`, TLS 1.2
+  `ECDHE_RSA_WITH_AES_128_GCM_SHA256` (x25519 or P-256) or `RSA_WITH_AES_128_GCM_SHA256` - every
+  Windows, .NET, OpenSSL and Go client does - and validate certificates through crypt32. Programs with their own TLS
   stack and certificate pinning (e.g. bundled OpenSSL) fail the handshake; the SNI is recorded.
 - **Clock warp** covers the Win32 / ntdll clock APIs; `RDTSC` and direct reads of
   `KUSER_SHARED_DATA` still show real time. Code that uses them (TSC pairs, `RDTSC`-`CPUID`-`RDTSC`,
