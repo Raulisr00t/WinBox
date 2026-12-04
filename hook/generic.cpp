@@ -33,7 +33,7 @@ bool Excluded(const char* name)
     for (const char* e : kExcluded)
         if (strcmp(e, name) == 0)
             return true;
-    // troubleshooting: WINBOX_SKIP_HOOKS=NtFoo,NtBar (see detours.cpp) applies here as well
+    // troubleshooting: WINBOX_SKIP_HOOKS=NtFoo,NtBar (see detours_common.cpp) applies here as well
     static char skip[2048] = "";
     static bool loaded = false;
     if (!loaded) {

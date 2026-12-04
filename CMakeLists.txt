@@ -18,7 +18,13 @@ add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/pe
 set(WB_SENSOR_SOURCES
     hook/dllmain.cpp
     hook/engine.cpp
-    hook/detours.cpp
+    hook/detours_common.cpp
+    hook/detours_fs.cpp
+    hook/detours_reg.cpp
+    hook/detours_proc.cpp
+    hook/detours_mem.cpp
+    hook/detours_sys.cpp
+    hook/detours_net.cpp
     hook/ipc.cpp
     hook/runtime.cpp
     hook/isolation.cpp
@@ -62,7 +68,13 @@ endif()
 add_library(winbox_hook SHARED
     hook/dllmain.cpp
     hook/engine.cpp
-    hook/detours.cpp
+    hook/detours_common.cpp
+    hook/detours_fs.cpp
+    hook/detours_reg.cpp
+    hook/detours_proc.cpp
+    hook/detours_mem.cpp
+    hook/detours_sys.cpp
+    hook/detours_net.cpp
     hook/ipc.cpp
     hook/runtime.cpp
     hook/isolation.cpp

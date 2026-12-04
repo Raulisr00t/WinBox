@@ -460,7 +460,8 @@ controller/   winbox.exe
 hook/         winbox_hook.dll, the sensor
   dllmain.cpp    bootstrap (boot block from the import table)
   engine.cpp     atomic stub patching for ntdll and win32u, trampolines, verification
-  detours.cpp    dedicated syscall detours (decoding, isolation, network rewrite, evasion)
+  detours.h      dedicated syscall detours, one module per area (decoding, isolation, evasion):
+  detours_fs.cpp / _reg / _proc / _mem / _sys / _net, and detours_common.cpp (helpers, installation)
   generic.cpp    log-only hooks for every other Nt* syscall (+ generic_thunk.asm)
   isolation.cpp  copy-on-write file system and registry, soft deletes, history
   dirmerge.cpp   merged directory listings
