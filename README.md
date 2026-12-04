@@ -429,7 +429,10 @@ sensor) - an inherent property of in-process user-mode monitoring.
 - **The user name is real** (it is part of every profile path); computer name, MachineGuid,
   ProductId, volume serials and MAC addresses are per-session values.
 - **The sensor is visible** to a determined sample (loaded module, patched stubs, instrumentation
-  callback). WinBox removes the obvious fingerprints (random pipe/container/registry names,
+  callback). It defends itself where it can: the program may not make its code or syscall
+  relays writable, write to, free or unmap them, nor suspend, terminate, redirect or queue APCs to
+  its threads - such calls are refused and reported (`Sensor.Tamper`, T1562.001); the DLL is
+  pinned. Direct syscalls bypass these checks (and are reported by the monitor). WinBox removes the obvious fingerprints (random pipe/container/registry names,
   public-looking fake IPs, NXDOMAIN for random names, real peer addresses, virtual file names
   for sandboxed handles, hidden helper process, neutral sample folder) but cannot hide itself
   from code that looks for it.

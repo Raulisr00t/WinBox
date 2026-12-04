@@ -152,14 +152,15 @@ Write-Host "`n=== api ===" -ForegroundColor Cyan
 $apiOut = Join-Path $work 'api'
 $apiPort = Get-Random -Minimum 20000 -Maximum 40000
 $srv = Start-Process $winbox -ArgumentList @('--serve', "$apiPort", '--out', $apiOut) -PassThru -WindowStyle Hidden
-for ($i = 0; $i -lt 40 -and -not (Test-Path (Join-Path $apiOut 'serve.token')); $i++) { Start-Sleep -Milliseconds 250 }
-$tok = Get-Content (Join-Path $apiOut 'serve.token') -Raw
+for ($i = 0; $i -lt 120 -and -not (Test-Path (Join-Path $apiOut 'serve.token')); $i++) { Start-Sleep -Milliseconds 250 }
+$tok = Get-Content (Join-Path $apiOut 'serve.token') -Raw -ErrorAction SilentlyContinue
+if (-not $tok) { $failures.Add("api: server did not start (exited: $($srv.HasExited))") }
 $h = @{ Authorization = "Bearer $tok" }
 $api = "http://127.0.0.1:$apiPort"
 $unauth = try { Invoke-WebRequest "$api/sessions" -UseBasicParsing | Out-Null; 'allowed' } catch { 'refused' }
-$sub = Invoke-RestMethod -Method Post -Headers $h -Uri ("$api/analyze?path=" + [uri]::EscapeDataString("$env:SystemRoot\System32\whoami.exe") + '&timeout=60')
+$sub = try { Invoke-RestMethod -Method Post -Headers $h -Uri ("$api/analyze?path=" + [uri]::EscapeDataString("$env:SystemRoot\System32\whoami.exe") + '&timeout=60') } catch { $null }
 $st = $null
-for ($i = 0; $i -lt 120; $i++) { $st = Invoke-RestMethod -Headers $h -Uri "$api/status/$($sub.id)"; if ($st.status -eq 'done') { break }; Start-Sleep -Milliseconds 500 }
+for ($i = 0; $sub -and $i -lt 120; $i++) { $st = Invoke-RestMethod -Headers $h -Uri "$api/status/$($sub.id)"; if ($st.status -eq 'done') { break }; Start-Sleep -Milliseconds 500 }
 $stix = try { Invoke-RestMethod -Headers $h -Uri "$api/stix/$($sub.id)" } catch { $null }
 $misp = try { Invoke-RestMethod -Headers $h -Uri "$api/misp/$($sub.id)" } catch { $null }
 Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
