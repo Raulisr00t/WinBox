@@ -30,6 +30,25 @@ struct EvidenceItem {
     std::vector<YaraHit> yara;  // built-in YARA rules that matched
 };
 
+// Something found in a process's code that is not a file of its own: timing checks the sensor
+// cannot hide (RDTSC, KUSER_SHARED_DATA reads). The session turns these into indicators.
+struct CodeFinding {
+    uint32_t     pid = 0;
+    std::wstring api;
+    std::wstring text;
+    std::string  attack;
+    int          severity = 2;
+};
+
+// Timing code in a block of x86 / x64 machine code (exposed for the tests and the fuzzer).
+struct TimingCode {
+    size_t    rdtscPairs = 0;  // two RDTSC / RDTSCP close together: a time measurement
+    size_t    cpuidPairs = 0;  // ... with CPUID between them: the VM-exit cost check
+    size_t    kuserReads = 0;  // absolute reads of KUSER_SHARED_DATA's clocks
+    long long firstRdtsc = -1, firstKuser = -1;
+};
+TimingCode FindTimingCode(const BYTE* d, size_t n);
+
 class Evidence {
 public:
     void SetYara(const YaraLite* y) { yara_ = y; }
@@ -44,6 +63,8 @@ public:
     // Hashes the files the program created or changed (the copy-on-write tree) and lists them.
     void CollectDroppedFiles(std::vector<EvidenceItem>* items);
     std::vector<EvidenceItem> All();
+    // Findings collected since the last call (scans of code during captures and exit scans).
+    std::vector<CodeFinding> TakeFindings();
 
 private:
     struct Region {
@@ -55,6 +76,8 @@ private:
                    const std::vector<BYTE>& data, uint64_t address, std::vector<EvidenceItem>* items,
                    const std::wstring& note = L"");
     bool IsOwn(uint32_t pid, uint64_t base);
+    // Scans code for timing checks; `where` names it, `delta` is added to offsets inside it.
+    void NoteTimingCode(uint32_t pid, const BYTE* d, size_t n, const std::wstring& where, uint64_t delta);
     void ScanForPe(HANDLE p, uint32_t pid, uint64_t base, size_t size, std::vector<EvidenceItem>* items);
 
     std::mutex                             mu_;
@@ -66,6 +89,8 @@ private:
     uint64_t                               totalBytes_ = 0;
     int                                    counter_ = 0;
     std::vector<EvidenceItem>              all_;
+    std::vector<CodeFinding>               findings_;
+    std::set<std::pair<uint32_t, std::wstring>> findingSeen_;  // (pid, kind): reported once
     std::map<std::wstring, std::wstring> planted_;
     const YaraLite* yara_ = nullptr;
 };

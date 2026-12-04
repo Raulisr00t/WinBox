@@ -785,6 +785,19 @@ void Session::OnCrash(uint32_t pid, DWORD code)
 void Session::OnEvidence(const std::vector<EvidenceItem>& items)
 {
     ReportYara(items);
+    for (const CodeFinding& f : evidence_.TakeFindings()) {
+        bool skipped = false;  // did this process have sleeps shortened? Then it can see the skip.
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (const Indicator& i : indicators_)
+                if (i.pid == f.pid && (i.text.find(L"long sleep") != std::wstring::npos ||
+                                       i.text.find(L"long wait") != std::wstring::npos ||
+                                       i.text.find(L"long timer") != std::wstring::npos))
+                    skipped = true;
+        }
+        ExternalIndicator(f.api, f.text + (skipped ? L" - this process had long sleeps shortened, which such code can notice" : L""),
+                          f.attack.c_str(), f.severity, f.pid);
+    }
     for (const EvidenceItem& it : items) {
         if (it.kind == L"file" || it.kind == L"buffer")
             continue;  // buffers: the sensor's own event names the file
@@ -1131,9 +1144,11 @@ void Session::ScanLive(const std::vector<DWORD>& pids)
 
 // ======================================================================= summary
 
-void Session::ExternalIndicator(const std::wstring& api, const std::wstring& text, const char* attack, int severity)
+void Session::ExternalIndicator(const std::wstring& api, const std::wstring& text, const char* attack, int severity,
+                                uint32_t pid)
 {
     WbEvent e{};
+    e.pid = pid;
     e.time = Now();
     e.flags = WB_F_SUSPICIOUS | WB_F_EVIDENCE;
     e.category = WB_CAT_SANDBOX;

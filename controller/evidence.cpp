@@ -266,6 +266,89 @@ std::wstring HeavensGateNote(const BYTE* d, size_t n)
     return b;
 }
 
+// Clocks the time warp cannot reach from user mode. Sleeps that WinBox shortens are hidden from
+// GetTickCount, QueryPerformanceCounter and the system time, but not from the CPU's time-stamp
+// counter or from KUSER_SHARED_DATA, the page the kernel keeps the clocks in. Code that reads
+// those directly is looking for exactly that discrepancy (or, with CPUID between two RDTSCs, for
+// the cost of a VM exit). Byte patterns, so both bitnesses are handled by one scan:
+//   rdtsc 0F 31, rdtscp 0F 01 F9, cpuid 0F A2; a pair is two TSC reads at most 96 bytes apart
+//   absolute reads of 0x7FFE0000 (tick count), 0x7FFE0008 (interrupt time), 0x7FFE0014 (system
+//   time), 0x7FFE0320 (tick count): x64 [disp32] (ModRM rm=100 + SIB 25), moffs (A1), x86
+//   ModRM [disp32] (mod 00 rm 101) after mov / add / sub / cmp / movq / fild, and
+//   mov reg, 7FFE0000h (the base, fields read relative to it)
+TimingCode FindTimingCode(const BYTE* d, size_t n)
+{
+    TimingCode t;
+    long long last = -1;
+    bool cpuid = false;
+    for (size_t i = 0; i + 2 <= n; ++i) {
+        if (d[i] != 0x0F)
+            continue;
+        if (d[i + 1] == 0xA2) {
+            cpuid = true;
+            continue;
+        }
+        const bool tsc = d[i + 1] == 0x31 || (i + 3 <= n && d[i + 1] == 0x01 && d[i + 2] == 0xF9);
+        if (!tsc)
+            continue;
+        if (last >= 0 && (long long)i - last <= 96) {
+            ++t.rdtscPairs;
+            if (cpuid)
+                ++t.cpuidPairs;
+            if (t.firstRdtsc < 0)
+                t.firstRdtsc = last;
+        }
+        last = (long long)i;
+        cpuid = false;
+    }
+    for (size_t i = 2; i + 4 <= n; ++i) {
+        if (d[i + 3] != 0x7F || d[i + 2] != 0xFE)
+            continue;
+        uint32_t v;
+        memcpy(&v, d + i, sizeof(v));
+        if (v != 0x7FFE0000 && v != 0x7FFE0008 && v != 0x7FFE0014 && v != 0x7FFE0320)
+            continue;
+        const BYTE p1 = d[i - 1], p2 = d[i - 2];
+        const bool sibAbs = p1 == 0x25 && (p2 & 0xC7) == 0x04;
+        const bool moffs = p1 == 0xA1;
+        const bool modrmAbs = (p1 & 0xC7) == 0x05 &&
+                              (p2 == 0x8B || p2 == 0x03 || p2 == 0x2B || p2 == 0x3B || p2 == 0x7E || p2 == 0xDF);
+        const bool base = v == 0x7FFE0000 && p1 >= 0xB8 && p1 <= 0xBF;
+        if (sibAbs || moffs || modrmAbs || base) {
+            ++t.kuserReads;
+            if (t.firstKuser < 0)
+                t.firstKuser = (long long)i;
+        }
+    }
+    return t;
+}
+
+void Evidence::NoteTimingCode(uint32_t pid, const BYTE* d, size_t n, const std::wstring& where, uint64_t delta)
+{
+    const TimingCode t = FindTimingCode(d, n);
+    auto add = [&](const std::wstring& what, const char* attack, int severity, long long at) {
+        if (!findingSeen_.insert({pid, what}).second)
+            return;  // once per process and kind
+        wchar_t off[32];
+        swprintf_s(off, L"+0x%llx", (unsigned long long)(delta + (uint64_t)at));
+        findings_.push_back({pid, L"Evasion.TimingCheck", what + L" at " + where + off, attack, severity});
+    };
+    if (t.cpuidPairs)
+        add(L"RDTSC around CPUID (VM-exit timing check)", "T1497.001", 3, t.firstRdtsc);
+    else if (t.rdtscPairs)
+        add(L"time measured with RDTSC (a clock the time warp cannot adjust)", "T1497.003", 2, t.firstRdtsc);
+    if (t.kuserReads)
+        add(L"clock read straight from KUSER_SHARED_DATA (bypasses the clock APIs)", "T1497.003", 2, t.firstKuser);
+}
+
+std::vector<CodeFinding> Evidence::TakeFindings()
+{
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<CodeFinding> out;
+    out.swap(findings_);
+    return out;
+}
+
 void Evidence::Init(const std::wstring& sessionDir)
 {
     dir_ = sessionDir;
@@ -403,6 +486,7 @@ bool Evidence::DumpAllocation(HANDLE p, uint32_t pid, uint64_t addr, const std::
     data.resize(used);
     if (!any || data.empty())
         return false;
+    NoteTimingCode(pid, data.data(), data.size(), L"private code 0x" + Hex(base), 0);
     std::wstring why = note;
     if (why.empty())
         why = HeavensGateNote(data.data(), data.size());
@@ -577,6 +661,7 @@ void Evidence::ExitScan(uint32_t pid, std::vector<EvidenceItem>* items)
             _wcsicmp(name.c_str(), L"winbox_hook32.dll") != 0 && _wcsicmp(name.c_str(), L"winbox_hook.dll") != 0) {
             std::vector<BYTE> code((size_t)m.RegionSize);
             if (ReadRemote(p, base, code.data(), code.size())) {
+                NoteTimingCode(pid, code.data(), code.size(), name, base - allocBase);
                 const std::wstring gate = HeavensGateNote(code.data(), code.size());
                 if (!gate.empty() && done.insert(base).second)
                     SaveBytes(pid, L"memory", L"exit-scan image code with a Heaven's Gate", name + L"_" + Hex(base), code, base,

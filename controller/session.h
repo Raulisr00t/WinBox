@@ -82,7 +82,8 @@ public:
     void ScanLive(const std::vector<DWORD>& pids);
     void Finish(const std::wstring& samplePath, const std::wstring& sampleSha, DWORD exitCode, bool killed);
     // Indicator from outside the event stream (e.g. a YARA match on collected evidence).
-    void ExternalIndicator(const std::wstring& api, const std::wstring& text, const char* attack, int severity);
+    void ExternalIndicator(const std::wstring& api, const std::wstring& text, const char* attack, int severity,
+                           uint32_t pid = 0);
     std::vector<EvidenceItem> CollectedEvidence() { return evidence_.All(); }
     void CollectDroppedFiles()
     {

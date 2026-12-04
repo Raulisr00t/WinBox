@@ -133,6 +133,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 | Process ghosting, doppelgänging, herpaderping | Image sections from delete-pending or transacted files, image files changed after section creation, `NtCreateProcessEx` (those children are followed and instrumented too) | T1055.013 |
 | Module stomping / phantom DLLs | Exit scan compares executable image pages with the file on disk (relocations and loader patches excluded); images without a file are reported | T1055 |
 | Sleep evasion | Long sleeps, waits and timers; those over 1 s are shortened **and the clocks advanced** (`GetTickCount`, QPC, system time) so the skip is not visible | T1497.003 |
+| Timing checks | Code that measures time where the warp cannot reach: `RDTSC` pairs, `RDTSC`-`CPUID`-`RDTSC` (VM-exit cost), direct reads of the `KUSER_SHARED_DATA` clocks - found in the program's image and unpacked code | T1497.001, T1497.003 |
 | VM / sandbox / analysis-tool checks | VirtualBox, VMware, QEMU, Sandboxie artefacts, firmware tables, debugger and monitoring-tool window classes | T1497.001, T1622 |
 | Anti-debug | Debug port / object / flags queries, `ThreadHideFromDebugger`, debug registers, kernel debugger queries | T1622 |
 | Persistence, credential access, discovery, impact | Built-in heuristics plus [detection rules](#detection-rules) (Run keys, services, scheduled tasks, LSASS, browser stores, shadow-copy deletion, LOLBins, ...) | various |
@@ -386,7 +387,9 @@ sensor) - an inherent property of in-process user-mode monitoring.
   TLS client does) and validate certificates through crypt32. Programs with their own TLS
   stack and certificate pinning (e.g. bundled OpenSSL) fail the handshake; the SNI is recorded.
 - **Clock warp** covers the Win32 / ntdll clock APIs; `RDTSC` and direct reads of
-  `KUSER_SHARED_DATA` still show real time.
+  `KUSER_SHARED_DATA` still show real time. Code that uses them (TSC pairs, `RDTSC`-`CPUID`-`RDTSC`,
+  absolute reads of the shared clocks) is found in the program's image and unpacked code and
+  reported - together with whether that process had sleeps shortened.
 - **Processes started outside the job** (services, WMI providers, the task scheduler, COM
   out-of-process servers) are not monitored - the *request* is recorded through the RPC/COM
   logging, and the AppContainer denies most of them.

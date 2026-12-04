@@ -79,6 +79,7 @@ Expect 'behavior' $b 'ransom note detected'             { param($r) HasIndicator
 Expect 'behavior' $b 'built-in YARA matched in memory'  { param($r) HasIndicator $r 'rule WinBox_Test_Sample matched' }
 Expect 'behavior' $b 'report.html written'              { param($r) Test-Path (Join-Path $r.Dir 'report.html') }
 Expect 'behavior' $b 'real registry untouched'          { param($r) -not (Test-Path 'HKCU:\Software\WinBoxSample') }
+Expect 'behavior' $b 'no false timing-check alarm'      { param($r) -not (HasIndicator $r 'Evasion.TimingCheck') }
 
 # ---------------------------------------------------------------- evasion suite
 # ---------------------------------------------------------------- the same sample as a 32-bit (WoW64) program
@@ -92,7 +93,7 @@ if (Test-Path (Join-Path $Bin 'behavior_sample32.exe')) {
     Expect 'wow64' $b32 'dropper fetched stage 2 over HTTP'    { param($r) $r.Report.iocs.urls -contains 'http://winbox-test.invalid/stage2.exe' }
     Expect 'wow64' $b32 '64-bit child of a 32-bit parent instrumented' { param($r) @($r.Report.processes | Where-Object { $_.image -like '*stage2.exe' -and $_.instrumented }).Count -ge 1 }
     Expect 'wow64' $b32 '32-bit cmd child instrumented'        { param($r) @($r.Report.processes | Where-Object { $_.image -like '*SysWOW64\cmd.exe' -and $_.instrumented }).Count -ge 1 }
-    Expect 'wow64' $b32 'no false gate / image alarms'         { param($r) -not (HasIndicator $r 'KERNELBASE') -and -not (HasIndicator $r 'differ from the file') -and -not (HasIndicator $r 'cross-process write') }
+    Expect 'wow64' $b32 'no false gate / image alarms'         { param($r) -not (HasIndicator $r 'KERNELBASE') -and -not (HasIndicator $r 'differ from the file') -and -not (HasIndicator $r 'cross-process write') -and -not (HasIndicator $r 'Evasion.TimingCheck') }
 } else {
     $failures.Add('wow64: behavior_sample32.exe missing (build.cmd builds it)')
 }
@@ -151,6 +152,9 @@ Expect 'evasion' $e 'AMSI bypass detected'             { param($r) HasIndicator 
 Expect 'evasion' $e 'AMSI content captured'            { param($r) @($r.Report.evidence | Where-Object { $_.kind -eq 'script' }).Count -ge 1 }
 Expect 'evasion' $e 'shellcode page dumped'            { param($r) @($r.Report.evidence | Where-Object { $_.kind -eq 'memory' }).Count -ge 1 }
 Expect 'evasion' $e 'long wait capped + flagged'       { param($r) HasIndicator $r 'long wait' }
+Expect 'evasion' $e 'RDTSC/CPUID timing check found'   { param($r) HasIndicator $r 'VM-exit timing check' }
+Expect 'evasion' $e 'KUSER_SHARED_DATA clock read found' { param($r) HasIndicator $r 'KUSER_SHARED_DATA' }
+Expect 'evasion' $e 'timing check linked to the cap'   { param($r) HasIndicator $r 'had long sleeps shortened' }
 Expect 'evasion' $e 'clocks advanced with the cap'     { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'GetTickCount64 says (59\d{4}|60\d{4}) ms passed, system time says (59\d{4}|60\d{4}) ms' }
 Expect 'evasion' $e 'random name got NXDOMAIN'         { param($r) HasIndicator $r 'NXDOMAIN' }
 Expect 'evasion' $e 'getpeername shows the real peer'  { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -notmatch 'getpeername -> 127\.0\.0\.1' }

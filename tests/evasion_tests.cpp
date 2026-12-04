@@ -13,6 +13,7 @@
 #include <amsi.h>
 #include <stdio.h>
 #include <string.h>
+#include <intrin.h>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ntdll.lib")
@@ -364,6 +365,15 @@ int main(int argc, char** argv)
                               (((ULONGLONG)f0.dwHighDateTime << 32) | f0.dwLowDateTime)) / 10000;
         printf("[evasion]   GetTickCount64 says %llu ms passed, system time says %llu ms\n", t1 - t0, ft);
         CloseHandle(ev);
+    }
+    Step("time: clocks the sensor cannot warp - RDTSC around CPUID (VM exit cost), KUSER_SHARED_DATA tick count");
+    {
+        int regs[4];
+        const unsigned long long c0 = __rdtsc();
+        __cpuid(regs, 0);
+        const unsigned long long c1 = __rdtsc();
+        const ULONGLONG ticks = *(volatile ULONGLONG*)0x7FFE0320;  // KUSER_SHARED_DATA.TickCountQuad
+        printf("[evasion]   cpuid took %llu cycles, shared tick count %llu\n", c1 - c0, ticks);
     }
 
     // ---------------------------------------------------------------- network fingerprints
