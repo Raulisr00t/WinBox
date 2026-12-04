@@ -11,12 +11,15 @@
 #include <windows.h>
 #include <winternl.h>
 #include <amsi.h>
+#include <wbemidl.h>
 #include <stdio.h>
 #include <string.h>
 #include <intrin.h>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ntdll.lib")
+#pragma comment(lib, "wbemuuid.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 static int g_tlsCallbackRan = 0;
 static DWORD g_tlsThread = 0;
@@ -533,6 +536,113 @@ int main(int argc, char** argv)
         printf("[evasion]   CoCreateInstance(Schedule.Service) hr=0x%08lX\n", (unsigned long)hr);
         if (unk)
             unk->Release();
+        CoUninitialize();
+    }
+    Step("wmi: the classic VM checks, the antivirus, and Win32_Process.Create (a sandbox that refuses WMI gives itself away)");
+    if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+        IWbemLocator* loc = nullptr;
+        IWbemServices* svc = nullptr;
+        BSTR cimv2 = SysAllocString(L"ROOT\\CIMV2");
+        HRESULT hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_IWbemLocator, (void**)&loc);
+        if (SUCCEEDED(hr))
+            hr = loc->ConnectServer(cimv2, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc);
+        printf("[evasion]   wmi connect hr=0x%08lX\n", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            hr = CoSetProxyBlanket(svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL,
+                                   RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+            printf("[evasion]   wmi proxy blanket hr=0x%08lX\n", (unsigned long)hr);
+            auto query = [&](IWbemServices* s, const wchar_t* wql, const wchar_t* prop, wchar_t* first, size_t cch) -> int {
+                BSTR lang = SysAllocString(L"WQL"), q = SysAllocString(wql);
+                IEnumWbemClassObject* e = nullptr;
+                int n = 0;
+                if (first)
+                    first[0] = 0;
+                if (SUCCEEDED(s->ExecQuery(lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &e))) {
+                    IWbemClassObject* o = nullptr;
+                    ULONG got = 0;
+                    while (e->Next(WBEM_INFINITE, 1, &o, &got) == WBEM_S_NO_ERROR && got) {
+                        VARIANT v;
+                        VariantInit(&v);
+                        if (first && !n && prop && SUCCEEDED(o->Get(prop, 0, &v, nullptr, nullptr))) {
+                            if (v.vt == VT_BSTR)
+                                wcsncpy_s(first, cch, v.bstrVal, _TRUNCATE);
+                            else if (v.vt == VT_I4)
+                                swprintf_s(first, cch, L"%ld", v.lVal);
+                        }
+                        VariantClear(&v);
+                        o->Release();
+                        ++n;
+                    }
+                    e->Release();
+                }
+                SysFreeString(lang);
+                SysFreeString(q);
+                return n;
+            };
+            wchar_t model[128], cores[32], mem[32], tmp[8];
+            query(svc, L"SELECT * FROM Win32_ComputerSystem", L"Model", model, _countof(model));
+            query(svc, L"SELECT NumberOfLogicalProcessors FROM Win32_ComputerSystem", L"NumberOfLogicalProcessors", cores, _countof(cores));
+            query(svc, L"SELECT * FROM Win32_ComputerSystem", L"TotalPhysicalMemory", mem, _countof(mem));
+            const int fans = query(svc, L"SELECT * FROM Win32_Fan", nullptr, nullptr, 0);
+            const int helpers = query(svc, L"SELECT * FROM Win32_Process WHERE Name = 'winbox_fakenet.exe' OR Name LIKE 'vmtoolsd%'", nullptr, nullptr, 0);
+            wchar_t selfQuery[96];
+            swprintf_s(selfQuery, L"SELECT Name FROM Win32_Process WHERE ProcessId = %lu AND NOT Name IS NULL", GetCurrentProcessId());
+            const int self = query(svc, selfQuery, L"Name", tmp, _countof(tmp));
+            // one short, flushed line per value: the sandbox's event lines share this console
+            printf("[evasion]   wmi model=%ls\n", model);
+            fflush(stdout);
+            printf("[evasion]   wmi cores=%ls\n", cores);
+            fflush(stdout);
+            printf("[evasion]   wmi memory=%ls\n", mem);
+            fflush(stdout);
+            printf("[evasion]   wmi fans=%d\n", fans);
+            fflush(stdout);
+            printf("[evasion]   wmi helpers=%d self=%d\n", helpers, self);
+            fflush(stdout);
+
+            // Win32_Process.Create, the way scripts and droppers hand off their next stage
+            BSTR clsName = SysAllocString(L"Win32_Process"), create = SysAllocString(L"Create");
+            IWbemClassObject *cls = nullptr, *inSig = nullptr, *inst = nullptr, *outp = nullptr;
+            long rv = -1;
+            if (SUCCEEDED(svc->GetObject(clsName, 0, nullptr, &cls, nullptr)) && SUCCEEDED(cls->GetMethod(create, 0, &inSig, nullptr)) &&
+                SUCCEEDED(inSig->SpawnInstance(0, &inst))) {
+                VARIANT v;
+                VariantInit(&v);
+                v.vt = VT_BSTR;
+                v.bstrVal = SysAllocString(L"cmd.exe /c echo wmi-create-ok");
+                inst->Put(L"CommandLine", 0, &v, 0);
+                VariantClear(&v);
+                if (SUCCEEDED(svc->ExecMethod(clsName, create, 0, nullptr, inst, &outp, nullptr)) && outp) {
+                    VariantInit(&v);
+                    if (SUCCEEDED(outp->Get(L"ReturnValue", 0, &v, nullptr, nullptr)) && v.vt == VT_I4)
+                        rv = v.lVal;
+                    outp->Release();
+                }
+            }
+            printf("[evasion]   wmi Win32_Process.Create ReturnValue=%ld\n", rv);
+            if (cls)
+                cls->Release();
+            if (inSig)
+                inSig->Release();
+            if (inst)
+                inst->Release();
+            SysFreeString(clsName);
+            SysFreeString(create);
+            svc->Release();
+
+            BSTR sc = SysAllocString(L"ROOT\\SecurityCenter2");
+            IWbemServices* sec = nullptr;
+            wchar_t av[64] = L"";
+            if (SUCCEEDED(loc->ConnectServer(sc, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &sec))) {
+                query(sec, L"SELECT * FROM AntiVirusProduct", L"displayName", av, _countof(av));
+                sec->Release();
+            }
+            printf("[evasion]   wmi antivirus: %ls\n", av);
+            SysFreeString(sc);
+        }
+        if (loc)
+            loc->Release();
+        SysFreeString(cimv2);
         CoUninitialize();
     }
 

@@ -12,6 +12,8 @@
 //                                         replaced (hardware profile), like in the registry
 // Classic VM / sandbox checks (Win32_ComputerSystem, Win32_BIOS, thermal zones, fans, ...) and
 // security-product discovery (root\SecurityCenter2) are tagged.
+// ConnectServer to a local namespace fails inside an AppContainer; then the program gets the
+// WMI broker's emulated machine instead (wmibroker.cpp), and its events say so.
 #include "sensor.h"
 #include <objbase.h>
 #include <oleauto.h>
@@ -154,7 +156,7 @@ HRESULT STDMETHODCALLTYPE H_Next(void* self, long timeout, ULONG count, void** o
     return hr;
 }
 
-void LogQuery(const char* api, BSTR lang, BSTR query, HRESULT hr, void* ret)
+void LogQuery(const char* api, BSTR lang, BSTR query, HRESULT hr, void* ret, bool emulated = false)
 {
     WbGuard g;
     if (!g)
@@ -166,6 +168,8 @@ void LogQuery(const char* api, BSTR lang, BSTR query, HRESULT hr, void* ret)
     ev.Begin(api, WB_CAT_RPC, hr, ret);
     ev.Add(L"%ls: %ls", l[0] ? l : L"WQL", q);
     Classify(ev, q);
+    if (emulated)
+        ev.Flag(WB_F_MODIFIED, L"answered by the WMI emulation");
     if (ev.systemOrigin && !(ev.e.flags & WB_F_SUSPICIOUS))
         ev.e.flags |= WB_F_TRACE;
     ev.Send();
@@ -188,7 +192,7 @@ QUERY_DETOUR(ExecQueryAsync, kExecQueryAsync, false)
 QUERY_DETOUR(ExecNotificationQuery, kExecNotif, false)
 QUERY_DETOUR(ExecNotificationQueryAsync, kExecNotifAsync, false)
 
-void LogMethod(BSTR path, BSTR method, HRESULT hr, void* ret)
+void LogMethod(BSTR path, BSTR method, HRESULT hr, void* ret, bool emulated = false)
 {
     WbGuard g;
     if (!g)
@@ -207,6 +211,8 @@ void LogMethod(BSTR path, BSTR method, HRESULT hr, void* ret)
         ev.Flag(WB_F_SUSPICIOUS, L"registry through WMI", "T1112");
     else
         Classify(ev, p);
+    if (emulated)
+        ev.Flag(WB_F_MODIFIED, L"answered by the WMI emulation");
     ev.Send();
 }
 
@@ -240,7 +246,7 @@ void ClassOf(void* inst, wchar_t* cls, size_t cch)
     }
 }
 
-void LogPut(void* inst, HRESULT hr, void* ret)
+void LogPut(void* inst, HRESULT hr, void* ret, bool emulated = false)
 {
     WbGuard g;
     if (!g)
@@ -251,6 +257,8 @@ void LogPut(void* inst, HRESULT hr, void* ret)
     ev.Begin("WMI.PutInstance", WB_CAT_RPC, hr, ret);
     ev.Add(L"instance of %ls", cls);
     Classify(ev, cls);
+    if (emulated)
+        ev.Flag(WB_F_MODIFIED, L"answered by the WMI emulation");
     ev.Send();
 }
 
@@ -268,13 +276,37 @@ HRESULT STDMETHODCALLTYPE H_PutInstanceAsync(void* self, void* inst, long flags,
     return hr;
 }
 
+bool StoreOut(void** out, void* v)
+{
+    __try {
+        *out = v;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 HRESULT STDMETHODCALLTYPE H_ConnectServer(void* self, BSTR ns, BSTR user, BSTR pw, BSTR locale, long flags, BSTR authority,
                                           void* ctx, void** out)
 {
-    const HRESULT hr = ((ConnectServer_t)Original(self, kConnect))(self, ns, user, pw, locale, flags, authority, ctx, out);
+    HRESULT hr = ((ConnectServer_t)Original(self, kConnect))(self, ns, user, pw, locale, flags, authority, ctx, out);
     void* svc = nullptr;
-    if (SUCCEEDED(hr) && out && WbSafeRead(out, svc) && svc)
+    bool emulated = false;
+    if (SUCCEEDED(hr) && out && WbSafeRead(out, svc) && svc) {
         PatchServices(svc);
+    } else if (FAILED(hr) && out) {
+        // refused (AppContainer): a real machine always answers a local query - the broker does
+        wchar_t n[200];
+        Text(ns, n, _countof(n));
+        if (SUCCEEDED(WbWmiBrokerConnect(n, &svc))) {
+            if (StoreOut(out, svc)) {
+                hr = S_OK;
+                emulated = true;
+            } else {
+                ((IUnknown*)svc)->Release();
+            }
+        }
+    }
     WbGuard g;
     if (g) {
         wchar_t n[200];
@@ -282,9 +314,12 @@ HRESULT STDMETHODCALLTYPE H_ConnectServer(void* self, BSTR ns, BSTR user, BSTR p
         WbEv ev;
         ev.Begin("WMI.ConnectServer", WB_CAT_RPC, hr, _ReturnAddress());
         ev.Add(L"namespace %ls", n);
+        if (emulated)
+            ev.Flag(WB_F_MODIFIED, L"answered by the WMI emulation");
         if (WbContainsI(n, L"SecurityCenter"))
             ev.Flag(WB_F_SUSPICIOUS, L"security software discovery (WMI)", "T1518.001");
-        else if (WbContainsI(n, L"\\\\") && !WbContainsI(n, L"\\\\.\\") && !WbContainsI(n, L"localhost"))
+        else if (WbContainsI(n, L"\\\\") && !WbContainsI(n, L"\\\\.\\") && !WbContainsI(n, L"localhost") &&
+                 !WbContainsI(n, WbIdComputerName()))
             ev.Flag(WB_F_SUSPICIOUS, L"remote WMI", "T1047");
         else if (ev.systemOrigin)
             ev.e.flags |= WB_F_TRACE;
@@ -312,6 +347,17 @@ void PatchEnum(void* e)
 }
 
 }  // namespace
+
+// Logging for the WMI broker's own IWbemServices (always "emulated").
+void WbWmiLogQuery(const char* api, const wchar_t* lang, const wchar_t* query, HRESULT hr, void* ret)
+{
+    LogQuery(api, (BSTR)lang, (BSTR)query, hr, ret, true);
+}
+void WbWmiLogMethod(const wchar_t* path, const wchar_t* method, HRESULT hr, void* ret)
+{
+    LogMethod((BSTR)path, (BSTR)method, hr, ret, true);
+}
+void WbWmiLogPut(void* instance, HRESULT hr, void* ret) { LogPut(instance, hr, ret, true); }
 
 // After CoCreateInstance(Ex) / CoGetClassObject+CreateInstance: a WbemLocator gets watched.
 void WbWmiOnCreated(REFCLSID clsid, void* obj)

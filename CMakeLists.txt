@@ -38,6 +38,7 @@ set(WB_SENSOR_SOURCES
     hook/tlsaccept.cpp
     hook/evasion.cpp
     hook/wmi.cpp
+    hook/wmibroker.cpp
     hook/user.cpp
     hook/identity.cpp
 )
@@ -84,6 +85,7 @@ add_library(winbox_hook SHARED
     hook/tlsaccept.cpp
     hook/evasion.cpp
     hook/wmi.cpp
+    hook/wmibroker.cpp
     hook/user.cpp
     hook/identity.cpp
 )

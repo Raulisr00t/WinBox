@@ -185,6 +185,10 @@ Expect 'evasion' $e 'keyboard hook detected'           { param($r) HasIndicator 
 Expect 'evasion' $e 'clipboard read detected'          { param($r) HasIndicator $r 'clipboard read' }
 Expect 'evasion' $e 'screen capture detected'          { param($r) HasIndicator $r 'screen capture' }
 Expect 'evasion' $e 'analysis-tool probing detected'   { param($r) HasIndicator $r 'analysis tools' }
+Expect 'evasion' $e 'WMI answered by the emulation'    { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'wmi connect hr=0x00000000' -and (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'wmi proxy blanket hr=0x00000000' }
+Expect 'evasion' $e 'WMI: a believable machine'        { param($r) $c = Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw; $c -match 'wmi helpers=0 self=1' -and $c -match 'wmi fans=1' -and $c -match 'wmi model=OptiPlex 7090' -and $c -match 'wmi cores=(\d+)' -and [int]$Matches[1] -ge 32 -and $c -match 'wmi memory=(\d+)' -and [int64]$Matches[1] -ge 500GB }
+Expect 'evasion' $e 'WMI: Win32_Process.Create runs in the sandbox' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'Win32_Process.Create ReturnValue=0' -and $r.Events -match 'NtCreateUserProcess[^\n]*wmi-create-ok' -and (HasIndicator $r 'process created through WMI') }
+Expect 'evasion' $e 'WMI: antivirus and VM checks logged' { param($r) (Get-Content (Join-Path $work 'evasion_tests.console.txt') -Raw) -match 'wmi antivirus: Windows Defender' -and (HasIndicator $r 'security software discovery (WMI)') -and (HasIndicator $r 'vm-check (WMI)') }
 Expect 'evasion' $e 'Task Scheduler COM detected'      { param($r) HasIndicator $r 'Schedule.Service' }
 Expect 'evasion' $e 'self-deleted payload preserved'   { param($r) @($r.Report.evidence | Where-Object { $_.kind -eq 'file' -and $_.path -like '*winbox_payload.dll' }).Count -ge 1 }
 Expect 'evasion' $e 'no false "modified image" alarms' { param($r) -not (HasIndicator $r 'modified image code') }
@@ -205,7 +209,8 @@ function Invoke-Program([string]$name, [string[]]$command) {
     $out | Out-File (Join-Path $work "$name.console.txt") -Encoding utf8
     $report = Join-Path $dir 'report.json'
     if (-not (Test-Path $report)) { $failures.Add("${name}: no report.json"); return $null }
-    [pscustomobject]@{ Dir = $dir; Report = Get-Content $report -Raw | ConvertFrom-Json; Output = $out }
+    [pscustomobject]@{ Dir = $dir; Report = Get-Content $report -Raw | ConvertFrom-Json; Output = $out
+                       Events = Get-Content (Join-Path $dir 'events.jsonl') -Raw }
 }
 
 # ---------------------------------------------------------------- diff of two runs
@@ -223,6 +228,8 @@ $w = Invoke-Program 'wmi' @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\pow
 Start-Sleep -Seconds 2
 Expect 'wmi' $w 'AV discovery through WMI recorded'  { param($r) HasIndicator $r 'security software discovery (WMI)' }
 Expect 'wmi' $w 'no process started outside via WMI' { -not (Test-Path $wmiMarker) }
+Expect 'wmi' $w 'PowerShell WMI answered by the emulation' { param($r) $r.Events -match '"api":"WMI.ExecQuery"[^\n]*AntiVirusProduct[^\n]*answered by the WMI emulation' }
+Expect 'wmi' $w '[wmiclass] Create ran inside the sandbox' { param($r) $r.Events -match '"api":"NtCreateUserProcess"[^\n]*winbox_wmi_' }
 Remove-Item $wmiMarker -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------- .NET assembly loaded from bytes

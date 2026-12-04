@@ -248,7 +248,7 @@ What every run does:
 | Programs | x64 and 32-bit (WoW64); `.ps1 .js .vbs .hta .bat .msi .chm .lnk .dll` and associated documents (`.docx`, `.pdf` ...) open in their program; a copy runs from a neutral folder unless it is installed software |
 | Isolation | own AppContainer, copy-on-write files and registry, job object (no clipboard, no desktop switching), private desktop (Ctrl+Alt+B to look at it; GUI programs are shown), no images from network shares, no legacy extension points |
 | Network | simulated internet: DNS, HTTP, TLS terminated (the sample accepts only this session's certificates), mail / FTP / IRC greetings, pcap; random-looking names get NXDOMAIN |
-| Anti-evasion | believable hardware (at least 4 cores, 8 GB, 256 GB disk, 2-9 h uptime), VM traces hidden, a different computer name / MachineGuid / volume serials / MACs each session, a used-looking profile, a simulated user (cursor, input, dialogs answered), sleeps longer than 1 s shortened with all clocks advanced to match |
+| Anti-evasion | believable hardware (at least 4 cores, 8 GB, 256 GB disk, 2-9 h uptime), VM traces hidden, a different computer name / MachineGuid / volume serials / MACs each session, a used-looking profile, a simulated user (cursor, input, dialogs answered), WMI answered by an emulated Dell desktop (fans, thermal zones, Defender; `Win32_Process.Create` runs in the sandbox), sleeps longer than 1 s shortened with all clocks advanced to match |
 | Tracing | every ntdll and win32u syscall, decoded file / registry / process / memory / network / UI / RPC / COM / WMI activity, AMSI content, call-stack origin |
 | Detection | direct / indirect syscalls (and the WoW64 gate), unhooking, call-stack and thread-start spoofing, hardware-breakpoint / PAGE_GUARD / VEH hooking, unpacking, sleep obfuscation, injection, honeytokens, ransomware, clippers, detection rules (`rules\default.rules`) |
 | Evidence | memory dumps (PE images rebuilt for disassemblers), decrypted / decompressed buffers, scripts, in-memory .NET assemblies, dropped files, YARA (`rules\*.yar`, built-in engine) on all of it |
@@ -371,9 +371,11 @@ sensor) - an inherent property of in-process user-mode monitoring.
 - **x64 Windows hosts.** x64 and 32-bit (WoW64) programs are instrumented; ARM64 is not.
   In 32-bit programs, Heaven's Gate code (its own far jump to 64-bit mode) is found by the exit
   scan, not stopped.
-- **WMI is refused to AppContainers.** Connection attempts and namespaces are recorded
-  (`root\SecurityCenter2` = security-software discovery); the query / method / persistence hooks
-  only see traffic where WMI is reachable.
+- **WMI is emulated, not real.** AppContainers may not reach the WMI service, so local
+  `ConnectServer` calls get the sensor's own broker: the common hardware, OS, process, network,
+  SecurityCenter2, Defender and thermal classes, WQL with `WHERE`, `Win32_Process.Create`
+  (run in the sandbox) and `GetOwner`. Classes outside the model return no instances. The CIM
+  cmdlets (`Get-CimInstance`, MI / WinRM) are not emulated and fail with "access denied".
 - **The user name is real** (it is part of every profile path); computer name, MachineGuid,
   ProductId, volume serials and MAC addresses are per-session values.
 - **The sensor is visible** to a determined sample (loaded module, patched stubs, instrumentation
@@ -434,6 +436,8 @@ hook/         winbox_hook.dll, the sensor
   dns.cpp        resolver hooks, NXDOMAIN policy, getpeername
   amsi.cpp       AMSI content capture
   rpc.cpp        RPC interfaces and COM classes (+ precall_thunk.asm)
+  wmi.cpp        WMI queries, methods, subscriptions (vtable hooks)
+  wmibroker.cpp  emulated WMI for the sandbox (IWbemServices, WQL, the machine model)
   ui.cpp         win32u: keyboard, clipboard, screen, window probing
   timewarp.cpp   sleep/wait capping support and clock warp
   memory.cpp     evidence requests, sensor-owned / JIT regions
@@ -452,7 +456,8 @@ tests/        behavior_sample, evasion_tests, proto_fuzz, run_tests.ps1
 Done since the first roadmap: TLS termination, 32-bit programs, a private desktop, believable
 hardware / identity / used profile, honeytokens, decrypted-buffer capture, unpacking and
 sleep-obfuscation detection, call-stack / thread-start spoofing, hook-free bypass detection,
-batch mode, a REST API with STIX / MISP export, built-in YARA, documents as samples, run diffs.
+batch mode, a REST API with STIX / MISP export, built-in YARA, documents as samples, run diffs,
+a WMI broker.
 
 1. **Kernel components** (the user-mode limits above): image-load notification + kernel APC
    injection, a file-system minifilter and registry callbacks for copy-on-write that direct
@@ -460,8 +465,7 @@ batch mode, a REST API with STIX / MISP export, built-in YARA, documents as samp
    work started through services / WMI / the task scheduler, `ObRegisterCallbacks` to protect
    the sensor.
 2. **ETW consumer** (administrator mode) for processes started outside the job.
-3. **WMI broker**: answer WMI queries from inside the sandbox with an emulated, believable
-   machine instead of "access denied".
+3. **MI / CIM emulation**: the WMI broker for `Get-CimInstance` and other MI clients.
 4. **Hyper-V micro-VM backend**: snapshot-restored VM per analysis, EPT-based syscall tracing
    with no artefacts in the guest.
 

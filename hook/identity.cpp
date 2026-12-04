@@ -147,6 +147,26 @@ void WbIdInit()
     WbInfo(L"identity: this session's machine is \"%ls\"", g_fakeName);
 }
 
+const wchar_t* WbIdComputerName()
+{
+    if (!g_realName[0]) {
+        DWORD n = _countof(g_realName);
+        GetComputerNameW(g_realName, &n);
+    }
+    return Active() && g_fakeName[0] ? g_fakeName : g_realName;
+}
+
+// Stable within a session; without identity randomisation, stable per machine.
+uint32_t WbIdValue(uint32_t salt)
+{
+    if (Active())
+        return Rand(salt);
+    uint32_t h = 2166136261u;
+    for (const wchar_t* c = WbIdComputerName(); *c; ++c)
+        h = (h ^ (uint32_t)*c) * 16777619u;
+    return Mix(h ^ Mix(salt));
+}
+
 // Registry value data of identity values (same length as the real data).
 void WbIdFixValue(const wchar_t* key, PCUNICODE_STRING valueName, ULONG cls, PVOID info, ULONG length)
 {

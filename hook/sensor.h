@@ -167,12 +167,18 @@ bool     WbHwActive();
 void     WbHwInit();
 void     WbEvasionInit();
 void     WbIdInit();                                       // identity.cpp
+const wchar_t* WbIdComputerName();                         // the session's computer name
+uint32_t WbIdValue(uint32_t salt);                         // a stable per-session pseudo-random value
 void     WbIdFixValue(const wchar_t* key, PCUNICODE_STRING valueName, ULONG cls, PVOID info, ULONG length);
 void     WbIdFixVolume(ULONG cls, PVOID info, ULONG length);
 void     WbIdFixMac(BYTE* mac, ULONG len);
 void     WbUserInit();                                     // user.cpp: cursor / input / clipboard
 void     WbUserOnModule(HMODULE module, const wchar_t* baseName);
 void     WbWmiOnCreated(REFCLSID clsid, void* obj);          // wmi.cpp: a WbemLocator was created
+void     WbWmiLogQuery(const char* api, const wchar_t* lang, const wchar_t* query, HRESULT hr, void* ret);  // wmi.cpp
+void     WbWmiLogMethod(const wchar_t* path, const wchar_t* method, HRESULT hr, void* ret);
+void     WbWmiLogPut(void* instance, HRESULT hr, void* ret);
+HRESULT  WbWmiBrokerConnect(const wchar_t* ns, void** services);  // wmibroker.cpp: the emulated machine
 void     WbHwScrubW(wchar_t* s, size_t n);                                  // evasion.cpp: VEH registration
 void     WbTlsInit();                                      // tlsaccept.cpp
 void     WbTlsOnModule(HMODULE module, const wchar_t* baseName);
