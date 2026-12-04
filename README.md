@@ -209,8 +209,8 @@ read of caller memory is SEH-protected.
 
 | Path | Contents |
 |---|---|
-| `report.html` | Human-readable report: verdict, ATT&CK techniques, indicators, process tree, evidence, network, files, registry |
-| `report.json` | The same, machine-readable |
+| `report.html` | Human-readable report: verdict, ATT&CK techniques, indicators, process tree, behaviour graph (which process dropped which file, which dropped file ran, what each reached, persisted or injected into), evidence, network, files, registry |
+| `report.json` | The same, machine-readable (the graph as `graph.nodes` / `graph.edges`) |
 | `iocs.txt` | Domains, URLs, endpoints, mutexes, SHA-256 of PE evidence |
 | `events.jsonl` | Every event (see [Output formats](#output-formats)) |
 | `evidence\memory\`, `evidence\scripts\` | Memory dumps and AMSI content (collected by the controller) |

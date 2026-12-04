@@ -46,6 +46,11 @@ main{max-width:1180px;margin:0 auto;padding:24px 16px 64px}h1{font-size:22px;mar
 .muted{color:var(--muted)}.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin:10px 0}
 .verdict{display:flex;gap:24px;flex-wrap:wrap;align-items:center}.big{font-size:28px;font-weight:600}
 .sev-3{color:var(--hi)}.sev-2{color:var(--med)}.sev-1{color:var(--low)}.ok{color:var(--ok)}
+.graph text{font:11px Consolas,"Cascadia Mono",monospace;fill:var(--fg)}.graph .g-tag{font-weight:700}.graph .g-more{fill:var(--muted)}
+.g-box{fill:var(--card);stroke:var(--fg);stroke-width:1.2}.g-out{stroke-dasharray:3 2;stroke:var(--muted)}.g-chip{fill:var(--card);stroke-width:1.2}
+.g-file{stroke:var(--med)}.g-net{stroke:var(--low)}.g-reg{stroke:var(--hi)}.g-run{stroke:var(--hi);stroke-width:2.2}
+.g-edge,.g-tree{fill:none;stroke:var(--line);stroke-width:1.2}.g-exec{fill:none;stroke:var(--hi);stroke-width:1.6;stroke-dasharray:6 3}
+.g-inj{fill:none;stroke:var(--hi);stroke-width:1.6}.g-arrowhead{fill:var(--hi)}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--muted);font-weight:600}td.mono,code,.mono{font-family:Consolas,"Cascadia Mono",monospace;font-size:12px;word-break:break-all}
 .tag{display:inline-block;padding:1px 6px;border-radius:4px;background:var(--code);font-size:11px;margin:0 4px 2px 0}
@@ -103,7 +108,10 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
              ",\"instrumented\":" + (p.instrumented ? "true" : "false") + "}";
         first = false;
     }
-    j += "\n],\n\"iocs\":{\"domains\":" + JsonArray(domains_) + ",\"urls\":" + JsonArray(urls_) + ",\"endpoints\":" +
+    std::string graphJson;
+    std::wstring graphHtml;
+    WriteGraph(&graphJson, &graphHtml);
+    j += "\n],\n\"graph\":" + graphJson + ",\n\"iocs\":{\"domains\":" + JsonArray(domains_) + ",\"urls\":" + JsonArray(urls_) + ",\"endpoints\":" +
          JsonArray(ips_) + ",\"mutexes\":" + JsonArray(mutexes_) + "},\n";
     j += "\"files\":{\"written\":" + JsonArray(filesWritten_) + ",\"deleted\":" + JsonArray(filesDeleted_) +
          ",\"renamed\":" + JsonArray(filesRenamed_) + "},\n";
@@ -215,6 +223,7 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
         if (!procs_.count(p.ppid) || p.ppid == pid)
             node(pid);
     h += L"</ul></div>";
+    h += L"<h2>Behaviour graph</h2>" + graphHtml;
 
     // evidence
     h += L"<h2>Evidence</h2>";
@@ -267,4 +276,241 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
     h += L"</main></body></html>";
     const std::string html = Utf8(h);
     WriteWholeFile(opts_.sessionDir + L"\\report.html", html.data(), html.size());
+}
+
+// ======================================================================= behaviour graph
+//
+// Who did what to the outside of itself, and how it chains: process -> started -> process,
+// process -> wrote -> file, file -> was started as -> process (a dropped stage running),
+// process -> reached -> URL / server / endpoint, process -> set -> persistence value,
+// process -> injected into -> process. report.json gets every node and edge; report.html an
+// SVG (no script, works offline) with the processes as a tree on the left and what each one
+// touched on the right - dropped files that ran are linked back to the process they became.
+
+namespace {
+
+std::wstring Key(std::wstring p)
+{
+    for (size_t pos; (pos = p.find(L"\\??\\")) != std::wstring::npos;)
+        p.erase(pos, 4);
+    for (wchar_t& c : p)
+        c = (wchar_t)towlower(c);
+    return p;
+}
+
+bool Interesting(const std::wstring& path)  // files worth a node even when nothing ran them
+{
+    static const wchar_t* const kExt[] = {L".exe", L".dll", L".scr", L".sys", L".ps1", L".bat", L".cmd", L".vbs", L".js",
+                                          L".jse", L".hta", L".lnk", L".msi", L".com", L".cpl", L".wsf", L".jar", L".txt"};
+    const std::wstring k = Key(path);
+    for (const wchar_t* e : kExt) {
+        const size_t n = wcslen(e);
+        if (k.size() > n && k.compare(k.size() - n, n, e) == 0)
+            return true;
+    }
+    return false;
+}
+
+std::wstring Shorten(const std::wstring& s, size_t n)
+{
+    return s.size() <= n ? s : s.substr(0, n / 3) + L"…" + s.substr(s.size() - (n - n / 3 - 1));
+}
+
+std::wstring BaseOf(const std::wstring& p)
+{
+    const size_t s = p.find_last_of(L"\\/");
+    return s == std::wstring::npos ? p : p.substr(s + 1);
+}
+
+}  // namespace
+
+void Session::WriteGraph(std::string* json, std::wstring* html)
+{
+    // processes in tree order (depth-first from the roots)
+    std::vector<std::pair<uint32_t, int>> order;
+    std::set<uint32_t> seen;
+    std::function<void(uint32_t, int)> walk = [&](uint32_t pid, int depth) {
+        if (!seen.insert(pid).second)
+            return;
+        order.push_back({pid, depth});
+        for (const auto& [cpid, c] : procs_)
+            if (c.ppid == pid && cpid != pid)
+                walk(cpid, depth + 1);
+    };
+    for (const auto& [pid, p] : procs_)
+        if (!procs_.count(p.ppid) || p.ppid == pid)
+            walk(pid, 0);
+    for (const auto& [pid, p] : procs_)  // cycles: whatever is left
+        walk(pid, 0);
+
+    // dropped files that later ran: file key -> the process it became
+    std::map<std::wstring, uint32_t> ranAs;
+    std::set<std::wstring> written;
+    for (const auto& [pid, p] : procs_)
+        for (const auto& f : p.wrote)
+            written.insert(Key(f));
+    for (const auto& [pid, p] : procs_)
+        if (!p.image.empty() && written.count(Key(p.image)))
+            ranAs[Key(p.image)] = pid;
+
+    // ---- JSON: nodes and edges
+    std::string j = "{\"nodes\":[";
+    std::string edges;
+    bool firstNode = true, firstEdge = true;
+    auto node = [&](const std::string& id, const char* type, const std::wstring& label) {
+        j += std::string(firstNode ? "" : ",") + "\n {\"id\":" + JsonStrA(id.c_str()) + ",\"type\":\"" + type + "\",\"label\":" +
+             JsonStr(label) + "}";
+        firstNode = false;
+    };
+    auto edge = [&](const std::string& from, const std::string& to, const char* type) {
+        edges += std::string(firstEdge ? "" : ",") + "\n {\"from\":" + JsonStrA(from.c_str()) + ",\"to\":" + JsonStrA(to.c_str()) +
+                 ",\"type\":\"" + type + "\"}";
+        firstEdge = false;
+    };
+    std::map<std::wstring, std::string> artifactIds;
+    auto artifact = [&](const char* type, const std::wstring& label) {
+        const std::wstring k = Widen(type) + L":" + Key(label);
+        auto it = artifactIds.find(k);
+        if (it != artifactIds.end())
+            return it->second;
+        const std::string id = std::string(type).substr(0, 1) + std::to_string(artifactIds.size() + 1);
+        artifactIds[k] = id;
+        node(id, type, label);
+        return id;
+    };
+    for (const auto& [pid, depth] : order) {
+        const Proc& p = procs_[pid];
+        node("p" + std::to_string(pid), "process", std::to_wstring(pid) + L" " + (p.image.empty() ? L"?" : Pretty(p.image)));
+    }
+    for (const auto& [pid, depth] : order) {
+        const Proc& p = procs_[pid];
+        const std::string me = "p" + std::to_string(pid);
+        if (procs_.count(p.ppid) && p.ppid != pid)
+            edge("p" + std::to_string(p.ppid), me, "started");
+        size_t files = 0;
+        for (const auto& f : p.wrote) {
+            const auto ran = ranAs.find(Key(f));
+            if (ran == ranAs.end() && (!Interesting(f) || ++files > 200))
+                continue;
+            const std::string id = artifact("file", Pretty(f));
+            edge(me, id, "wrote");
+            if (ran != ranAs.end())
+                edge(id, "p" + std::to_string(ran->second), "executed");
+        }
+        for (const auto& n : p.net)
+            edge(me, artifact("network", n), "connected");
+        for (const auto& r : p.persist)
+            edge(me, artifact("registry", r), "persisted");
+        for (uint32_t t : p.injected)
+            if (procs_.count(t))
+                edge(me, "p" + std::to_string(t), "injected");
+    }
+    j += "\n],\"edges\":[" + edges + "\n]}";
+    *json = j;
+
+    // ---- SVG
+    struct Chip {
+        const wchar_t* cls;
+        const wchar_t* tag;
+        std::wstring   text;
+        uint32_t       ranAs;  // the process this dropped file became
+    };
+    const int kRow = 24, kBoxW = 300, kChipX = 400, kChipW = 620, kIndent = 22, kMaxChips = 12;
+    std::map<uint32_t, int> boxY;
+    std::wstring body;
+    struct Pending {
+        int x, y;
+        uint32_t to;
+    };
+    std::vector<Pending> exec;
+    int y = 10;
+    for (const auto& [pid, depth] : order) {
+        const Proc& p = procs_[pid];
+        std::vector<Chip> chips;
+        size_t otherFiles = 0;
+        for (const auto& f : p.wrote) {
+            const auto ran = ranAs.find(Key(f));
+            if (ran != ranAs.end())
+                chips.insert(chips.begin(), {L"g-run", L"RAN", Pretty(f), ran->second});
+            else if (Interesting(f))
+                chips.push_back({L"g-file", L"FILE", Pretty(f), 0});
+            else
+                ++otherFiles;
+        }
+        for (const auto& r : p.persist)
+            chips.push_back({L"g-reg", L"REG", r, 0});
+        for (const auto& n : p.net)
+            chips.push_back({L"g-net", L"NET", n, 0});
+        size_t hidden = 0;
+        if (chips.size() > (size_t)kMaxChips) {
+            hidden = chips.size() - kMaxChips;
+            chips.resize(kMaxChips);
+        }
+        const bool more = hidden || otherFiles;
+        const int rows = (int)chips.size() + (more ? 1 : 0);
+        const int x = 10 + depth * kIndent;
+        boxY[pid] = y;
+        const std::wstring name = p.image.empty() ? L"?" : BaseOf(Pretty(p.image));
+        body += L"<g><title>" + HtmlEscape(Pretty(p.image) + L"\n" + p.cmdline) + L"</title><rect class='g-box" +
+                (p.instrumented ? L"" : L" g-out") + L"' x='" + std::to_wstring(x) + L"' y='" + std::to_wstring(y) + L"' width='" +
+                std::to_wstring(kBoxW - depth * kIndent) + L"' height='20' rx='4'/><text x='" + std::to_wstring(x + 6) + L"' y='" +
+                std::to_wstring(y + 14) + L"'>" + std::to_wstring(pid) + L"  " + HtmlEscape(Shorten(name, 34)) + L"</text></g>";
+        for (size_t i = 0; i < chips.size(); ++i) {
+            const int cy = y + (int)i * kRow;
+            body += L"<path class='g-edge' d='M" + std::to_wstring(10 + kBoxW) + L" " + std::to_wstring(y + 10) + L" C" +
+                    std::to_wstring(kChipX - 40) + L" " + std::to_wstring(y + 10) + L" " + std::to_wstring(kChipX - 40) + L" " +
+                    std::to_wstring(cy + 10) + L" " + std::to_wstring(kChipX) + L" " + std::to_wstring(cy + 10) + L"'/>";
+            body += L"<g><title>" + HtmlEscape(chips[i].text) + L"</title><rect class='g-chip " + chips[i].cls + L"' x='" +
+                    std::to_wstring(kChipX) + L"' y='" + std::to_wstring(cy) + L"' width='" + std::to_wstring(kChipW) +
+                    L"' height='20' rx='4'/><text x='" + std::to_wstring(kChipX + 6) + L"' y='" + std::to_wstring(cy + 14) +
+                    L"'><tspan class=g-tag>" + chips[i].tag + L"</tspan>  " + HtmlEscape(Shorten(chips[i].text, 88)) + L"</text></g>";
+            if (chips[i].ranAs)
+                exec.push_back({kChipX, cy + 10, chips[i].ranAs});
+        }
+        if (more) {
+            const int cy = y + (int)chips.size() * kRow;
+            std::wstring t;
+            if (hidden)
+                t += L"+" + std::to_wstring(hidden) + L" more";
+            if (otherFiles)
+                t += (t.empty() ? L"" : L", ") + std::to_wstring(otherFiles) + L" other file(s) written";
+            body += L"<text class=g-more x='" + std::to_wstring(kChipX + 6) + L"' y='" + std::to_wstring(cy + 14) + L"'>" +
+                    HtmlEscape(t) + L" - see report.json</text>";
+        }
+        y += (rows > 1 ? rows : 1) * kRow + 12;
+    }
+    std::wstring edgesSvg;
+    // started: tree connectors
+    for (const auto& [pid, depth] : order) {
+        const Proc& p = procs_[pid];
+        if (!depth || !boxY.count(p.ppid))
+            continue;
+        const int px = 10 + (depth - 1) * kIndent + 8, cx = 10 + depth * kIndent;
+        edgesSvg += L"<path class=g-tree d='M" + std::to_wstring(px) + L" " + std::to_wstring(boxY[p.ppid] + 20) + L" V" +
+                    std::to_wstring(boxY[pid] + 10) + L" H" + std::to_wstring(cx) + L"'/>";
+    }
+    // a dropped file became a process: back from its chip to that process's box
+    for (const Pending& e : exec)
+        if (boxY.count(e.to)) {
+            const int ty = boxY[e.to] + 10, tx = 10 + kBoxW;
+            edgesSvg += L"<path class=g-exec marker-end='url(#g-arrow)' d='M" + std::to_wstring(e.x) + L" " + std::to_wstring(e.y) +
+                        L" C" + std::to_wstring(e.x - 70) + L" " + std::to_wstring(e.y) + L" " + std::to_wstring(tx + 60) + L" " +
+                        std::to_wstring(ty) + L" " + std::to_wstring(tx + 2) + L" " + std::to_wstring(ty) + L"'><title>dropped, then run</title></path>";
+        }
+    // injection: arcs on the left
+    for (const auto& [pid, depth] : order)
+        for (uint32_t t : procs_[pid].injected)
+            if (boxY.count(t)) {
+                const int y1 = boxY[pid] + 10, y2 = boxY[t] + 10;
+                edgesSvg += L"<path class=g-inj marker-end='url(#g-arrow)' d='M8 " + std::to_wstring(y1) + L" C-30 " + std::to_wstring(y1) +
+                            L" -30 " + std::to_wstring(y2) + L" 8 " + std::to_wstring(y2) + L"'><title>injected into</title></path>";
+            }
+    std::wstring& h = *html;
+    h = L"<div class='card wrap'><svg class=graph viewBox='-40 0 " + std::to_wstring(kChipX + kChipW + 50) + L" " + std::to_wstring(y) +
+        L"' width='100%' role=img aria-label='behaviour graph'><defs><marker id=g-arrow viewBox='0 0 10 10' refX=9 refY=5 "
+        L"markerWidth=6 markerHeight=6 orient=auto-start-reverse><path d='M0 0L10 5L0 10z' class=g-arrowhead/></marker></defs>" +
+        edgesSvg + body + L"</svg><div class=muted>RAN = a file this process wrote that was then started (the curved arrow leads to "
+        L"that process) &middot; FILE = executables, scripts, shortcuts and notes written &middot; REG = persistence values "
+        L"&middot; NET = URLs, TLS servers and endpoints reached &middot; red arcs on the left = injection. Hover for full "
+        L"paths.</div></div>";
 }

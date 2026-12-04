@@ -79,6 +79,8 @@ Expect 'behavior' $b 'ransom note detected'             { param($r) HasIndicator
 Expect 'behavior' $b 'built-in YARA matched in memory'  { param($r) HasIndicator $r 'rule WinBox_Test_Sample matched' }
 Expect 'behavior' $b 'report.html written'              { param($r) Test-Path (Join-Path $r.Dir 'report.html') }
 Expect 'behavior' $b 'real registry untouched'          { param($r) -not (Test-Path 'HKCU:\Software\WinBoxSample') }
+Expect 'behavior' $b 'graph: dropped stage 2 linked to its process' { param($r) $g = $r.Report.graph; $f = @($g.nodes | Where-Object { $_.type -eq 'file' -and $_.label -like '*stage2.exe' }); $f.Count -ge 1 -and @($g.edges | Where-Object { $_.type -eq 'executed' -and $_.from -eq $f[0].id }).Count -ge 1 -and @($g.edges | Where-Object { $_.type -eq 'connected' }).Count -ge 1 }
+Expect 'behavior' $b 'graph drawn in report.html'       { param($r) (Get-Content (Join-Path $r.Dir 'report.html') -Raw) -match '<svg class=graph' }
 Expect 'behavior' $b 'no false timing-check alarm'      { param($r) -not (HasIndicator $r 'Evasion.TimingCheck') }
 
 # ---------------------------------------------------------------- evasion suite

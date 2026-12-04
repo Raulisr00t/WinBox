@@ -105,7 +105,14 @@ private:
         std::wstring cmdline;
         bool         instrumented = false;
         bool         disconnected = false;
+        // behaviour graph (report.cpp): what this process did to the outside of itself
+        std::set<std::wstring> wrote;     // files written (program's view of the path)
+        std::set<std::wstring> net;       // URLs, TLS server names, endpoints
+        std::set<std::wstring> persist;   // persistence registry values
+        std::set<uint32_t>     injected;  // processes it wrote into / started code in
     };
+    void GraphNote(uint32_t pid, std::set<std::wstring> Proc::*what, const std::wstring& item);  // mu_ held
+    void WriteGraph(std::string* json, std::wstring* html);                                     // report.cpp, mu_ held
 
     void AcceptLoop(HANDLE first);
     void ClientLoop(HANDLE pipe);

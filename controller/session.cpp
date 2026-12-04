@@ -840,6 +840,15 @@ void Session::OnEvidence(const std::vector<EvidenceItem>& items)
     }
 }
 
+void Session::GraphNote(uint32_t pid, std::set<std::wstring> Proc::*what, const std::wstring& item)
+{
+    if (!pid || item.empty() || pid == fakenetPid_.load())
+        return;
+    auto& s = procs_[pid].*what;
+    if (s.size() < 500)  // a mass-encrypting sample writes thousands: the graph shows the first ones
+        s.insert(item);
+}
+
 void Session::AddIndicator(const std::wstring& text, const std::wstring& attack, const std::wstring& rule, int severity,
                            uint32_t pid)
 {
@@ -1025,14 +1034,18 @@ void Session::OnEvent(const WbEvent& in)
     if (ok) {
         if (strcmp(api, "NtWriteFile") == 0) {
             std::wstring path = Before(detail, L" len=");
-            if (path.find(L"\\Device\\ConDrv") == std::wstring::npos && path.rfind(L"<", 0) != 0)
+            if (path.find(L"\\Device\\ConDrv") == std::wstring::npos && path.rfind(L"<", 0) != 0) {
                 filesWritten_.insert(PrettyPath(path));
+                GraphNote(e.pid, &Proc::wrote, PrettyPath(path));
+            }
         } else if (strcmp(api, "NtDeleteFile") == 0 || strcmp(api, "NtSetInformationFile.Delete") == 0) {
             filesDeleted_.insert(PrettyPath(Before(detail, L" [")));
         } else if (strcmp(api, "NtSetInformationFile.Rename") == 0) {
             filesRenamed_.insert(PrettyPath(Before(detail, L" [")));
         } else if (strcmp(api, "NtSetValueKey") == 0) {
             regSet_.insert(Before(detail, L" ["));
+            if (detail.find(L"persistence") != std::wstring::npos || allAttack.find(L"T1547") != std::wstring::npos)
+                GraphNote(e.pid, &Proc::persist, Before(detail, L" type="));
         } else if (strcmp(api, "NtDeleteKey") == 0 || strcmp(api, "NtDeleteValueKey") == 0) {
             regDeleted_.insert(Before(detail, L" ["));
         } else if (strcmp(api, "NtCreateMutant") == 0) {
@@ -1056,8 +1069,13 @@ void Session::OnEvent(const WbEvent& in)
     }
     if (StartsWith(api, "FakeNet.")) {
         simulated_.insert(Widen(api + 8) + L"  " + detail);
-        if (std::wstring url = ExtractUrl(detail); !url.empty())
+        if (std::wstring url = ExtractUrl(detail); !url.empty()) {
             urls_.insert(url);
+            GraphNote(e.pid, &Proc::net, url);
+        } else if (strcmp(api, "FakeNet.TLS") == 0 || strcmp(api, "FakeNet.DNS") == 0) {
+            if (size_t p = detail.find(L"SNI="); p != std::wstring::npos)
+                GraphNote(e.pid, &Proc::net, L"tls://" + Before(detail.substr(p + 4), L" "));
+        }
         if (strcmp(api, "FakeNet.TLS") == 0)
             if (size_t p = detail.find(L"SNI="); p != std::wstring::npos)
                 domains_.insert(Before(detail.substr(p + 4), L" "));
@@ -1067,9 +1085,18 @@ void Session::OnEvent(const WbEvent& in)
         std::wstring ep = Before(Before(detail, L" ("), L" [");
         if (StartsWith(api, "AFD.SendTo") && ep.rfind(L"udp ", 0) == 0)
             ep = ep.substr(4);
-        if (!ep.empty() && ep[0] != L'<' && ep.rfind(L"127.", 0) != 0)
+        if (!ep.empty() && ep[0] != L'<' && ep.rfind(L"127.", 0) != 0) {
             ips_.insert(ep);
+            if (StartsWith(api, "AFD.Connect") || StartsWith(api, "AFD.SendTo"))
+                GraphNote(e.pid, &Proc::net, ep);
+        }
     }
+    // cross-process code / memory / threads: injection edges
+    if (e.targetPid && e.targetPid != e.pid && (e.flags & WB_F_SUSPICIOUS) && procs_.count(e.pid) &&
+        e.pid != fakenetPid_.load() &&
+        (strstr(api, "VirtualMemory") || strstr(api, "Thread") || strstr(api, "Apc") || strstr(api, "ViewOfSection") ||
+         strstr(api, "Context")))
+        procs_[e.pid].injected.insert(e.targetPid);
     if (e.category == WB_CAT_SCRIPT && strcmp(api, "Evidence.Script") != 0)
         scripts_.insert(detail.substr(0, 160));
 
