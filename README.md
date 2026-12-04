@@ -382,6 +382,24 @@ baseline**: Windows' own tools (`systeminfo`, `getmac`, `tasklist`, `driverquery
 `whoami`, `certutil`, `tar`) and a harmless script run through batch mode, and none may score as
 "suspicious". CI (`.github/workflows/ci.yml`) builds and runs it on every push.
 
+**Real samples** (`tests\real_samples.ps1`) - the regression stage for actual malware. Put samples
+in a folder (never downloaded by the script) with an `expected.txt` next to them:
+
+```
+# sha256 or file name   conditions (all must hold)
+5f1d...e2               score>=50  attack=T1555,T1041  ioc=smtp.
+loader.exe              score>=20  verdict=malicious  rule=Downloaded executable
+```
+
+```bat
+powershell -ExecutionPolicy Bypass -File tests\real_samples.ps1 -Samples D:\corpus -Jobs 4 -Timeout 180
+```
+
+It runs the folder through `--batch` (cached by SHA-256, so re-runs only analyse new samples),
+prints PASS / FAIL per sample with the reason, and exits non-zero on any failure. It refuses to
+run outside a virtual machine unless `-AllowHost` is given: run real malware only in a
+disposable, snapshot-restored VM.
+
 ---
 
 ## Security model

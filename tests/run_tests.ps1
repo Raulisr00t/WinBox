@@ -134,6 +134,19 @@ $benign = (Get-Content (Join-Path $work 'benign-out\batch.json') -Raw | ConvertF
 Expect 'benign' $true 'all benign samples analysed' { @($benign | Where-Object { $_.verdict -and -not $_.error }).Count -eq 9 }
 Expect 'benign' $true 'no benign sample scores "suspicious"' { @($benign | Where-Object { $_.score -ge 20 }).Count -eq 0 }
 
+# ---------------------------------------------------------------- the real-samples stage (tests\real_samples.ps1), with a stand-in
+$realIn = Join-Path $work 'real-in'
+New-Item -ItemType Directory -Path $realIn | Out-Null
+Copy-Item "$env:SystemRoot\System32\whoami.exe" $realIn
+Set-Content (Join-Path $realIn 'expected.txt') "whoami.exe verdict=no score>=0" -Encoding ascii
+Set-Content (Join-Path $work 'real-wrong.txt') "whoami.exe score>=99" -Encoding ascii
+$realScript = Join-Path $PSScriptRoot 'real_samples.ps1'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $realScript -Samples $realIn -Out (Join-Path $work 'real-out') -Bin $Bin -AllowHost | Out-Null
+$realOk = $LASTEXITCODE
+& powershell -NoProfile -ExecutionPolicy Bypass -File $realScript -Samples $realIn -Expected (Join-Path $work 'real-wrong.txt') -Out (Join-Path $work 'real-out') -Bin $Bin -AllowHost | Out-Null
+$realBad = $LASTEXITCODE
+Expect 'real-samples' $true 'harness passes met expectations, fails unmet ones' { $realOk -eq 0 -and $realBad -eq 1 }
+
 # ---------------------------------------------------------------- REST API (--serve) + STIX / MISP
 Write-Host "`n=== api ===" -ForegroundColor Cyan
 $apiOut = Join-Path $work 'api'
