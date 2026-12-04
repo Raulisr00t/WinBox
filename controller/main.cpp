@@ -27,6 +27,7 @@
 #include <bcrypt.h>
 #include "session.h"
 #include "util.h"
+#include "vm.h"
 
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -39,6 +40,7 @@ struct Options {
     bool           sameConsole = false;   // internal: batch / API / tests run without a window
     bool           plainConsole = false;  // internal: no console title
     bool           clean = false;
+    bool           noVm = false;          // internal: inside the analysis VM
     std::wstring   program;
     std::vector<std::wstring> args;
 };
@@ -94,6 +96,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o)
             const wchar_t* v = next();
             if (!v) return false;
             o.session.sessionDir = v;
+        } else if (a == L"--no-vm") {  // inside the analysis VM: analyse here, never in a VM again
+            o.noVm = true;
         } else if (a == L"--same-console") {
             o.sameConsole = true;
         } else if (a == L"--plain-console") {
@@ -434,6 +438,33 @@ int wmain(int argc, wchar_t** argv)
     }
     if (o.clean)
         return CleanSessions();
+
+    // ---- Hyper-V backend (a vm.ini switches it on; controller/vm.h)
+    if (!o.noVm) {
+        VmConfig vc;
+        std::wstring vmError;
+        if (LoadVmConfig(&vc, &vmError)) {
+            const std::wstring sample = FullPath(ResolveProgram(o.program));
+            if (GetFileAttributesW(sample.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                fwprintf(stderr, L"winbox: program not found: %ls\n", o.program.c_str());
+                return 1;
+            }
+            std::wstring dir = o.session.sessionDir.empty()
+                                   ? Env(L"LOCALAPPDATA") + L"\\WinBox\\sessions\\" + Stamp() + L"_" + RandomHex(2)
+                                   : o.session.sessionDir;
+            dir = FullPath(dir);
+            if (!CreateDirs(dir)) {
+                fwprintf(stderr, L"winbox: cannot create session directory %ls\n", dir.c_str());
+                return 1;
+            }
+            return RunInVm(vc, ExeDir(), sample, o.args, o.timeoutSec, dir, o.session.console == ConsoleMode::Quiet,
+                           o.session.console == ConsoleMode::Verbose);
+        }
+        if (!vmError.empty()) {
+            fwprintf(stderr, L"winbox: %ls\n", vmError.c_str());
+            return 1;
+        }
+    }
 
     const std::wstring exeDir = ExeDir();
     const std::wstring dll = exeDir + L"\\winbox_hook.dll";
