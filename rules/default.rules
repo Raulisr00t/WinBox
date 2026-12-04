@@ -228,3 +228,70 @@ api:      Memory.SleepObfuscation, SystemFunction032
 contains: sleep obfuscation
 severity: high
 attack:   T1027
+
+
+# ---------------------------------------------------------------- sequences (several events, in order)
+
+rule:     Browser credentials read, then sent out
+category: file
+contains: \login data | \cookies | \logins.json | \key4.db | \local state | \web data
+origin:   program
+then:
+api:      AFD.Send*, AFD.Connect, FakeNet.HTTP, FakeNet.TLS, FakeNet.TCP, FakeNet.SMTP
+within:   2m
+severity: high
+attack:   T1555.003,T1041
+
+rule:     Downloaded executable written and started
+api:      FakeNet.HTTP
+contains: .exe | .dll | .scr | stand-in executable
+then:
+api:      NtWriteFile
+contains: [pe file written]
+then:
+api:      NtCreateUserProcess, NtCreateProcessEx
+same:     subject
+within:   10m
+severity: high
+attack:   T1105,T1204.002
+
+rule:     Dropped executable set to start automatically
+api:      NtWriteFile
+contains: [pe file written]
+then:
+api:      NtSetValueKey
+contains: \currentversion\run | \policies\explorer\run | \winlogon | \image file execution options
+within:   10m
+severity: high
+attack:   T1547.001
+
+rule:     Classic injection: allocate, write, run in another process
+api:      NtAllocateVirtualMemory*
+remote:   yes
+origin:   program
+then:
+api:      NtWriteVirtualMemory
+remote:   yes
+same:     target
+then:
+api:      NtCreateThreadEx, NtQueueApcThread*, NtSetContextThread
+remote:   yes
+same:     target
+within:   2m
+severity: high
+attack:   T1055.002
+
+rule:     Process hollowing: unmap, write, redirect a thread
+api:      NtUnmapViewOfSection*
+remote:   yes
+origin:   program
+then:
+api:      NtWriteVirtualMemory
+remote:   yes
+same:     target
+then:
+api:      NtSetContextThread
+same:     target
+within:   2m
+severity: high
+attack:   T1055.012

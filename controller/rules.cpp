@@ -2,6 +2,7 @@
 #include "rules.h"
 #include "util.h"
 #include <wctype.h>
+#include <algorithm>
 
 namespace {
 
@@ -92,6 +93,10 @@ bool Rules::Load(const std::wstring& path, std::wstring* error)
     };
     int lineNo = 0;
     size_t start = 0;
+    auto fail = [&](const std::wstring& what) {
+        *error = path + L":" + std::to_wstring(lineNo) + L": " + what;
+        return false;
+    };
     for (size_t i = 0; i <= text.size(); ++i) {
         if (i < text.size() && text[i] != L'\n')
             continue;
@@ -106,87 +111,197 @@ bool Rules::Load(const std::wstring& path, std::wstring* error)
             continue;
         }
         const size_t colon = line.find(L':');
-        if (colon == std::wstring::npos) {
-            *error = path + L":" + std::to_wstring(lineNo) + L": expected 'key: value'";
-            return false;
-        }
+        if (colon == std::wstring::npos)
+            return fail(L"expected 'key: value'");
         const std::wstring key = Lower(Trim(line.substr(0, colon)));
         const std::wstring value = Trim(line.substr(colon + 1));
         if (key == L"rule") {
             finish();
             cur.name = value;
+            cur.steps.emplace_back();
             open = true;
             continue;
         }
-        if (!open) {
-            *error = path + L":" + std::to_wstring(lineNo) + L": '" + key + L"' outside a rule";
-            return false;
-        }
-        if (key == L"api")
-            cur.api = Split(value, L',');
+        if (!open)
+            return fail(L"'" + key + L"' outside a rule");
+        RuleStep& step = cur.steps.back();
+        if (key == L"then")
+            cur.steps.emplace_back();
+        else if (key == L"api")
+            step.api = Split(value, L',');
         else if (key == L"category") {
-            cur.category = CategoryFromName(Lower(value));
-            if (cur.category == -2) {
-                *error = path + L":" + std::to_wstring(lineNo) + L": unknown category '" + value + L"'";
-                return false;
-            }
+            step.category = CategoryFromName(Lower(value));
+            if (step.category == -2)
+                return fail(L"unknown category '" + value + L"'");
         } else if (key == L"contains")
-            cur.any = Split(value, L'|');
+            step.any = Split(value, L'|');
         else if (key == L"all")
-            cur.all = Split(value, L'|');
+            step.all = Split(value, L'|');
         else if (key == L"not")
-            cur.none = Split(value, L'|');
-        else if (key == L"severity") {
+            step.none = Split(value, L'|');
+        else if (key == L"origin")
+            step.programOnly = Lower(value) == L"program";
+        else if (key == L"remote")
+            step.remote = Lower(value) == L"yes" || Lower(value) == L"true";
+        else if (key == L"same") {
+            const std::wstring v = Lower(value);
+            step.same = v == L"subject" ? 1 : v == L"target" ? 2 : -1;
+            if (step.same < 0)
+                return fail(L"same: subject or target");
+            if (cur.steps.size() < 2)
+                return fail(L"'same' needs a previous step");
+        } else if (key == L"within") {
+            const std::wstring v = Lower(value);
+            const double n = _wtof(v.c_str());
+            const wchar_t unit = v.empty() ? L's' : v.back();
+            const double sec = unit == L'h' ? n * 3600 : unit == L'm' ? n * 60 : n;
+            if (sec <= 0)
+                return fail(L"within: a duration like 30s, 5m or 1h");
+            cur.within = (int64_t)(sec * 10000000);
+        } else if (key == L"scope") {
+            const std::wstring v = Lower(value);
+            if (v != L"process" && v != L"session")
+                return fail(L"scope: process or session");
+            cur.sessionScope = v == L"session";
+        } else if (key == L"severity") {
             const std::wstring v = Lower(value);
             cur.severity = v == L"high" ? 3 : v == L"low" ? 1 : 2;
         } else if (key == L"attack")
             cur.attack = value;
-        else if (key == L"origin")
-            cur.programOnly = Lower(value) == L"program";
-        else {
-            *error = path + L":" + std::to_wstring(lineNo) + L": unknown key '" + key + L"'";
-            return false;
-        }
+        else
+            return fail(L"unknown key '" + key + L"'");
     }
     finish();
     return true;
 }
 
-void Rules::Match(const WbEvent& e, std::vector<const Rule*>* out) const
+namespace {
+
+bool StepMatches(const RuleStep& r, const WbEvent& e, const std::wstring& api, const std::wstring& detail)
+{
+    if (r.category >= 0 && r.category != e.category)
+        return false;
+    if (r.programOnly && (e.flags & WB_F_SYSORIGIN))
+        return false;
+    if (r.remote && (!e.targetPid || e.targetPid == e.pid))
+        return false;
+    if (!r.api.empty()) {
+        bool ok = false;
+        for (const auto& g : r.api)
+            if (Glob(g.c_str(), api.c_str())) {
+                ok = true;
+                break;
+            }
+        if (!ok)
+            return false;
+    }
+    bool ok = r.any.empty();
+    for (const auto& s : r.any)
+        if (detail.find(s) != std::wstring::npos) {
+            ok = true;
+            break;
+        }
+    for (const auto& s : r.all)
+        if (ok && detail.find(s) == std::wstring::npos)
+            ok = false;
+    for (const auto& s : r.none)
+        if (ok && detail.find(s) != std::wstring::npos)
+            ok = false;
+    return ok;
+}
+
+}  // namespace
+
+std::wstring EventSubject(const std::wstring& detail)
+{
+    static const wchar_t* const kEnds[] = {L" len=", L" cmd=", L" value=", L" type=", L" size=", L" [", L" ->", L" pid=",
+                                           L" access=", L" child=", L" data="};
+    size_t end = detail.size();
+    for (const wchar_t* m : kEnds) {
+        const size_t p = detail.find(m);
+        if (p != std::wstring::npos && p < end)
+            end = p;
+    }
+    std::wstring s = Lower(detail.substr(0, end));
+    for (size_t p; (p = s.find(L"\\??\\")) != std::wstring::npos;)
+        s.erase(p, 4);
+    return s;
+}
+
+void Rules::Match(const WbEvent& e, std::vector<const Rule*>* out)
 {
     if (rules_.empty())
         return;
     const std::wstring api = Lower(Widen(e.api));
     const std::wstring detail = Lower(e.detail);
+    bool anySequence = false;
     for (const Rule& r : rules_) {
-        if (r.category >= 0 && r.category != e.category)
+        if (r.steps.size() == 1) {
+            if (StepMatches(r.steps[0], e, api, detail))
+                out->push_back(&r);
+        } else {
+            anySequence = true;
+        }
+    }
+    if (!anySequence)
+        return;
+
+    std::lock_guard<std::mutex> lock(seqMu_);
+    std::wstring subject;
+    bool haveSubject = false;
+    auto subjectOf = [&]() -> const std::wstring& {
+        if (!haveSubject)
+            subject = EventSubject(e.detail), haveSubject = true;
+        return subject;
+    };
+    // advance waiting sequences (each event moves a partial at most one step)
+    for (size_t i = 0; i < partials_.size();) {
+        Partial& p = partials_[i];
+        const Rule& r = rules_[p.rule];
+        if (e.time - p.start > r.within) {
+            partials_.erase(partials_.begin() + (ptrdiff_t)i);
             continue;
-        if (r.programOnly && (e.flags & WB_F_SYSORIGIN))
+        }
+        const RuleStep& step = r.steps[p.next];
+        const bool scopeOk = r.sessionScope || p.pid == e.pid;
+        const bool sameOk = step.same == 0 || (step.same == 1 && !p.subject.empty() && subjectOf() == p.subject) ||
+                            (step.same == 2 && p.target && e.targetPid == p.target);
+        if (!scopeOk || !sameOk || !StepMatches(step, e, api, detail)) {
+            ++i;
             continue;
-        if (!r.api.empty()) {
-            bool ok = false;
-            for (const auto& g : r.api)
-                if (Glob(g.c_str(), api.c_str())) {
-                    ok = true;
+        }
+        if (p.next + 1 < r.steps.size()) {
+            ++p.next;
+            p.subject = subjectOf();
+            p.target = e.targetPid;
+            ++i;
+            continue;
+        }
+        const std::pair<size_t, uint32_t> key{p.rule, r.sessionScope ? 0u : e.pid};
+        if (std::find(fired_.begin(), fired_.end(), key) == fired_.end()) {
+            fired_.push_back(key);
+            out->push_back(&r);
+        }
+        partials_.erase(partials_.begin() + (ptrdiff_t)i);
+    }
+    // start new ones
+    for (size_t ri = 0; ri < rules_.size(); ++ri) {
+        const Rule& r = rules_[ri];
+        if (r.steps.size() < 2 || !StepMatches(r.steps[0], e, api, detail))
+            continue;
+        if (std::find(fired_.begin(), fired_.end(), std::pair<size_t, uint32_t>{ri, r.sessionScope ? 0u : e.pid}) != fired_.end())
+            continue;
+        size_t mine = 0;
+        for (const Partial& p : partials_)
+            mine += p.rule == ri;
+        if (mine >= 64) {  // the oldest of this rule makes room
+            for (size_t i = 0; i < partials_.size(); ++i)
+                if (partials_[i].rule == ri) {
+                    partials_.erase(partials_.begin() + (ptrdiff_t)i);
                     break;
                 }
-            if (!ok)
-                continue;
         }
-        bool ok = r.any.empty();
-        for (const auto& s : r.any)
-            if (detail.find(s) != std::wstring::npos) {
-                ok = true;
-                break;
-            }
-        for (const auto& s : r.all)
-            if (ok && detail.find(s) == std::wstring::npos)
-                ok = false;
-        for (const auto& s : r.none)
-            if (ok && detail.find(s) != std::wstring::npos)
-                ok = false;
-        if (ok)
-            out->push_back(&r);
+        partials_.push_back({ri, 1, e.pid, e.time, subjectOf(), e.targetPid});
     }
 }
 

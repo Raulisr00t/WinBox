@@ -84,6 +84,8 @@ Expect 'behavior' $b 'graph drawn in report.html'       { param($r) (Get-Content
 Expect 'behavior' $b 'config: Cobalt Strike settings decoded' { param($r) @($r.Report.configs | Where-Object { $_.family -eq 'CobaltStrike' -and $_.fields.C2Server -like 'cs.winbox-test.invalid*' -and $_.fields.BeaconType -eq 'HTTPS' -and $_.fields.Port -eq '443' }).Count -ge 1 -and (HasIndicator $r 'CobaltStrike configuration') }
 Expect 'behavior' $b 'config: XOR and Base64 URLs found' { param($r) @($r.Report.extracted | Where-Object { $_.kind -eq 'hidden-url' -and $_.detail -eq 'XOR key 0x5a' -and $_.value -like '*gate.winbox-test.invalid*' }).Count -ge 1 -and @($r.Report.extracted | Where-Object { $_.kind -eq 'hidden-url' -and $_.detail -eq 'Base64' }).Count -ge 1 -and $r.Report.iocs.domains -contains 'gate.winbox-test.invalid' }
 Expect 'behavior' $b 'config: Telegram token and wallet found' { param($r) (HasIndicator $r 'Telegram bot token') -and @($r.Report.extracted | Where-Object { $_.kind -eq 'wallet' -and $_.value -eq 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq' }).Count -ge 1 }
+Expect 'behavior' $b 'sequence rule: credentials read then sent' { param($r) @($r.Report.indicators | Where-Object { $_.rule -eq 'Browser credentials read, then sent out' }).Count -ge 1 }
+Expect 'behavior' $b 'sequence rule: download, write, start (same file)' { param($r) @($r.Report.indicators | Where-Object { $_.rule -eq 'Downloaded executable written and started' -and $_.text -like '*stage2.exe*' }).Count -ge 1 }
 Expect 'behavior' $b 'no false timing-check alarm'      { param($r) -not (HasIndicator $r 'Evasion.TimingCheck') }
 
 # ---------------------------------------------------------------- evasion suite

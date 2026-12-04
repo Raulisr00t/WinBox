@@ -275,7 +275,29 @@ not:       /?                           (none of these substrings)
 severity:  high                         (low | medium | high)
 attack:    T1490                        (ATT&CK technique id(s))
 origin:    program                      (skip calls made by Windows' own DLLs on their own behalf)
+remote:    yes                          (the call targets another process)
 ```
+
+**Sequences** catch chains no single event shows. `then:` starts the next step; the rule fires
+on the event that completes the last one:
+
+```
+rule:      Downloaded executable written and started
+api:       FakeNet.HTTP
+contains:  .exe | stand-in executable
+then:
+api:       NtWriteFile
+contains:  [pe file written]
+then:
+api:       NtCreateUserProcess
+same:      subject                      (the same file as the step before; "target": the same process)
+within:    10m                          (first to last step; default 5m)
+scope:     process                      (all steps in one process; "session": anywhere)
+```
+
+`default.rules` ships sequences for browser credentials read and then sent, a download written
+and started, a dropped executable set to autostart, classic allocate-write-thread injection and
+process hollowing.
 
 Matching is against the event's `detail` text. Matches appear in the console as
 `{rule: name}`, in `events.jsonl` under `rules`, and as indicators in the reports.
