@@ -219,6 +219,35 @@ if ($b -and $e) {
     Expect 'diff' $true 'two sessions compared' { $diffOut -match '\d+ difference\(s\); score' -and (Test-Path (Join-Path $e.Dir 'diff.html')) }
 }
 
+# ---------------------------------------------------------------- fakenet's TLS server against real clients (loopback)
+Write-Host "=== tls ==="
+$py = Get-Command python -ErrorAction SilentlyContinue
+$tlsPort = Get-Random -Minimum 20000 -Maximum 40000
+$tlsOut = Join-Path $work 'tls_selftest.txt'
+$tlsSrv = Start-Process (Join-Path $Bin 'tls_selftest.exe') -ArgumentList "$tlsPort", "$(2 + $(if ($py) { 5 } else { 0 }))" -PassThru `
+          -WindowStyle Hidden -RedirectStandardOutput $tlsOut
+Start-Sleep -Milliseconds 500
+$schannel = @{}
+foreach ($v in @(@('1.2', 3072), @('1.3', 12288))) {  # SecurityProtocolType Tls12 / Tls13
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]$v[1]
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+        $req = [Net.HttpWebRequest]::Create("https://127.0.0.1:$tlsPort/")
+        $req.KeepAlive = $false
+        $resp = $req.GetResponse()
+        $schannel[$v[0]] = (New-Object IO.StreamReader($resp.GetResponseStream())).ReadToEnd()
+        $resp.Close()
+    } catch { $schannel[$v[0]] = "error: $($_.Exception.Message)" }
+}
+[Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+$pyOut = if ($py) { & $py.Source -I (Join-Path $PSScriptRoot 'tls_clients.py') $tlsPort 2>&1 | Out-String } else { '' }
+$tlsSrv | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+Expect 'tls' $true 'Schannel TLS 1.2 (ECDHE) terminated' { $schannel['1.2'] -match '^tls-ok TLS 1\.2 ECDHE' }
+Expect 'tls' $true 'Schannel TLS 1.3 terminated'         { $schannel['1.3'] -match '^tls-ok TLS 1\.3' }
+if ($py) {
+    Expect 'tls' $true 'OpenSSL: 1.3 / 1.2 ECDHE (x25519, P-256) / 1.2 RSA' { ([regex]::Matches($pyOut, '\| tls-ok')).Count -eq 5 }
+}
+
 # ---------------------------------------------------------------- WMI (AV discovery attempt; no escape through Win32_Process.Create)
 $wmiMarker = "$env:PUBLIC\winbox_wmi_" + [Guid]::NewGuid().ToString('N').Substring(0, 6) + ".txt"
 $wmiCmd = "try { Get-WmiObject -Namespace root\SecurityCenter2 AntiVirusProduct } catch { 'av: ' + `$_.Exception.Message }; " +

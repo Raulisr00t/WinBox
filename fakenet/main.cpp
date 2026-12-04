@@ -498,7 +498,7 @@ void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
             return;
         }
         c.tls = &tls;
-        Log(m, "FakeNet.TLS", L"SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + L" - handshake completed, TLS terminated");
+        Log(m, "FakeNet.TLS", L"SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + L" - handshake completed (" + tls.Negotiated() + L"), TLS terminated");
         char pbuf[8192];
         const int pn = c.Recv(pbuf, sizeof(pbuf));
         if (pn > 0) {
