@@ -69,7 +69,7 @@ void Usage()
              L"Every analysis has everything on: own AppContainer, copy-on-write files and registry, private\n"
              L"desktop, simulated internet with TLS, believable hardware and identity, a used-looking profile\n"
              L"with honeytokens, simulated user, all syscalls traced, memory / buffer / script evidence,\n"
-             L"YARA (rules\\*.yar), detection rules, report.html / .json / STIX / MISP. Nothing leaves the machine.\n");
+             L"YARA (rules\\*.yar), detection rules, report.html / .json / STIX / MISP. Only file downloads reach the real internet (fetched by WinBox, outside the sandbox).\n");
 }
 
 bool ParseArgs(int argc, wchar_t** argv, Options& o)

@@ -104,7 +104,17 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 - `getpeername` reports the address the program connected to, not loopback.
 - **All traffic is written to `net\traffic.pcap`** as if it had happened on the wire, ready for
   Wireshark, Zeek or Suricata.
-- Nothing leaves the machine: the container has no network capability.
+- **Real file downloads.** When the program downloads a *file* - a `GET` for a path with a file
+  extension (not a server script, no query string), or anything from a file-hosting site
+  (pastebin, GitHub raw, Discord CDN, filebin, Dropbox, ...) - the controller fetches it for real,
+  outside the sandbox, through your connection and proxy, validating the real server's
+  certificate, and the fake internet serves the real bytes (status, type, body; a real 404 stays a
+  404). Each one is saved to `evidence\downloads\`, hashed, YARA-scanned and logged. Up to 100 MB
+  per file, 1 GB per session; if it cannot be fetched, the stand-in is served instead.
+- **Everything else stays simulated**: check-ins and API calls (query strings, `.php`...), `POST` /
+  `PUT` uploads, raw TCP / UDP, mail, IRC, DNS-based channels. The sample itself has no network
+  capability; only the controller's downloads reach the internet - so the hosting site sees your
+  IP address when a stage is fetched.
 
 ### Observation
 
@@ -532,8 +542,10 @@ a WMI broker.
 
 - WinBox reduces risk; it is not a guarantee. **Analyse real malware only on a dedicated analysis
   machine or VM** that you can restore, never on a machine holding data you care about.
-- The real internet is never contacted by design. Keep the analysis machine on an isolated
-  network anyway.
+- File downloads requested by the sample are fetched from the real internet by the controller
+  (see [Simulated internet](#simulated-internet-always-on)): the hosting site sees your public IP
+  address, and a one-time link is used up. Run analyses on a machine whose connection you are
+  prepared to expose (a VM behind a VPN, for example). No other traffic leaves the machine.
 - Evidence files are live malware code. They are stored with non-executable extensions
   (`.bin_`, `.pe_`); handle them accordingly.
 - The test programs are benign: their network targets are reserved names and addresses, their

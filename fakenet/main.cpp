@@ -351,6 +351,105 @@ bool EndsWithI(const std::string& s, const char* suffix)
 
 bool g_tlsReady = false;  // the TLS key and certificate could be created
 
+// ===================================================================== real downloads
+//
+// File downloads are fetched for real by the controller (outside the sandbox) and served as they
+// are; everything else stays simulated. A download is a GET / HEAD without a query string for a
+// path whose last segment has a file extension that is not a server script, or any GET from a
+// file-hosting site. (controller/fetch.h)
+
+bool IsFileDownload(const std::string& method, const std::string& host, const std::string& path)
+{
+    if (method != "GET" && method != "HEAD")
+        return false;
+    static const char* const kHosting[] = {"pastebin.com", "raw.githubusercontent.com", "github.com", "gist.githubusercontent.com",
+                                           "cdn.discordapp.com", "media.discordapp.net", "filebin.net", "transfer.sh",
+                                           "dropbox.com", "dropboxusercontent.com", "drive.google.com", "docs.google.com",
+                                           "onedrive.live.com", "1drv.ms", "mediafire.com", "anonfiles.com", "gofile.io",
+                                           "bitbucket.org", "gitlab.com", "paste.ee", "hastebin.com", "rentry.co", "catbox.moe",
+                                           "files.catbox.moe", "temp.sh", "file.io", "sendspace.com", "mega.nz"};
+    std::string h = host.substr(0, host.find(':'));
+    for (char& ch : h)
+        ch = (char)tolower((unsigned char)ch);
+    for (const char* k : kHosting) {
+        const size_t n = strlen(k);
+        if (h == k || (h.size() > n && h.compare(h.size() - n - 1, n + 1, std::string(".") + k) == 0))
+            return true;
+    }
+    if (path.find('?') != std::string::npos)
+        return false;  // a query string: an API / check-in, not a file
+    const std::string last = path.substr(path.find_last_of('/') + 1);
+    const size_t dot = last.find_last_of('.');
+    if (dot == std::string::npos || dot + 1 == last.size() || last.size() - dot > 8)
+        return false;
+    std::string ext = last.substr(dot + 1);
+    for (char& ch : ext)
+        ch = (char)tolower((unsigned char)ch);
+    static const char* const kScripts[] = {"php", "asp", "aspx", "jsp", "cgi", "pl", "py", "do", "action", "ashx", "asmx", "html", "htm"};
+    for (const char* s : kScripts)
+        if (ext == s)
+            return false;
+    return true;
+}
+
+// Asks the controller to download url. True with the real response, false when it could not.
+bool FetchReal(const Mapping& m, const std::string& method, const std::wstring& url, const std::string& agent,
+               const std::string& accept, WbFetchReply* reply, std::string* body)
+{
+    HANDLE p = ConnectPipe();
+    if (p == INVALID_HANDLE_VALUE)
+        return false;
+    WbFetchRequest req{};
+    req.h = {sizeof(req), WB_MSG_FETCH, WB_PROTOCOL_VERSION};
+    req.requesterPid = m.requesterPid;
+    strncpy_s(req.method, method.c_str(), _TRUNCATE);
+    wcsncpy_s(req.url, url.c_str(), _TRUNCATE);
+    wcsncpy_s(req.userAgent, Widen(agent).c_str(), _TRUNCATE);
+    wcsncpy_s(req.accept, Widen(accept).c_str(), _TRUNCATE);
+    DWORD n = 0;
+    bool ok = WriteFile(p, &req, sizeof(req), &n, nullptr) && ReadFile(p, reply, sizeof(*reply), &n, nullptr) &&
+              n == sizeof(*reply) && reply->h.kind == WB_MSG_FETCH_REPLY;
+    if (ok && reply->status) {
+        std::vector<char> chunk(sizeof(WbHeader) + WB_FETCH_CHUNK);
+        while (body->size() < reply->length) {
+            if (!ReadFile(p, chunk.data(), (DWORD)chunk.size(), &n, nullptr) || n < sizeof(WbHeader) ||
+                ((WbHeader*)chunk.data())->kind != WB_MSG_FETCH_DATA) {
+                ok = false;
+                break;
+            }
+            body->append(chunk.data() + sizeof(WbHeader), n - sizeof(WbHeader));
+        }
+    }
+    CloseHandle(p);
+    reply->error[_countof(reply->error) - 1] = 0;
+    reply->sha256[_countof(reply->sha256) - 1] = 0;
+    reply->evidence[_countof(reply->evidence) - 1] = 0;
+    reply->contentType[sizeof(reply->contentType) - 1] = 0;
+    return ok;
+}
+
+const char* Reason(int status)
+{
+    switch (status) {
+    case 200: return "OK";
+    case 204: return "No Content";
+    case 206: return "Partial Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 304: return "Not Modified";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 410: return "Gone";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    default: return "Status";
+    }
+}
+
 void ServeHttp(Conn& c, const Mapping& m, std::string data, bool https = false)
 {
     // read until end of headers
@@ -386,6 +485,29 @@ void ServeHttp(Conn& c, const Mapping& m, std::string data, bool https = false)
     if (!body.empty())
         text += L"  body(" + std::to_wstring(body.size()) + L")=\"" + Printable(body.data(), body.size(), 160) + L"\"";
 
+    // A file download: the real file, fetched by the controller.
+    std::wstring fetchNote;
+    if (IsFileDownload(method, host, path) && !host.empty()) {
+        const std::wstring url = (https ? L"https://" : L"http://") + Widen(host) + Widen(path);
+        WbFetchReply fr{};
+        std::string real;
+        if (FetchReal(m, method, url, agent, HeaderValue(head, "accept"), &fr, &real) && fr.status) {
+            std::string reply = "HTTP/1.1 " + std::to_string(fr.status) + " " + Reason(fr.status) + "\r\nServer: nginx\r\n";
+            if (fr.contentType[0])
+                reply += std::string("Content-Type: ") + fr.contentType + "\r\n";
+            reply += "Content-Length: " + std::to_string(method == "HEAD" ? fr.length : real.size()) + "\r\nConnection: close\r\n\r\n";
+            c.Send(reply + (method == "HEAD" ? std::string() : real));
+            text += L"  -> " + std::to_wstring(fr.status) + L" real download (" + std::to_wstring(real.size()) + L" bytes";
+            if (fr.sha256[0])
+                text += std::wstring(L", sha256 ") + fr.sha256 + L" -> " + fr.evidence;
+            text += L", fetched by the controller outside the sandbox)";
+            Log(m, "FakeNet.HTTP", text, WB_F_MODIFIED | WB_F_EVIDENCE);
+            return;
+        }
+        fetchNote = std::wstring(L"  [real download failed: ") + (fr.error[0] ? fr.error : L"controller unreachable") +
+                    L" - simulated instead]";
+    }
+
     // Pick a plausible answer for what the client asked for.
     std::string type = "text/html", content;
     const char* served = "html page";
@@ -419,7 +541,7 @@ void ServeHttp(Conn& c, const Mapping& m, std::string data, bool https = false)
                         "\r\nContent-Length: " + std::to_string(method == "HEAD" ? 0 : content.size()) +
                         "\r\nConnection: close\r\n\r\n" + content;
     c.Send(reply);
-    text += L"  -> 200 " + Widen(served) + L" (" + std::to_wstring(content.size()) + L" bytes)";
+    text += L"  -> 200 " + Widen(served) + L" (" + std::to_wstring(content.size()) + L" bytes)" + fetchNote;
     Log(m, "FakeNet.HTTP", text);
 }
 

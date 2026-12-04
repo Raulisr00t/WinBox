@@ -62,6 +62,13 @@ public:
     void ExitScan(uint32_t pid, std::vector<EvidenceItem>* items);
     // Hashes the files the program created or changed (the copy-on-write tree) and lists them.
     void CollectDroppedFiles(std::vector<EvidenceItem>* items);
+    // A file downloaded for real (controller/fetch.h): saved, hashed and scanned like other evidence.
+    bool SaveDownload(uint32_t pid, const std::wstring& url, const std::wstring& name, const std::vector<BYTE>& data,
+                      std::vector<EvidenceItem>* items)
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        return SaveBytes(pid, L"download", L"real download " + url, name, data, 0, items);
+    }
     std::vector<EvidenceItem> All();
     // Findings collected since the last call (scans of code during captures and exit scans).
     std::vector<CodeFinding> TakeFindings();

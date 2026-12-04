@@ -122,6 +122,7 @@ add_executable(winbox
     controller/server.cpp
     controller/yara.cpp
     controller/config.cpp
+    controller/fetch.cpp
     controller/hosts.cpp
     controller/diff.cpp
     controller/util.cpp

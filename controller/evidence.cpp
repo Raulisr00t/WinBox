@@ -364,6 +364,7 @@ void Evidence::Init(const std::wstring& sessionDir)
     CreateDirs(evidenceDir_ + L"\\memory");
     CreateDirs(evidenceDir_ + L"\\scripts");
     CreateDirs(evidenceDir_ + L"\\buffers");
+    CreateDirs(evidenceDir_ + L"\\downloads");
 }
 
 bool Evidence::IsOwn(uint32_t pid, uint64_t base)
@@ -425,6 +426,11 @@ bool Evidence::SaveBytes(uint32_t pid, const std::wstring& kind, const std::wstr
             if (!WriteWholeFile(dir_ + L"\\" + rel, data.data(), data.size()))
                 return false;
         }
+    } else if (kind == L"download") {
+        // a real download for the fake internet (name: the URL's file name); "_" so it cannot be started
+        rel = L"evidence\\downloads\\" + std::wstring(num) + L"_" + Sanitize(name, 64) + L"_";
+        if (!WriteWholeFile(dir_ + L"\\" + rel, data.data(), data.size()))
+            return false;
     } else if (kind == L"buffer") {
         // plaintext out of a decryption / decompression API (name: the API)
         rel = L"evidence\\buffers\\" + std::wstring(num) + L"_pid" + std::to_wstring(pid) + L"_" + Sanitize(name, 32) +

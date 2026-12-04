@@ -12,6 +12,7 @@
 #include <vector>
 #include "../common/wb_protocol.h"
 #include "config.h"
+#include "fetch.h"
 #include "evidence.h"
 #include "livedin.h"
 #include "rules.h"
@@ -129,6 +130,7 @@ private:
     std::vector<BYTE> OnDirList(const WbDirListRequest& req);
     WbInjectReply OnInject(uint32_t clientPid, const WbInjectRequest& req);
     void OnFakeNetLog(const WbFakeNetLog& log);
+    void OnFetch(HANDLE pipe, const WbFetchRequest& req);  // real downloads (fetch.h)
     void OnEvidence(const std::vector<EvidenceItem>& items);
     void ExtractFromEvidence();
     bool SignedInstalled(const std::wstring& image);  // mu_ held
@@ -138,6 +140,7 @@ private:
     // fake internet (winbox_fakenet.exe)
     std::atomic<bool>          fakenetReady_{false};
     std::atomic<DWORD>         fakenetPid_{0};
+    std::atomic<uint64_t>      fetchedBytes_{0};  // real downloads this session
     std::mutex                 netMu_;
     HANDLE                     fakenetCtrl_ = INVALID_HANDLE_VALUE;
     uint16_t                   fnPorts_[WB_FN_KINDS][WB_FAKENET_POOL] = {};

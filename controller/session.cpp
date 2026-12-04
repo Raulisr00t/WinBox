@@ -469,6 +469,16 @@ void Session::ClientLoop(HANDLE pipe)
                     parkForever = true;
                 }
                 break;
+            case WB_MSG_FETCH:
+                if (isFakenet && n == sizeof(WbFetchRequest)) {
+                    WbFetchRequest req = *(const WbFetchRequest*)buf.data();
+                    req.method[sizeof(req.method) - 1] = 0;
+                    req.url[_countof(req.url) - 1] = 0;
+                    req.userAgent[_countof(req.userAgent) - 1] = 0;
+                    req.accept[_countof(req.accept) - 1] = 0;
+                    OnFetch(pipe, req);
+                }
+                break;
             case WB_MSG_FAKENET_LOG:
                 if (isFakenet && n == sizeof(WbFakeNetLog)) {
                     WbFakeNetLog log = *(const WbFakeNetLog*)buf.data();
@@ -733,6 +743,58 @@ void Session::OnFakeNetLog(const WbFakeNetLog& log)
     OnEvent(e);
 }
 
+// A real download for the fake internet: fetched here, outside the sandbox, saved as evidence and
+// streamed back to fakenet (which answers the program with it).
+void Session::OnFetch(HANDLE pipe, const WbFetchRequest& req)
+{
+    const uint64_t kMaxPerFile = 100ull << 20, kMaxPerSession = 1ull << 30;
+    WbFetchReply reply{};
+    reply.h = {sizeof(reply), WB_MSG_FETCH_REPLY, WB_PROTOCOL_VERSION};
+    const std::wstring url = req.url;
+    const std::wstring method = Widen(req.method);
+    FetchResult r;
+    if (fetchedBytes_.load() >= kMaxPerSession)
+        r.error = L"session download budget used up";
+    else if (method != L"GET" && method != L"HEAD")
+        r.error = L"only GET / HEAD are fetched";
+    else if (url.rfind(L"http://", 0) != 0 && url.rfind(L"https://", 0) != 0)
+        r.error = L"not an http(s) URL";
+    else
+        r = FetchUrl(url, method, req.userAgent, req.accept, (size_t)kMaxPerFile, 30000);
+    reply.status = r.status;
+    if (r.status) {
+        fetchedBytes_ += r.body.size();
+        reply.length = r.body.size();
+        strncpy_s(reply.contentType, r.contentType.c_str(), _TRUNCATE);
+        if (!r.body.empty()) {
+            std::wstring name = url.substr(0, url.find_first_of(L"?#"));
+            name = name.substr(name.find_last_of(L'/') + 1);
+            std::vector<EvidenceItem> items;
+            evidence_.SaveDownload(req.requesterPid, url, name.empty() ? L"download" : name, r.body, &items);
+            for (const auto& e : evidence_.All())  // the item (new, or the identical earlier download)
+                if (e.kind == L"download" && e.size == r.body.size() && e.reason == L"real download " + url) {
+                    wcsncpy_s(reply.sha256, e.sha256.c_str(), _TRUNCATE);
+                    wcsncpy_s(reply.evidence, e.path.c_str(), _TRUNCATE);
+                }
+            ReportYara(items);
+        }
+    } else {
+        wcsncpy_s(reply.error, r.error.c_str(), _TRUNCATE);
+    }
+    DWORD w = 0;
+    if (!WriteFile(pipe, &reply, sizeof(reply), &w, nullptr))
+        return;
+    std::vector<BYTE> chunk(sizeof(WbHeader) + WB_FETCH_CHUNK);
+    for (size_t off = 0; off < r.body.size(); off += WB_FETCH_CHUNK) {
+        const size_t n = std::min((size_t)WB_FETCH_CHUNK, r.body.size() - off);
+        WbHeader h{(uint32_t)(sizeof(WbHeader) + n), WB_MSG_FETCH_DATA, WB_PROTOCOL_VERSION};
+        memcpy(chunk.data(), &h, sizeof(h));
+        memcpy(chunk.data() + sizeof(h), r.body.data() + off, n);
+        if (!WriteFile(pipe, chunk.data(), (DWORD)(sizeof(h) + n), &w, nullptr))
+            return;
+    }
+}
+
 void Session::OnDisconnect(uint32_t pid)
 {
     std::lock_guard<std::mutex> lock(mu_);
@@ -801,8 +863,8 @@ void Session::OnEvidence(const std::vector<EvidenceItem>& items)
                           f.attack.c_str(), skipped && f.severity < 3 ? f.severity + 1 : f.severity, f.pid);
     }
     for (const EvidenceItem& it : items) {
-        if (it.kind == L"file" || it.kind == L"buffer")
-            continue;  // buffers: the sensor's own event names the file
+        if (it.kind == L"file" || it.kind == L"buffer" || it.kind == L"download")
+            continue;  // buffers / downloads: the sensor's or fakenet's own event names the file
         WbEvent e{};
         e.pid = it.pid;
         e.time = Now();

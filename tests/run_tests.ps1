@@ -297,6 +297,7 @@ if (Test-Path $curl) {
     Expect 'curl' $c 'automatic Schannel validation accepts the fake server' { param($r) $r.Events -match 'FakeNet.TLS[^\n]*handshake completed' -and $r.Events -match '"api":"Net.TlsCertificate"' -and $r.Events -match 'FakeNet.HTTP[^\n]*stage.bin' }
     $ck = Invoke-Program 'curl-k' @($curl, '-k', '-sS', '-o', 'curl.out', 'https://winbox-test.invalid/stage.bin')
     Expect 'curl' $ck 'manual validation (-k) still works'            { param($r) $r.Events -match 'FakeNet.HTTP[^\n]*stage.bin' }
+    Expect 'curl' $c 'download asked of the real internet first, simulated when unreachable' { param($r) $r.Events -match 'FakeNet.HTTP[^\n]*stage.bin[^\n]*real download failed: name does not resolve - simulated instead' }
 }
 
 # ---------------------------------------------------------------- WMI (AV discovery attempt; no escape through Win32_Process.Create)

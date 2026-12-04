@@ -32,6 +32,9 @@ enum WbMsgKind : uint16_t {
     WB_MSG_INJECT        = 14,  // sensor -> controller (own short connection): instrument my new, suspended
                                 // child (one the sensor cannot inject itself: other bitness)
     WB_MSG_INJECT_REPLY  = 15,
+    WB_MSG_FETCH         = 16,  // fakenet -> controller (own short connection): download this URL for real
+    WB_MSG_FETCH_REPLY   = 17,  // controller -> fakenet: WbFetchReply, then the body in WB_MSG_FETCH_DATA messages
+    WB_MSG_FETCH_DATA    = 18,
 };
 
 // Fake internet: listener pools of winbox_fakenet.exe.
@@ -298,6 +301,27 @@ struct WbFakeNetLog {
     char     api[40];
     wchar_t  text[1024];
 };
+
+// Real downloads (controller/fetch.h).
+struct WbFetchRequest {
+    WbHeader h;
+    uint32_t requesterPid;
+    char     method[8];       // GET / HEAD
+    wchar_t  url[2048];
+    wchar_t  userAgent[256];
+    wchar_t  accept[128];
+};
+
+struct WbFetchReply {
+    WbHeader h;
+    int32_t  status;          // HTTP status of the real server; 0 = not fetched
+    uint64_t length;          // body bytes that follow in WB_MSG_FETCH_DATA messages
+    char     contentType[128];
+    wchar_t  sha256[65];
+    wchar_t  evidence[260];   // relative to the session folder
+    wchar_t  error[160];      // why it was not fetched
+};
+#define WB_FETCH_CHUNK (60 * 1024)
 
 #pragma pack(pop)
 
