@@ -34,6 +34,7 @@ extern "C" void WbInstrumentationThunk();
 extern "C" void WbGate32();
 extern "C" {
 uintptr_t     g_gateLo1 = 0, g_gateHi1 = 0, g_gateLo2 = 0, g_gateHi2 = 0;
+uintptr_t     g_gateSelfLo = 0, g_gateSelfHi = 0;  // the sensor's image: callers of hooked stubs
 void*         g_gateContinue = nullptr;  // copy of the original far jump
 volatile LONG g_gateTicks = 0;
 }
@@ -142,7 +143,8 @@ void Describe(WbEv& ev, uintptr_t addr)
 
 enum class Kind { Direct, Indirect, FromUnbacked, Gate };
 
-void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall)
+// `ssnName`: x86 only - the service the caller really asked for, when it differs from the stub's.
+void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall, const char* ssnName = nullptr)
 {
     const char* api = kind == Kind::Direct || kind == Kind::Gate ? "Syscall.Direct" : kind == Kind::Indirect ? "Syscall.Indirect" : "Syscall.FromUnbacked";
     WbEv ev;
@@ -169,7 +171,10 @@ void Report(Kind kind, uintptr_t site, uintptr_t returnTo, const char* syscall)
         ev.Flag(0, L"direct syscall (WoW64 gate): ntdll bypassed", "T1106,T1562.001");
         break;
     case Kind::Indirect:
-        ev.Add(L"jumped to the syscall instruction of hooked %hs, returning to ", syscall ? syscall : "stub");
+        if (ssnName)
+            ev.Add(L"jumped into the tail of %hs with the service number of %hs, returning to ", syscall ? syscall : "a stub", ssnName);
+        else
+            ev.Add(L"jumped to the syscall instruction of hooked %hs, returning to ", syscall ? syscall : "stub");
         Describe(ev, returnTo);
         ev.Flag(0, L"indirect syscall: hook bypassed", "T1106,T1562.001");
         break;
@@ -250,6 +255,23 @@ extern "C" void WbGateHandler(uintptr_t returnTo, ULONG eax)
         Report(Kind::Gate, returnTo, 0, NameForSsn(eax));
     t_inCallback = 0;
 }
+
+// Called by WbGate32 when a system stub was entered past its start: its service number is not the
+// one in eax, or it is hooked and its caller is not the sensor (see gate32.asm).
+extern "C" void WbGateIndirect(uintptr_t stubReturn, uintptr_t returnTo, ULONG eax)
+{
+    if (!g_monitorActive || !WbTlsReady() || t_inCallback || WbIsSelf(returnTo))
+        return;
+    t_inCallback = 1;
+    if (!WbInTrustedRegion((void*)returnTo) && FirstReport(returnTo)) {
+        const uintptr_t stub = stubReturn - 12;
+        const char* stubName = NameForStub(stub);
+        const char* asked = NameForSsn(eax);
+        const bool borrowed = asked && (!stubName || strcmp(asked, stubName) != 0);
+        Report(Kind::Indirect, stubReturn, returnTo, stubName, borrowed ? asked : nullptr);
+    }
+    t_inCallback = 0;
+}
 #endif
 
 void WbSyscallTableInit()
@@ -320,6 +342,8 @@ static NTSTATUS ArmCallback()
     g_gateHi1 = g_ntdllText.end;
     g_gateLo2 = g_win32uText.start;
     g_gateHi2 = g_win32uText.end;
+    g_gateSelfLo = (uintptr_t)g_self;
+    g_gateSelfHi = g_selfEnd;
     BYTE patch[8];
     memcpy(patch, orig, 8);
     patch[0] = 0xE9;

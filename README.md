@@ -123,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 | Technique | Detection | ATT&CK |
 |---|---|---|
 | Direct syscall | Instrumentation callback sees a `syscall` executed outside ntdll / win32u | T1106 |
-| **Indirect syscall** (SysWhispers3, HellsHall) | A hooked stub's `syscall` instruction returned somewhere other than the sensor's trampoline | T1106, T1562.001 |
+| **Indirect syscall** (SysWhispers3, HellsHall) | A hooked stub's `syscall` instruction returned somewhere other than the sensor's trampoline; in 32-bit programs the WoW64 gate also checks that a stub's service number is the one being called | T1106, T1562.001 |
 | Syscalls from shellcode | An ntdll stub returned into private, non-image memory | T1620 |
 | Unhooking | Watchdog verifies every syscall patch and export hook each second, reports and restores them | T1562.001 |
 | Clean ntdll copies | `\KnownDlls\ntdll.dll` opened, ntdll mapped from disk, ntdll read out of another process | T1562.001 |
@@ -369,8 +369,8 @@ sensor) - an inherent property of in-process user-mode monitoring.
 ## Limitations
 
 - **x64 Windows hosts.** x64 and 32-bit (WoW64) programs are instrumented; ARM64 is not.
-  In 32-bit programs, indirect syscalls (jumping into an ntdll stub's tail) are not seen by the
-  WoW64 gate; Heaven's Gate code is found by the exit scan, not stopped.
+  In 32-bit programs, Heaven's Gate code (its own far jump to 64-bit mode) is found by the exit
+  scan, not stopped.
 - **WMI is refused to AppContainers.** Connection attempts and namespaces are recorded
   (`root\SecurityCenter2` = security-software discovery); the query / method / persistence hooks
   only see traffic where WMI is reachable.

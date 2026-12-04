@@ -94,6 +94,10 @@ if (Test-Path (Join-Path $Bin 'behavior_sample32.exe')) {
     Expect 'wow64' $b32 '64-bit child of a 32-bit parent instrumented' { param($r) @($r.Report.processes | Where-Object { $_.image -like '*stage2.exe' -and $_.instrumented }).Count -ge 1 }
     Expect 'wow64' $b32 '32-bit cmd child instrumented'        { param($r) @($r.Report.processes | Where-Object { $_.image -like '*SysWOW64\cmd.exe' -and $_.instrumented }).Count -ge 1 }
     Expect 'wow64' $b32 'no false gate / image alarms'         { param($r) -not (HasIndicator $r 'KERNELBASE') -and -not (HasIndicator $r 'differ from the file') -and -not (HasIndicator $r 'cross-process write') -and -not (HasIndicator $r 'Evasion.TimingCheck') }
+    $e32 = Invoke-Sandbox 'evasion_tests32' @('--sleep-cap', '100')
+    Expect 'wow64' $e32 'indirect syscall (borrowed stub tail) detected' { param($r) HasIndicator $r 'indirect syscall' }
+    Expect 'wow64' $e32 'timing checks found in 32-bit code' { param($r) (HasIndicator $r 'VM-exit timing check') -and (HasIndicator $r 'KUSER_SHARED_DATA') }
+    Expect 'wow64' $b32 'no false indirect-syscall alarm'   { param($r) -not (HasIndicator $r 'indirect syscall') }
 } else {
     $failures.Add('wow64: behavior_sample32.exe missing (build.cmd builds it)')
 }
