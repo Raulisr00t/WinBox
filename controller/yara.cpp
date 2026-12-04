@@ -7,7 +7,7 @@
 //              (with KB / MB), == != < <= > >=, any|all|N of them, any|all|N of ($a, $b*), true, false
 //   meta       attack = "T1055" and description = "..." are shown with a match
 // Anything else (modules such as pe., for-loops, @a / !a offsets ...) makes the rule be
-// skipped and reported; for full YARA use --yara with yara64.exe.
+// skipped and reported in the session notes.
 #include "yara.h"
 #include "util.h"
 #include <algorithm>

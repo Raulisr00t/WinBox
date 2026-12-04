@@ -1,0 +1,9 @@
+# Text is stored with LF and checked out with CRLF on every machine (CI included).
+* text=auto eol=crlf
+*.sh text eol=lf
+
+*.png binary
+*.ico binary
+*.pcap binary
+*.exe binary
+*.dll binary

@@ -2,7 +2,7 @@
 #
 # Evaluated by the controller on every event, in addition to the sensor's built-in heuristics.
 # Format: see controller/rules.h. Matching is case-insensitive on the event's detail text.
-# Add your own rules here or pass another file with --rules.
+# Add your own rules here or in another *.rules file in this folder (all are loaded).
 
 # ---------------------------------------------------------------- impact
 

@@ -10,7 +10,7 @@
 //   user profile       the standard, empty folders (Desktop, Documents, Downloads, ...)
 //   Public             the standard, empty folders
 //   everything else    under the profile / Public: empty;  elsewhere: does not exist
-//   exceptions         the sample's working folder, the program's own folder (--in-place), the
+//   exceptions         the sample's working folder, the program's own folder (installed software), the
 //                      AppContainer's profile folder and WinBox's own folder are shown as they are
 //
 // Header-only, no heap, no STL: usable inside detours.

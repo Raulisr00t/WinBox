@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 | AMSI / ETW / WLDP patching | Code made writable in `amsi.dll`, at `EtwEventWrite`/`NtTraceEvent`, in `wldp.dll`, or a monitored export patched | T1562.001, T1562.006 |
 | Blinding the monitor | Instrumentation-callback replacement attempts ignored; removal via direct syscall noticed by a heartbeat and re-armed | T1562.001 |
 | Injection | Cross-process allocate / write / protect / map / thread / APC / context / unmap | T1055.x |
-| Process ghosting, doppelgÃ¤nging, herpaderping | Image sections from delete-pending or transacted files, image files changed after section creation, `NtCreateProcessEx` (those children are followed and instrumented too) | T1055.013 |
+| Process ghosting, doppelgänging, herpaderping | Image sections from delete-pending or transacted files, image files changed after section creation, `NtCreateProcessEx` (those children are followed and instrumented too) | T1055.013 |
 | Module stomping / phantom DLLs | Exit scan compares executable image pages with the file on disk (relocations and loader patches excluded); images without a file are reported | T1055 |
 | Sleep evasion | Long sleeps, waits and timers; those over 1 s are shortened **and the clocks advanced** (`GetTickCount`, QPC, system time) so the skip is not visible | T1497.003 |
 | VM / sandbox / analysis-tool checks | VirtualBox, VMware, QEMU, Sandboxie artefacts, firmware tables, debugger and monitoring-tool window classes | T1497.001, T1622 |
@@ -156,20 +156,20 @@ Collected by the **controller** (outside the sandbox, in folders the container c
 
 ```
  winbox.exe  (controller, medium integrity)
- â”œâ”€ session folder, random registry shadow key, random AppContainer, job object
- â”œâ”€ pipe server \\.\pipe\<random>    - every message validated, sender pid from the pipe
- â”œâ”€ evidence collector (ReadProcessMemory), rules engine, reports
- â”‚
- â””â”€ AppContainer <random> â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
-     winbox_fakenet.exe   loopback listeners, plays the servers, writes traffic.pcap   â”‚
-                          (hidden from the sample's process list)                      â”‚
-     sample.exe   â”€â”€ winbox_hook.dll  (loaded through the import table, before the     â”‚
-       â”‚                               sample's TLS callbacks and DLL initialisers)    â”‚
-       â”‚   ntdll + win32u stubs patched atomically -> detours -> trampolines -> syscall â”‚
-       â”‚   copy-on-write FS/registry, AFD rewrite -> fakenet, DNS, AMSI, RPC/COM, clocksâ”‚
-       â”‚   instrumentation callback + watchdog; events batched by a sender thread      â”‚
-       â””â”€ child.exe â”€â”€ winbox_hook.dll  (injected when its first thread is resumed)    â”‚
-     â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+ ├─ session folder, random registry shadow key, random AppContainer, job object
+ ├─ pipe server \\.\pipe\<random>    - every message validated, sender pid from the pipe
+ ├─ evidence collector (ReadProcessMemory), rules engine, reports
+ │
+ └─ AppContainer <random> ─────────────────────────────────────────────────────────────┐
+     winbox_fakenet.exe   loopback listeners, plays the servers, writes traffic.pcap   │
+                          (hidden from the sample's process list)                      │
+     sample.exe   ── winbox_hook.dll  (loaded through the import table, before the     │
+       │                               sample's TLS callbacks and DLL initialisers)    │
+       │   ntdll + win32u stubs patched atomically -> detours -> trampolines -> syscall │
+       │   copy-on-write FS/registry, AFD rewrite -> fakenet, DNS, AMSI, RPC/COM, clocks│
+       │   instrumentation callback + watchdog; events batched by a sender thread      │
+       └─ child.exe ── winbox_hook.dll  (injected when its first thread is resumed)    │
+     ──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 **Injection.** Before the target's first thread runs, the controller (or, for children, the
@@ -255,7 +255,7 @@ What every run does:
 
 ## Detection rules
 
-Rules add detections without rebuilding. `rules\default.rules` ships with ~30 rules (ransomware
+Rules add detections without rebuilding: every `rules\*.rules` file is loaded. `default.rules` ships with ~30 rules (ransomware
 notes, shadow-copy deletion, LOLBins, encoded PowerShell, AMSI-bypass strings, persistence,
 credential stores, crypto wallets, discovery commands, pastebin / tunnelling hosts, ...).
 
@@ -333,7 +333,7 @@ most frequent calls.
 | `evidence` | Evidence was saved for this event |
 
 `severity`: 0 none, 1 low, 2 medium, 3 high. The verdict score adds 12 per high, 4 per medium
-and 1 per low indicator (capped at 100): â‰¥ 50 *malicious behaviour*, â‰¥ 20 *suspicious*.
+and 1 per low indicator (capped at 100): ≥ 50 *malicious behaviour*, ≥ 20 *suspicious*.
 
 ---
 

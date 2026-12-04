@@ -1,6 +1,6 @@
 // default.yar - built-in YARA rules, applied to every memory dump, decrypted buffer, script and
 // dropped file of every run (the built-in engine supports the common subset - see controller/yara.cpp).
-// Add your own *.yar files next to this one, or pass --yara <file>.
+// Add your own *.yar files next to this one (all are loaded).
 
 rule Mimikatz_Strings
 {

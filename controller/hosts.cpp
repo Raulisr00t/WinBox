@@ -7,7 +7,7 @@
 //   .hta                      mshta.exe
 //   .msi                      msiexec.exe /i
 //   .chm                      hh.exe
-//   .dll .cpl .ocx            rundll32.exe <dll>,<export> (--dll-export, default ordinal #1), with the
+//   .dll .cpl .ocx            rundll32.exe <dll>,<export> (ordinal #1), with the
 //                             32-bit rundll32 for a 32-bit DLL
 //   .lnk                      its target and arguments (what double-clicking it would run)
 //   anything else             the program associated with the extension ("open" verb), e.g. Word

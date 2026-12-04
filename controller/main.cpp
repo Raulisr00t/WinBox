@@ -363,7 +363,7 @@ int CleanSessions()
 }  // namespace
 
 static LivedIn g_livedIn;  // planted profile (decoys, honeytokens)
-static YaraLite g_yara;    // built-in YARA rules (rules\*.yar, --yara)
+static YaraLite g_yara;    // built-in YARA rules (every rules\*.yar)
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -454,9 +454,9 @@ int wmain(int argc, wchar_t** argv)
     }
     o.session.sensorStartRva = SensorStartRva(dll);
     if (o.session.rulesPath.empty()) {
-        const std::wstring def = exeDir + L"\\rules\\default.rules";
-        if (GetFileAttributesW(def.c_str()) != INVALID_FILE_ATTRIBUTES)
-            o.session.rulesPath = def;
+        const std::wstring dir = exeDir + L"\\rules";  // every *.rules file in it
+        if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES)
+            o.session.rulesPath = dir;
     }
     const std::wstring original = FullPath(ResolveProgram(o.program));
     if (GetFileAttributesW(original.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -697,7 +697,7 @@ int wmain(int argc, wchar_t** argv)
 
     // ---- the sandbox desktop (the fake internet and the whole tree live there)
     PrivateDesktop desktop;
-    std::wstring desktopInfo = L"shared with you (--desktop shared)";
+    std::wstring desktopInfo = L"shared with you (no private desktop)";
     {
         std::wstring derr;
         if (desktop.Create(acSid, &derr)) {

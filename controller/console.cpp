@@ -1,9 +1,9 @@
 // console.cpp - how WinBox looks in the terminal.
 //
-//   â•­â”€ WinBox sandbox â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â•®   banner: what runs where
-//   â€¼ 12:01:31  4321  FILE  write file      ~\AppData\...\stage2.exe  144 KB  PE file written  sandboxed
+//   ╭─ WinBox sandbox ───────────────────────────────╮   banner: what runs where
+//   ‼ 12:01:31  4321  FILE  write file      ~\AppData\...\stage2.exe  144 KB  PE file written  sandboxed
 //     12:01:31  4321  NET   http request    GET http://update.example.com/stage2.exe -> 200
-//   â•â•â• summary â•â•â•                                       verdict, score bar, aligned sections
+//   ═══ summary ═══                                       verdict, score bar, aligned sections
 //
 // Everything is fitted to the window width; colours need a VT-capable console (Windows 10+),
 // otherwise plain text is written. The full detail of every event stays in events.jsonl and

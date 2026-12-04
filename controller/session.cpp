@@ -212,10 +212,27 @@ bool Session::Start(const SessionOptions& opts, SECURITY_ATTRIBUTES* pipeSa, std
     setvbuf(jsonl_, nullptr, _IOFBF, 1 << 20);  // flushed by Flush() a few times a second
 
     if (!opts_.rulesPath.empty()) {
-        std::wstring err;
-        if (!rules_.Load(opts_.rulesPath, &err)) {
-            *error = L"rules: " + err;
-            return false;
+        std::vector<std::wstring> files;  // rulesPath is a *.rules file or a folder of them
+        const DWORD attr = GetFileAttributesW(opts_.rulesPath.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW((opts_.rulesPath + L"\\*.rules").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do
+                    files.push_back(opts_.rulesPath + L"\\" + fd.cFileName);
+                while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            std::sort(files.begin(), files.end());
+        } else {
+            files.push_back(opts_.rulesPath);
+        }
+        for (const auto& f : files) {
+            std::wstring err;
+            if (!rules_.Load(f, &err)) {
+                *error = L"rules: " + err;
+                return false;
+            }
         }
     }
     evidence_.Init(opts_.sessionDir);
