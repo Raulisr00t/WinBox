@@ -291,6 +291,7 @@ void WbUserOnModule(HMODULE m, const wchar_t* baseName)
         if (g_u.enumWindows && g_u.enumChildren && g_u.owner && g_u.className && g_u.text && g_u.visible && g_u.enabled &&
             g_u.ancestor && g_u.post)
             if (HANDLE t = CreateThread(nullptr, 0, ClickerThread, nullptr, 0, nullptr)) {
+                WbProtectThread(t);
                 CloseHandle(t);
                 WbInfo(L"simulated user: dialogs are answered");
             }

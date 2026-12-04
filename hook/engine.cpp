@@ -121,6 +121,7 @@ BYTE* AllocSlot(uintptr_t moduleBase)
             return nullptr;
         pool->moduleBase = moduleBase;
         WbOwnRegion(pool->mem);
+        WbProtectRegion(pool->mem, kPoolBytes);
     }
     BYTE* slot = pool->mem + pool->used;
     pool->used += kSlot;

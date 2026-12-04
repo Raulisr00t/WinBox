@@ -130,8 +130,10 @@ void WbIpcStartSender()
     g_qEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_slots || !g_batch || !g_qEvent)
         return;
-    if (HANDLE t = CreateThread(nullptr, 0, Sender, nullptr, 0, nullptr))
+    if (HANDLE t = CreateThread(nullptr, 0, Sender, nullptr, 0, nullptr)) {
+        WbProtectThread(t);
         CloseHandle(t);
+    }
 }
 
 // Sends everything still queued from the calling thread and switches to synchronous writes

@@ -336,6 +336,7 @@ static NTSTATUS ArmCallback()
     DWORD old;
     VirtualProtect(copy, 4096, PAGE_EXECUTE_READ, &old);
     WbOwnRegion(copy);
+    WbProtectRegion(copy, 4096);
     g_gateContinue = copy;
     g_ntdllText = TextSection(GetModuleHandleW(L"ntdll.dll"));
     g_gateLo1 = g_ntdllText.start;
@@ -469,8 +470,10 @@ void WbSyscallMonitorInit()
             WbInfo(L"syscall monitor active (%d syscalls named)", g_nameCount);
         }
     }
-    if (HANDLE t = CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr))
+    if (HANDLE t = CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr)) {
+        WbProtectThread(t);
         CloseHandle(t);
+    }
 }
 
 void WbSyscallMonitorOnModule(const wchar_t* baseName, HMODULE module)

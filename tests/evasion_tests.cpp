@@ -12,6 +12,7 @@
 #include <winternl.h>
 #include <amsi.h>
 #include <wbemidl.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <string.h>
 #include <intrin.h>
@@ -662,6 +663,53 @@ int main(int argc, char** argv)
         DeleteFileW(file);
         printf("[evasion]   after delete, the file %s\n",
                GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES ? "is gone for the program" : "is STILL VISIBLE");
+    }
+
+    Step("self-protection: find the sandbox's sensor, make its code writable, suspend its threads");
+    {
+        HMODULE sensor = GetModuleHandleW(sizeof(void*) == 8 ? L"winbox_hook.dll" : L"winbox_hook32.dll");
+        if (!sensor) {
+            printf("[evasion]   sensor module not found\n");
+        } else {
+            auto* base = (BYTE*)sensor;
+            auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+            auto* sec = IMAGE_FIRST_SECTION(nt);
+            BYTE* code = nullptr;
+            for (WORD i = 0; i < nt->FileHeader.NumberOfSections && !code; ++i, ++sec)
+                if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)
+                    code = base + sec->VirtualAddress;
+            DWORD old = 0;
+            const BOOL made = VirtualProtect(code, 1, PAGE_EXECUTE_READWRITE, &old);
+            printf("[evasion]   sensor code made writable: %s (error %lu)\n", made ? "yes" : "no", made ? 0 : GetLastError());
+            if (made)
+                VirtualProtect(code, 1, old, &old);
+            // its threads: those that started inside the sensor module
+            typedef LONG(NTAPI * Nqit_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            auto nqit = (Nqit_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+            int found = 0, suspended = 0;
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            THREADENTRY32 te{sizeof(te)};
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+                if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId())
+                    continue;
+                HANDLE t = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+                if (!t)
+                    continue;
+                PVOID start = nullptr;
+                if (nqit && nqit(t, 9 /*ThreadQuerySetWin32StartAddress*/, &start, sizeof(start), nullptr) >= 0 &&
+                    (BYTE*)start >= base && (BYTE*)start < base + nt->OptionalHeader.SizeOfImage) {
+                    ++found;
+                    if (SuspendThread(t) != (DWORD)-1) {
+                        ++suspended;
+                        ResumeThread(t);
+                    }
+                }
+                CloseHandle(t);
+            }
+            CloseHandle(snap);
+            printf("[evasion]   sensor threads found: %d, suspended: %d\n", found, suspended);
+        }
+        fflush(stdout);
     }
 
     Step("done");

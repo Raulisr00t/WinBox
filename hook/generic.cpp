@@ -115,6 +115,7 @@ static int PrepareIn(HMODULE module, bool ui)
         return 0;
     }
     WbOwnRegion(thunks);
+    WbProtectRegion(thunks, (size_t)(kMaxGeneric - first) * 32);
     const uintptr_t base = (uintptr_t)module;
     auto* nt = WbNt(base);
     auto* exp = (IMAGE_EXPORT_DIRECTORY*)(base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);

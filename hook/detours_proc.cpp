@@ -244,6 +244,8 @@ WB_HOOK(NTSTATUS, NtCreateThreadEx, (PHANDLE ThreadHandle, ACCESS_MASK DesiredAc
 
 WB_HOOK(NTSTATUS, NtQueueApcThread, (HANDLE ThreadHandle, PVOID ApcRoutine, PVOID Arg1, PVOID Arg2, PVOID Arg3))
 {
+    if (WbTamperThread("NtQueueApcThread", ThreadHandle, RET_ADDR))
+        return (NTSTATUS)0xC0000022;
     NTSTATUS st = O_NtQueueApcThread(ThreadHandle, ApcRoutine, Arg1, Arg2, Arg3);
     WbGuard g;
     if (g) {
@@ -272,6 +274,8 @@ WB_HOOK(NTSTATUS, NtQueueApcThread, (HANDLE ThreadHandle, PVOID ApcRoutine, PVOI
 
 WB_HOOK(NTSTATUS, NtSetContextThread, (HANDLE ThreadHandle, PCONTEXT Context))
 {
+    if (WbTamperThread("NtSetContextThread", ThreadHandle, RET_ADDR))
+        return (NTSTATUS)0xC0000022;
     NTSTATUS st = O_NtSetContextThread(ThreadHandle, Context);
     WbGuard g;
     if (g) {
@@ -475,6 +479,22 @@ WB_HOOK(NTSTATUS, NtCreateProcessEx, (PHANDLE ProcessHandle, ACCESS_MASK Desired
 }
 
 
+// The sensor's own threads may not be stopped by the program (not logged otherwise: the generic
+// trace covers them when it is on).
+WB_HOOK(NTSTATUS, NtSuspendThread, (HANDLE ThreadHandle, PULONG PreviousSuspendCount))
+{
+    if (WbTamperThread("NtSuspendThread", ThreadHandle, RET_ADDR))
+        return (NTSTATUS)0xC0000022;
+    return O_NtSuspendThread(ThreadHandle, PreviousSuspendCount);
+}
+
+WB_HOOK(NTSTATUS, NtTerminateThread, (HANDLE ThreadHandle, NTSTATUS ExitStatus))
+{
+    if (WbTamperThread("NtTerminateThread", ThreadHandle, RET_ADDR))
+        return (NTSTATUS)0xC0000022;
+    return O_NtTerminateThread(ThreadHandle, ExitStatus);
+}
+
 // ======================================================================= installation table
 
 const WbDetourDef g_procDetours[] = {
@@ -486,6 +506,8 @@ const WbDetourDef g_procDetours[] = {
     WB_DEF(NtQueueApcThread),
     WB_DEF(NtSetContextThread),
     WB_DEF(NtSetInformationThread),
+    WB_DEF(NtSuspendThread),
+    WB_DEF(NtTerminateThread),
     WB_DEF(NtCreateTransaction),
     WB_DEF(NtCreateSection),
     WB_DEF(NtOpenSection),

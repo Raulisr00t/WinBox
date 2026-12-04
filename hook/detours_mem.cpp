@@ -93,6 +93,10 @@ WB_HOOK(NTSTATUS, NtProtectVirtualMemory, (HANDLE ProcessHandle, PVOID* BaseAddr
 {
     PVOID requested = nullptr;
     WbSafeRead(BaseAddress, requested);
+    SIZE_T requestedSize = 0;
+    WbSafeRead(RegionSize, requestedSize);
+    if (WbTamperMemory("NtProtectVirtualMemory", ProcessHandle, requested, requestedSize, RET_ADDR))
+        return (NTSTATUS)0xC0000022;  // STATUS_ACCESS_DENIED
     NTSTATUS st = O_NtProtectVirtualMemory(ProcessHandle, BaseAddress, RegionSize, NewProtect, OldProtect);
     WbGuard g;
     if (!g)
@@ -206,6 +210,8 @@ WB_HOOK(NTSTATUS, NtProtectVirtualMemory, (HANDLE ProcessHandle, PVOID* BaseAddr
 
 WB_HOOK(NTSTATUS, NtWriteVirtualMemory, (HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer, SIZE_T Size, PSIZE_T Written))
 {
+    if (WbTamperMemory("NtWriteVirtualMemory", ProcessHandle, BaseAddress, Size, RET_ADDR))
+        return (NTSTATUS)0xC0000022;
     NTSTATUS st = O_NtWriteVirtualMemory(ProcessHandle, BaseAddress, Buffer, Size, Written);
     
     WbGuard g;
@@ -299,6 +305,8 @@ WB_HOOK(NTSTATUS, NtMapViewOfSection, (HANDLE SectionHandle, HANDLE ProcessHandl
 
 WB_HOOK(NTSTATUS, NtUnmapViewOfSection, (HANDLE ProcessHandle, PVOID BaseAddress))
 {
+    if (WbTamperMemory("NtUnmapViewOfSection", ProcessHandle, BaseAddress, 1, RET_ADDR))
+        return (NTSTATUS)0xC0000022;
     NTSTATUS st = O_NtUnmapViewOfSection(ProcessHandle, BaseAddress);
     if (ProcessHandle == kCurrentProcess)
         return st;
@@ -319,6 +327,18 @@ WB_HOOK(NTSTATUS, NtUnmapViewOfSection, (HANDLE ProcessHandle, PVOID BaseAddress
 }
 
 
+// Freeing memory is not logged; it is checked so the sensor's trampolines cannot be released.
+WB_HOOK(NTSTATUS, NtFreeVirtualMemory, (HANDLE ProcessHandle, PVOID* BaseAddress, PSIZE_T RegionSize, ULONG FreeType))
+{
+    PVOID base = nullptr;
+    SIZE_T size = 0;
+    WbSafeRead(BaseAddress, base);
+    WbSafeRead(RegionSize, size);
+    if (WbTamperMemory("NtFreeVirtualMemory", ProcessHandle, base, size, RET_ADDR))
+        return (NTSTATUS)0xC0000022;
+    return O_NtFreeVirtualMemory(ProcessHandle, BaseAddress, RegionSize, FreeType);
+}
+
 // ======================================================================= installation table
 
 const WbDetourDef g_memDetours[] = {
@@ -328,5 +348,6 @@ const WbDetourDef g_memDetours[] = {
     WB_DEF(NtReadVirtualMemory),
     WB_DEF(NtMapViewOfSection),
     WB_DEF(NtUnmapViewOfSection),
+    WB_DEF(NtFreeVirtualMemory),
 };
 const size_t g_memDetourCount = _countof(g_memDetours);

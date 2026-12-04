@@ -201,6 +201,7 @@ static void InitSelf(HMODULE module)
     GetModuleFileNameW(module, g_selfPath, MAX_PATH);
     auto* nt = (IMAGE_NT_HEADERS*)((BYTE*)module + ((IMAGE_DOS_HEADER*)module)->e_lfanew);
     g_selfEnd = (uintptr_t)module + nt->OptionalHeader.SizeOfImage;
+    WbSelfProtectInit();
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)

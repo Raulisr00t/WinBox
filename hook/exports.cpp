@@ -64,6 +64,9 @@ BYTE* AllocStub(uintptr_t base, size_t imageSize, const void* target)
             if (pool->mem) {
                 pool->moduleBase = base;
                 WbOwnRegion(pool->mem);
+                // not WbProtectRegion: these stubs are what GetProcAddress returns, so a patch of
+                // "AmsiScanBuffer" lands here - reported as the AMSI / ETW / API patch it is, and
+                // restored by the watchdog
             }
         }
         if (pool->mem && pool->used + 16 <= 4096) {

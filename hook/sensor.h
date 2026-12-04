@@ -174,6 +174,12 @@ void     WbIdFixVolume(ULONG cls, PVOID info, ULONG length);
 void     WbIdFixMac(BYTE* mac, ULONG len);
 void     WbUserInit();                                     // user.cpp: cursor / input / clipboard
 void     WbUserOnModule(HMODULE module, const wchar_t* baseName);
+// self-protection (selfprotect.cpp): the program may not tamper with the sensor's code or threads
+void     WbSelfProtectInit();
+void     WbProtectRegion(const void* base, size_t size);
+void     WbProtectThread(HANDLE thread);
+bool     WbTamperMemory(const char* api, HANDLE process, const void* address, size_t size, void* ret);  // true: refuse
+bool     WbTamperThread(const char* api, HANDLE thread, void* ret);                                      // true: refuse
 void     WbWmiOnCreated(REFCLSID clsid, void* obj);          // wmi.cpp: a WbemLocator was created
 void     WbWmiLogQuery(const char* api, const wchar_t* lang, const wchar_t* query, HRESULT hr, void* ret);  // wmi.cpp
 void     WbWmiLogMethod(const wchar_t* path, const wchar_t* method, HRESULT hr, void* ret);

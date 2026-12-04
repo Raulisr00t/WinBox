@@ -45,6 +45,7 @@ set(WB_SENSOR_SOURCES
     hook/evasion.cpp
     hook/wmi.cpp
     hook/wmibroker.cpp
+    hook/selfprotect.cpp
     hook/user.cpp
     hook/identity.cpp
 )
@@ -98,6 +99,7 @@ add_library(winbox_hook SHARED
     hook/evasion.cpp
     hook/wmi.cpp
     hook/wmibroker.cpp
+    hook/selfprotect.cpp
     hook/user.cpp
     hook/identity.cpp
 )
