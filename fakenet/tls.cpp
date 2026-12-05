@@ -179,6 +179,7 @@ std::string DeriveSecret(const std::string& secret, const std::string& label, co
 // ---- ephemeral ECDH: x25519 (29) and secp256r1 (23), wire formats of RFC 8446 section 4.2.8.2
 const uint16_t kX25519 = 29, kP256 = 23;
 BCRYPT_ALG_HANDLE g_x25519 = nullptr, g_p256 = nullptr;
+BCRYPT_ALG_HANDLE g_chacha = nullptr;  // ChaCha20-Poly1305 (Windows 10 2004+), optional
 
 std::string Reverse(std::string s)
 {
@@ -287,6 +288,8 @@ bool TlsServer::Init(BYTE keyId[20])
     if (BCryptOpenAlgorithmProvider(&g_rsa, BCRYPT_RSA_ALGORITHM, nullptr, 0) < 0 ||
         BCryptGenerateKeyPair(g_rsa, &g_key, 2048, 0) < 0 || BCryptFinalizeKeyPair(g_key, 0) < 0)
         return false;
+    if (BCryptOpenAlgorithmProvider(&g_chacha, BCRYPT_CHACHA20_POLY1305_ALGORITHM, nullptr, 0) < 0)
+        g_chacha = nullptr;
     // ephemeral key agreement (optional: without it only RSA key exchange is offered)
     if (BCryptOpenAlgorithmProvider(&g_p256, BCRYPT_ECDH_P256_ALGORITHM, nullptr, 0) < 0)
         g_p256 = nullptr;
@@ -318,17 +321,19 @@ bool TlsServer::Seal(BYTE type, const std::string& plain, std::string* record)
 {
     BYTE nonce[12];
     std::string aad, body = plain;
-    if (v13_) {
-        body += (char)type;
+    if (v13_ || chacha_) {  // nonce = iv XOR sequence number
         memcpy(nonce, sIv_, 12);
         for (int i = 0; i < 8; ++i)
             nonce[11 - i] ^= (BYTE)(sSeq_ >> (8 * i));
+    } else {
+        memcpy(nonce, sIv_, 4);
+        memcpy(nonce + 4, Seq(sSeq_).data(), 8);
+    }
+    if (v13_) {
+        body += (char)type;
         aad = "\x17\x03\x03";
         Put16(aad, body.size() + 16);
     } else {
-        const std::string explicitNonce = Seq(sSeq_);
-        memcpy(nonce, sIv_, 4);
-        memcpy(nonce + 4, explicitNonce.data(), 8);
         aad = Seq(sSeq_);
         aad += (char)type;
         aad += "\x03\x03";
@@ -347,29 +352,33 @@ bool TlsServer::Seal(BYTE type, const std::string& plain, std::string* record)
     ULONG n = 0;
     if (BCryptEncrypt(sKey_, (PUCHAR)body.data(), (ULONG)body.size(), &info, nullptr, 0, (PUCHAR)ct.data(), (ULONG)ct.size(), &n, 0) < 0)
         return false;
-    *record = (v13_ ? std::string() : Seq(sSeq_)) + ct + std::string((const char*)tag, sizeof(tag));
+    *record = (v13_ || chacha_ ? std::string() : Seq(sSeq_)) + ct + std::string((const char*)tag, sizeof(tag));
     ++sSeq_;
     return true;
 }
 
 bool TlsServer::Open(BYTE type, const std::string& record, std::string* plain)
 {
-    const size_t explicitLen = v13_ ? 0 : 8;
+    const size_t explicitLen = v13_ || chacha_ ? 0 : 8;
     if (record.size() < explicitLen + 16)
         return false;
     BYTE nonce[12];
     const size_t ctLen = record.size() - explicitLen - 16;
     std::string aad;
-    if (v13_) {
+    if (v13_ || chacha_) {
         memcpy(nonce, cIv_, 12);
         for (int i = 0; i < 8; ++i)
             nonce[11 - i] ^= (BYTE)(cSeq_ >> (8 * i));
+    }
+    if (v13_) {
         aad += (char)type;
         aad += "\x03\x03";
         Put16(aad, record.size());
     } else {
-        memcpy(nonce, cIv_, 4);
-        memcpy(nonce + 4, record.data(), 8);
+        if (!chacha_) {
+            memcpy(nonce, cIv_, 4);
+            memcpy(nonce + 4, record.data(), 8);
+        }
         aad = Seq(cSeq_);
         aad += (char)type;
         aad += "\x03\x03";
@@ -396,12 +405,13 @@ bool TlsServer::Open(BYTE type, const std::string& record, std::string* plain)
 
 bool TlsServer::SetKeys13(const std::string& secret, bool server)
 {
-    const std::string key = ExpandLabel(secret, "key", "", 16), iv = ExpandLabel(secret, "iv", "", 12);
+    const size_t keyLen = chacha_ ? 32 : 16;
+    const std::string key = ExpandLabel(secret, "key", "", keyLen), iv = ExpandLabel(secret, "iv", "", 12);
     BCRYPT_KEY_HANDLE& k = server ? sKey_ : cKey_;
     if (k)
         BCryptDestroyKey(k);
     k = nullptr;
-    if (BCryptGenerateSymmetricKey(g_aes, &k, nullptr, 0, (PUCHAR)key.data(), 16, 0) < 0)
+    if (BCryptGenerateSymmetricKey(chacha_ ? g_chacha : g_aes, &k, nullptr, 0, (PUCHAR)key.data(), (ULONG)keyLen, 0) < 0)
         return false;
     memcpy(server ? sIv_ : cIv_, iv.data(), 12);
     (server ? sSeq_ : cSeq_) = 0;
@@ -476,33 +486,39 @@ void TlsServer::SendRecord(BYTE type, const std::string& payload)
     rawSend(rec + body);
 }
 
-bool TlsServer::Handshake(const std::string& first, std::wstring* sni, std::wstring* problem)
+namespace {
+
+// What the server needs from a ClientHello.
+struct Hello {
+    std::string sessionId;
+    bool rsaGcm = false, ecdheGcm = false, ecdheChacha = false, tls13Aes = false, tls13Chacha = false, renegScsv = false;
+    bool ems = false, reneg = false, offers13 = false, groupsSent = false, pkcs1 = false, pss = false, sigAlgsSent = false;
+    std::wstring sni;
+    std::vector<uint16_t> groups;                          // supported_groups, in the client's order
+    std::vector<std::pair<uint16_t, std::string>> shares;  // TLS 1.3 key_share entries
+};
+
+bool ParseHello(const std::string& ch, Hello* h)
 {
-    raw_ = first;
-    std::string ch;
-    if (!g_key || !ReadHandshake(1, &ch) || ch.size() < 4 + 2 + 32 + 1) {
-        *problem = L"no complete ClientHello";
+    if (ch.size() < 4 + 2 + 32 + 1)
         return false;
-    }
-    memcpy(clientRandom_, ch.data() + 6, 32);
     size_t p = 38;
-    const std::string sessionId = ch.substr(p + 1, (BYTE)ch[p]);
+    h->sessionId = ch.substr(p + 1, (BYTE)ch[p]);
     p += 1 + (BYTE)ch[p];
     const size_t cipherLen = U16(ch, p);
-    bool rsaGcm = false, ecdheGcm = false, tls13Aes = false, renegScsv = false;
     for (size_t i = p + 2; i + 1 < p + 2 + cipherLen && i + 1 < ch.size(); i += 2) {
         const size_t cs = U16(ch, i);
-        rsaGcm |= cs == 0x009C;
-        ecdheGcm |= cs == 0xC02F;
-        tls13Aes |= cs == 0x1301;
-        renegScsv |= cs == 0x00FF;
+        h->rsaGcm |= cs == 0x009C;
+        h->ecdheGcm |= cs == 0xC02F;
+        h->ecdheChacha |= cs == 0xCCA8;
+        h->tls13Aes |= cs == 0x1301;
+        h->tls13Chacha |= cs == 0x1303;
+        h->renegScsv |= cs == 0x00FF;
     }
     p += 2 + cipherLen;
     if (p < ch.size())
         p += 1 + (BYTE)ch[p];  // compression methods
-    bool ems = false, reneg = renegScsv, offers13 = false, groupsSent = false, pkcs1 = false, pss = false, sigAlgsSent = false;
-    std::vector<uint16_t> groups;                          // supported_groups, in the client's order
-    std::vector<std::pair<uint16_t, std::string>> shares;  // TLS 1.3 key_share entries
+    h->reneg = h->renegScsv;
     if (p + 2 <= ch.size()) {
         const size_t end = p + 2 + U16(ch, p);
         for (size_t e = p + 2; e + 4 <= end && e + 4 <= ch.size();) {
@@ -513,72 +529,145 @@ bool TlsServer::Handshake(const std::string& first, std::wstring* sni, std::wstr
                 const size_t nameLen = U16(ch, body + 3);
                 if (body + 5 + nameLen <= body + len) {
                     const std::string name = ch.substr(body + 5, nameLen);
-                    sni->assign(name.begin(), name.end());
+                    h->sni.assign(name.begin(), name.end());
                 }
             } else if (type == 10 && len >= 2) {  // supported_groups
-                groupsSent = true;
+                h->groupsSent = true;
                 for (size_t i = body + 2; i + 1 < body + 2 + U16(ch, body) && i + 1 < body + len; i += 2)
-                    groups.push_back((uint16_t)U16(ch, i));
+                    h->groups.push_back((uint16_t)U16(ch, i));
             } else if (type == 13 && len >= 2) {  // signature_algorithms
-                sigAlgsSent = true;
+                h->sigAlgsSent = true;
                 for (size_t i = body + 2; i + 1 < body + 2 + U16(ch, body) && i + 1 < body + len; i += 2) {
-                    pkcs1 |= U16(ch, i) == 0x0401;
-                    pss |= U16(ch, i) == 0x0804;
+                    h->pkcs1 |= U16(ch, i) == 0x0401;
+                    h->pss |= U16(ch, i) == 0x0804;
                 }
             } else if (type == 43 && len >= 1) {  // supported_versions
                 for (size_t i = body + 1; i + 1 < body + 1 + (BYTE)ch[body] && i + 1 < body + len; i += 2)
-                    offers13 |= U16(ch, i) == 0x0304;
+                    h->offers13 |= U16(ch, i) == 0x0304;
             } else if (type == 51 && len >= 2) {  // key_share: list of group(2) len(2) key
                 for (size_t i = body + 2; i + 4 <= body + len;) {
                     const size_t kl = U16(ch, i + 2);
                     if (i + 4 + kl > body + len)
                         break;
-                    shares.push_back({(uint16_t)U16(ch, i), ch.substr(i + 4, kl)});
+                    h->shares.push_back({(uint16_t)U16(ch, i), ch.substr(i + 4, kl)});
                     i += 4 + kl;
                 }
             }
-            ems |= type == 0x0017;
-            reneg |= type == 0xFF01;
+            h->ems |= type == 0x0017;
+            h->reneg |= type == 0xFF01;
             e = body + len;
         }
     }
-    auto have = [](uint16_t g) { return (g == kX25519 && g_x25519) || (g == kP256 && g_p256); };
+    return true;
+}
+
+bool HaveGroup(uint16_t g) { return (g == kX25519 && g_x25519) || (g == kP256 && g_p256); }
+
+// SHA-256("HelloRetryRequest"): the ServerHello.random that makes a ServerHello a HelloRetryRequest
+const BYTE kHrrRandom[32] = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+                             0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+
+}  // namespace
+
+bool TlsServer::Handshake(const std::string& first, std::wstring* sni, std::wstring* problem)
+{
+    raw_ = first;
+    std::string ch;
+    Hello h;
+    if (!g_key || !ReadHandshake(1, &ch) || !ParseHello(ch, &h)) {
+        *problem = L"no complete ClientHello";
+        return false;
+    }
+    memcpy(clientRandom_, ch.data() + 6, 32);
+    *sni = h.sni;
     transcript_ = ch;
 
-    // TLS 1.3 when the client sent a key share we can answer (x25519 preferred)
-    if (offers13 && tls13Aes && pss) {
+    // TLS 1.3: AES-GCM preferred, ChaCha20-Poly1305 when that is all the client offers
+    const uint16_t suite13 = h.tls13Aes ? 0x1301 : (h.tls13Chacha && g_chacha) ? 0x1303 : 0;
+    if (h.offers13 && suite13 && h.pss) {
         for (uint16_t want : {kX25519, kP256})
-            for (const auto& s : shares)
-                if (s.first == want && have(want))
-                    return Handshake13(ch, sessionId, want, s.second, *sni, problem);
-    }
-    // TLS 1.2 with an ephemeral key, then plain RSA key exchange
-    if (ecdheGcm && (pkcs1 || pss || !sigAlgsSent)) {
+            for (const auto& s : h.shares)
+                if (s.first == want && HaveGroup(want))
+                    return Handshake13(h.sessionId, suite13, want, s.second, *sni, problem);
+        // No usable key share, but a group both sides support: HelloRetryRequest for it
         uint16_t group = 0;
-        for (uint16_t g : groups)
-            if (!group && have(g))
+        for (uint16_t g : h.groups)
+            if (!group && HaveGroup(g))
                 group = g;
-        if (!groupsSent && have(kP256))
+        if (group)
+            return Retry13(ch, h.sessionId, suite13, group, *sni, problem);
+    }
+    // TLS 1.2 with an ephemeral key (AES-GCM, else ChaCha20-Poly1305), then plain RSA key exchange
+    const uint16_t suite12 = h.ecdheGcm ? 0xC02F : (h.ecdheChacha && g_chacha) ? 0xCCA8 : 0;
+    if (suite12 && (h.pkcs1 || h.pss || !h.sigAlgsSent)) {
+        uint16_t group = 0;
+        for (uint16_t g : h.groups)
+            if (!group && HaveGroup(g))
+                group = g;
+        if (!h.groupsSent && HaveGroup(kP256))
             group = kP256;  // RFC 4492: no extension means any NIST curve
         if (group)
-            return Handshake12(ch, true, group, ems, reneg, pkcs1 || !sigAlgsSent ? 0x0401 : 0x0804, *sni, problem);
+            return Handshake12(suite12, group, h.ems, h.reneg, h.pkcs1 || !h.sigAlgsSent ? 0x0401 : 0x0804, *sni, problem);
     }
-    if (rsaGcm)
-        return Handshake12(ch, false, 0, ems, reneg, 0, *sni, problem);
+    if (h.rsaGcm)
+        return Handshake12(0x009C, 0, h.ems, h.reneg, 0, *sni, problem);
     *problem = L"the client offers no cipher suite this fake server speaks";
     return false;
 }
 
-bool TlsServer::Handshake12(const std::string& ch, bool ecdhe, uint16_t group, bool ems, bool reneg, uint16_t sigAlg,
-                            const std::wstring& sni, std::wstring* problem)
+// RFC 8446 4.1.4: ask for a key share of `group`, then continue with the second ClientHello.
+bool TlsServer::Retry13(const std::string& ch1, const std::string& sessionId, uint16_t suite, uint16_t group, const std::wstring& sni,
+                        std::wstring* problem)
 {
-    (void)ch;
+    std::string hrr = "\x03\x03";
+    hrr.append((const char*)kHrrRandom, 32);
+    hrr += (char)sessionId.size();
+    hrr += sessionId;
+    Put16(hrr, suite);
+    hrr += '\0';
+    std::string ext = std::string("\x00\x2B\x00\x02\x03\x04", 6);  // supported_versions: TLS 1.3
+    ext += std::string("\x00\x33\x00\x02", 4);                      // key_share: the selected group
+    Put16(ext, group);
+    Put16(hrr, ext.size());
+    hrr += ext;
+    const std::string hrrMsg = Hs(2, hrr);
+    // the transcript restarts with a synthetic message holding the hash of the first ClientHello
+    transcript_ = std::string("\xFE\x00\x00\x20", 4) + Sha256(ch1) + hrrMsg;
+    SendRecord(22, hrrMsg);
+    if (!sessionId.empty()) {
+        SendRecord(20, "\x01");  // compatibility ChangeCipherSpec, once
+        ccsSent_ = true;
+    }
+    v13_ = true;  // from here on the client's compatibility ChangeCipherSpec is skipped
+    std::string ch2;
+    Hello h;
+    if (!ReadHandshake(1, &ch2) || !ParseHello(ch2, &h)) {
+        *problem = L"no second ClientHello after the HelloRetryRequest";
+        return false;
+    }
+    for (const auto& s : h.shares)
+        if (s.first == group) {
+            memcpy(clientRandom_, ch2.data() + 6, 32);
+            transcript_ += ch2;
+            retried_ = true;
+            return Handshake13(h.sessionId, suite, group, s.second, sni, problem);
+        }
+    *problem = L"the second ClientHello has no key share for the requested group";
+    return false;
+}
+
+bool TlsServer::Handshake12(uint16_t suite, uint16_t group, bool ems, bool reneg, uint16_t sigAlg, const std::wstring& sni,
+                            std::wstring* problem)
+{
+    const bool ecdhe = suite != 0x009C;
+    chacha_ = suite == 0xCCA8;
     // ServerHello, Certificate, [ServerKeyExchange], ServerHelloDone
     BCryptGenRandom(nullptr, serverRandom_, sizeof(serverRandom_), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     std::string sh = "\x03\x03";
     sh.append((const char*)serverRandom_, 32);
     sh += '\0';  // no session id: no resumption
-    sh += ecdhe ? std::string("\xC0\x2F\x00", 3) : std::string("\x00\x9C\x00", 3);
+    Put16(sh, suite);
+    sh += '\0';
     std::string ext;
     if (reneg)
         ext += std::string("\xFF\x01\x00\x01\x00", 5);
@@ -655,14 +744,17 @@ bool TlsServer::Handshake12(const std::string& ch, bool ecdhe, uint16_t group, b
     const std::string master = ems ? Prf(premaster, "extended master secret", Sha256(transcript_), 48)
                                    : Prf(premaster, "master secret", cr + sr, 48);
     memcpy(master_, master.data(), 48);
-    const std::string kb = Prf(master, "key expansion", sr + cr, 40);  // keys 16+16, implicit IVs 4+4
-    if (BCryptGenerateSymmetricKey(g_aes, &cKey_, nullptr, 0, (PUCHAR)kb.data(), 16, 0) < 0 ||
-        BCryptGenerateSymmetricKey(g_aes, &sKey_, nullptr, 0, (PUCHAR)kb.data() + 16, 16, 0) < 0) {
+    // key block: client key, server key, client IV, server IV (AES-GCM: 16 / 4; ChaCha20: 32 / 12)
+    const size_t keyLen = chacha_ ? 32 : 16, ivLen = chacha_ ? 12 : 4;
+    const std::string kb = Prf(master, "key expansion", sr + cr, 2 * keyLen + 2 * ivLen);
+    BCRYPT_ALG_HANDLE alg = chacha_ ? g_chacha : g_aes;
+    if (BCryptGenerateSymmetricKey(alg, &cKey_, nullptr, 0, (PUCHAR)kb.data(), (ULONG)keyLen, 0) < 0 ||
+        BCryptGenerateSymmetricKey(alg, &sKey_, nullptr, 0, (PUCHAR)kb.data() + keyLen, (ULONG)keyLen, 0) < 0) {
         *problem = L"keys";
         return false;
     }
-    memcpy(cIv_, kb.data() + 32, 4);
-    memcpy(sIv_, kb.data() + 36, 4);
+    memcpy(cIv_, kb.data() + 2 * keyLen, ivLen);
+    memcpy(sIv_, kb.data() + 2 * keyLen + ivLen, ivLen);
 
     // client ChangeCipherSpec + Finished
     BYTE type = 0;
@@ -682,15 +774,16 @@ bool TlsServer::Handshake12(const std::string& ch, bool ecdhe, uint16_t group, b
     SendRecord(20, "\x01");
     encryptedOut_ = true;
     SendRecord(22, sfin);
-    negotiated_ = ecdhe ? std::wstring(L"TLS 1.2 ECDHE_RSA_WITH_AES_128_GCM_SHA256 ") + GroupName(group)
-                        : L"TLS 1.2 RSA_WITH_AES_128_GCM_SHA256";
+    negotiated_ = !ecdhe   ? std::wstring(L"TLS 1.2 RSA_WITH_AES_128_GCM_SHA256")
+                  : chacha_ ? std::wstring(L"TLS 1.2 ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 ") + GroupName(group)
+                            : std::wstring(L"TLS 1.2 ECDHE_RSA_WITH_AES_128_GCM_SHA256 ") + GroupName(group);
     return true;
 }
 
-bool TlsServer::Handshake13(const std::string& ch, const std::string& sessionId, uint16_t group, const std::string& peerShare,
+bool TlsServer::Handshake13(const std::string& sessionId, uint16_t suite, uint16_t group, const std::string& peerShare,
                             const std::wstring& sni, std::wstring* problem)
 {
-    (void)ch;
+    chacha_ = suite == 0x1303;
     Ecdh eph;
     std::string shared;
     if (!EcdhNew(group, &eph) || !EcdhShared(eph, peerShare, &shared)) {
@@ -703,7 +796,8 @@ bool TlsServer::Handshake13(const std::string& ch, const std::string& sessionId,
     sh.append((const char*)serverRandom_, 32);
     sh += (char)sessionId.size();  // legacy_session_id_echo
     sh += sessionId;
-    sh += std::string("\x13\x01\x00", 3);
+    Put16(sh, suite);
+    sh += '\0';
     std::string ext = std::string("\x00\x2B\x00\x02\x03\x04", 6);  // supported_versions: TLS 1.3
     std::string share;
     Put16(share, group);
@@ -717,7 +811,7 @@ bool TlsServer::Handshake13(const std::string& ch, const std::string& sessionId,
     const std::string shMsg = Hs(2, sh);
     transcript_ += shMsg;
     SendRecord(22, shMsg);
-    if (!sessionId.empty())
+    if (!sessionId.empty() && !ccsSent_)
         SendRecord(20, "\x01");  // middlebox compatibility mode (RFC 8446 appendix D.4)
 
     // key schedule up to the handshake traffic secrets
@@ -781,7 +875,8 @@ bool TlsServer::Handshake13(const std::string& ch, const std::string& sessionId,
         *problem = L"keys";
         return false;
     }
-    negotiated_ = std::wstring(L"TLS 1.3 AES_128_GCM_SHA256 ") + GroupName(group);
+    negotiated_ = std::wstring(chacha_ ? L"TLS 1.3 CHACHA20_POLY1305_SHA256 " : L"TLS 1.3 AES_128_GCM_SHA256 ") + GroupName(group) +
+                  (retried_ ? L" (after HelloRetryRequest)" : L"");
     return true;
 }
 
