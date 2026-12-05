@@ -1,5 +1,6 @@
 // desktop.cpp - see desktop.h.
 #include "desktop.h"
+#include "util.h"
 #include <sddl.h>
 #include <bcrypt.h>
 #include <stdio.h>
@@ -131,8 +132,32 @@ PrivateDesktop::~PrivateDesktop() { Close(); }
 
 // ======================================================================= ConsoleRelay
 
-bool ConsoleRelay::Start(const std::wstring& winboxExe, const std::wstring& title, std::wstring* error)
+// The relay window outlives the analysis (it waits for a key). Started from winbox.exe itself it
+// would keep that file locked - rebuilding or updating WinBox would fail while one is open - so it
+// runs from a throw-away copy in %TEMP%\WinBox\relay; copies of closed windows are removed the next
+// time a relay starts.
+static std::wstring RelayCopy(const std::wstring& winboxExe)
 {
+    wchar_t tmp[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, tmp))
+        return winboxExe;
+    const std::wstring dir = std::wstring(tmp) + L"WinBox\\relay";
+    CreateDirs(dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\winbox-relay-*.exe").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do
+            DeleteFileW((dir + L"\\" + fd.cFileName).c_str());  // fails for windows still open: fine
+        while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    const std::wstring copy = dir + L"\\winbox-relay-" + RandomHex(4) + L".exe";
+    return CopyFileW(winboxExe.c_str(), copy.c_str(), FALSE) ? copy : winboxExe;
+}
+
+bool ConsoleRelay::Start(const std::wstring& winboxExeIn, const std::wstring& title, std::wstring* error)
+{
+    const std::wstring winboxExe = RelayCopy(winboxExeIn);
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     // pseudoconsole side: not inheritable; relay side: inheritable
     if (!CreatePipe(&inRead_, &inWrite_, nullptr, 0) || !CreatePipe(&outRead_, &outWrite_, nullptr, 0) ||
@@ -292,7 +317,15 @@ int RunConsoleRelay(int argc, wchar_t** argv)
     SetConsoleMode(conIn, 0);
     INPUT_RECORD r;
     DWORD got = 0;
-    while (ReadConsoleInputW(conIn, &r, 1, &got) && !(r.EventType == KEY_EVENT && r.Event.KeyEvent.bKeyDown)) {
+    // a key closes the window; so does a quarter of an hour without one
+    const ULONGLONG until = GetTickCount64() + 15 * 60 * 1000;
+    while (GetTickCount64() < until) {
+        if (WaitForSingleObject(conIn, 1000) != WAIT_OBJECT_0)
+            continue;
+        if (!ReadConsoleInputW(conIn, &r, 1, &got))
+            break;
+        if (r.EventType == KEY_EVENT && r.Event.KeyEvent.bKeyDown)
+            break;
     }
     return 0;
 }

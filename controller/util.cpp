@@ -255,7 +255,24 @@ bool ReadWholeFile(const std::wstring& path, std::string* out)
     return ok;
 }
 
+namespace {
+void DeleteTreeLong(const std::wstring& dir);
+}
+
+// Sessions hold paths far beyond MAX_PATH (the program's AppContainer profile, deep fs\ trees):
+// everything below is deleted through \\?\ extended-length paths.
 void DeleteTree(const std::wstring& dir)
+{
+    std::wstring d = dir;
+    if (d.size() >= 3 && d[1] == L':' && d[2] == L'\\')
+        d = L"\\\\?\\" + d;
+    else if (d.rfind(L"\\\\", 0) == 0 && d.rfind(L"\\\\?\\", 0) != 0)
+        d = L"\\\\?\\UNC\\" + d.substr(2);
+    DeleteTreeLong(d);
+}
+
+namespace {
+void DeleteTreeLong(const std::wstring& dir)
 {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
@@ -266,7 +283,7 @@ void DeleteTree(const std::wstring& dir)
                 continue;
             const std::wstring full = dir + L"\\" + name;
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                DeleteTree(full);
+                DeleteTreeLong(full);
             } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 RemoveDirectoryW(full.c_str());  // junction: remove the link, never its target
             } else {
@@ -276,8 +293,10 @@ void DeleteTree(const std::wstring& dir)
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
+    SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
     RemoveDirectoryW(dir.c_str());
 }
+}  // namespace
 
 // ---------------------------------------------------------------- AccessGrants
 

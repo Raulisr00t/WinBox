@@ -339,7 +339,7 @@ int CleanSessions()
     const std::wstring root = Env(L"LOCALAPPDATA") + L"\\WinBox\\sessions";
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
-    int removed = 0;
+    int removed = 0, failed = 0;
     if (h != INVALID_HANDLE_VALUE) {
         do {
             const std::wstring n = fd.cFileName;
@@ -356,12 +356,15 @@ int CleanSessions()
                     DeleteTree(work);
             }
             DeleteTree(dir);
-            ++removed;
+            if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES)
+                ++removed;
+            else
+                fwprintf(stderr, L"winbox: could not remove all of %ls (a file still in use?)\n", dir.c_str()), ++failed;
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
     wprintf(L"winbox: removed %d session(s) from %ls\n", removed, root.c_str());
-    return 0;
+    return failed ? 1 : 0;
 }
 
 }  // namespace
