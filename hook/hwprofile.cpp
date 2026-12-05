@@ -30,12 +30,17 @@ const Swap kSwaps[] = {
     {"VirtualBox", "Latitude 5"}, {"innotek GmbH", "Dell Inc.   "}, {"VMware, Inc.", "Dell Inc.   "},
     {"Virtual Machine", "OptiPlex 7090  "}, {"VMware", "DELL  "}, {"VBOX", "DELL"}, {"QEMU", "DELL"},
     {"BOCHS", "DELL "}, {"SeaBIOS", "DELL   "}, {"Parallels", "Dell Inc."}, {"KVMKVMKVM", "GenuineIn"},
+    // Hyper-V - the micro-VM's own hypervisor: firmware / ACPI ids, SMBIOS, the virtual disk
+    {"Hyper-V", "Dell PC"}, {"VRTUAL", "DELL  "}, {"MSFTVM", "DELLPC"}, {"Msft Virtual Disk", "SAMSUNG MZVL2512 "},
 };
 
 // VM guest artefacts that do not exist on the fake machine (files, keys, processes).
 const wchar_t* const kGuestArtifacts[] = {
     L"vbox",    L"virtualbox", L"vmware", L"vmtools", L"vmmouse", L"vmhgfs", L"vm3dmp", L"vmrawdsk", L"vmusbmouse",
     L"vmci",    L"vmsrvc",     L"vmusrvc", L"qemu",   L"xenservice", L"xenvbd", L"prl_",  L"parallels",
+    // Hyper-V guest integration (the micro-VM): VMBus, synthetic devices, integration services
+    L"vmbus",   L"\\vmic",     L"storvsc", L"netvsc", L"hyperkbd",   L"hypervideo", L"hvservice", L"vmgencounter",
+    L"\\virtual machine\\guest",
 };
 const wchar_t* const kGuestProcesses[] = {
     L"vboxservice.exe", L"vboxtray.exe", L"vmtoolsd.exe", L"vmwaretray.exe", L"vmwareuser.exe", L"vmacthlp.exe",
@@ -192,6 +197,9 @@ void HideGuestTools(PVOID info, ULONG length)
                 name[n] = 0;
                 for (const wchar_t* t : kGuestProcesses)
                     hide |= _wcsicmp(name, t) == 0;
+                // WinBox itself: the controller, the micro-VM's agent, the console relay's copies
+                hide |= _wcsicmp(name, L"winbox.exe") == 0 || _wcsicmp(name, L"winbox_guest.exe") == 0 ||
+                        _wcsnicmp(name, L"winbox-relay-", 13) == 0;
             }
             if (hide) {
                 *(ULONG*)prev = next ? *(ULONG*)prev + next : 0;

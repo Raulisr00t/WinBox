@@ -307,6 +307,17 @@ TimingCode FindTimingCode(const BYTE* d, size_t n)
         last = (long long)i;
         cpuid = false;
     }
+    // mov eax, 40000000h ... cpuid: the hypervisor vendor leaf ("Microsoft Hv", "VMwareVMware" ...)
+    for (size_t i = 0; i + 5 <= n; ++i) {
+        if (d[i] != 0xB8 || d[i + 1] != 0 || d[i + 2] != 0 || d[i + 3] != 0 || d[i + 4] != 0x40)
+            continue;
+        for (size_t k = i + 5; k + 1 < n && k < i + 24; ++k)
+            if (d[k] == 0x0F && d[k + 1] == 0xA2) {
+                if (!t.hvVendor++)
+                    t.firstHv = (long long)i;
+                break;
+            }
+    }
     for (size_t i = 2; i + 4 <= n; ++i) {
         if (d[i + 3] != 0x7F || d[i + 2] != 0xFE)
             continue;
@@ -347,6 +358,8 @@ void Evidence::NoteTimingCode(uint32_t pid, const BYTE* d, size_t n, const std::
         add(L"time measured with RDTSC (a clock the time warp cannot adjust)", "T1497.003", 1, t.firstRdtsc);
     if (t.kuserReads)
         add(L"clock read straight from KUSER_SHARED_DATA (bypasses the clock APIs)", "T1497.003", 1, t.firstKuser);
+    if (t.hvVendor)  // CPUID cannot be intercepted from user mode: report that it was asked
+        add(L"CPUID hypervisor vendor query (leaf 0x40000000: is this a VM, and whose?)", "T1497.001", 2, t.firstHv);
 }
 
 std::vector<CodeFinding> Evidence::TakeFindings()

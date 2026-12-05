@@ -45,7 +45,8 @@ struct TimingCode {
     size_t    rdtscPairs = 0;  // two RDTSC / RDTSCP close together: a time measurement
     size_t    cpuidPairs = 0;  // ... with CPUID between them: the VM-exit cost check
     size_t    kuserReads = 0;  // absolute reads of KUSER_SHARED_DATA's clocks
-    long long firstRdtsc = -1, firstKuser = -1;
+    size_t    hvVendor = 0;    // mov eax, 40000000h ... cpuid: the hypervisor vendor leaf
+    long long firstRdtsc = -1, firstKuser = -1, firstHv = -1;
 };
 TimingCode FindTimingCode(const BYTE* d, size_t n);
 
