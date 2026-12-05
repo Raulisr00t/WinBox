@@ -776,16 +776,14 @@ int wmain(int argc, wchar_t** argv)
     for (const auto& a : o.args)
         cmd += L" " + Quote(a);
     DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-    // A console program on the private desktop would get its console window there: give it a
-    // pseudoconsole instead, shown by a relay window on the user's desktop.
+    // Headless by default: a console program gets a pseudoconsole that no window shows; its output
+    // goes to <session>\console.txt. (GUI programs are on the private desktop - Ctrl+Alt+B.)
     const bool guiProgram = IsGuiProgram(program);
     ConsoleRelay relay;
     bool relayed = false;
-    if (!o.sameConsole && !guiProgram && !si.StartupInfo.lpDesktop) {
-        flags |= CREATE_NEW_CONSOLE;
-    } else if (!o.sameConsole && !guiProgram) {
+    if (!o.sameConsole && !guiProgram) {
         std::wstring rerr;
-        if (relay.Start(ExeDir() + L"\\winbox.exe", L"[WinBox sandbox] " + BaseName(original), &rerr) &&
+        if (relay.StartHeadless(sdir + L"\\console.txt", &rerr) &&
             UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, relay.Handle(),
                                       sizeof(HPCON), nullptr, nullptr)) {
             relayed = true;
@@ -794,7 +792,7 @@ int wmain(int argc, wchar_t** argv)
             si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
             si.StartupInfo.hStdInput = si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = nullptr;
         } else {
-            session.Note(L"warning: console relay unavailable (" + rerr + L") - the console opens on the sandbox desktop");
+            session.Note(L"warning: no pseudoconsole (" + rerr + L") - the program's console opens on the sandbox desktop");
             flags |= CREATE_NEW_CONSOLE;
         }
     } else if (!o.sameConsole) {

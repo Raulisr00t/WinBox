@@ -215,6 +215,62 @@ bool ConsoleRelay::Start(const std::wstring& winboxExeIn, const std::wstring& ti
     return true;
 }
 
+bool ConsoleRelay::StartHeadless(const std::wstring& logPath, std::wstring* error)
+{
+    if (!CreatePipe(&inRead_, &inWrite_, nullptr, 0) || !CreatePipe(&outRead_, &outWrite_, nullptr, 0)) {
+        *error = L"pipes";
+        return false;
+    }
+    if (FAILED(CreatePseudoConsole({120, 30}, inRead_, outWrite_, 0, &pc_))) {
+        *error = L"CreatePseudoConsole";
+        return false;
+    }
+    HANDLE log = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+    HANDLE out = outRead_;
+    outRead_ = nullptr;
+    drain_ = std::thread([out, log] {
+        // VT output -> plain text: CSI (ESC [ ... final), OSC (ESC ] ... BEL / ESC \), other ESC x dropped
+        enum { Text, Esc, Csi, Osc, OscEsc } st = Text;
+        char buf[8192];
+        DWORD n = 0;
+        std::string plain;
+        while (ReadFile(out, buf, sizeof(buf), &n, nullptr) && n) {
+            plain.clear();
+            for (DWORD i = 0; i < n; ++i) {
+                const unsigned char c = (unsigned char)buf[i];
+                switch (st) {
+                case Text:
+                    if (c == 0x1B)
+                        st = Esc;
+                    else if (c != '\a')
+                        plain += (char)c;
+                    break;
+                case Esc:
+                    st = c == '[' ? Csi : c == ']' ? Osc : Text;
+                    break;
+                case Csi:
+                    if (c >= 0x40 && c <= 0x7E)
+                        st = Text;
+                    break;
+                case Osc:
+                    st = c == '\a' ? Text : c == 0x1B ? OscEsc : Osc;
+                    break;
+                case OscEsc:
+                    st = Text;
+                    break;
+                }
+            }
+            DWORD w = 0;
+            if (log != INVALID_HANDLE_VALUE && !plain.empty())
+                WriteFile(log, plain.data(), (DWORD)plain.size(), &w, nullptr);
+        }
+        CloseHandle(out);
+        if (log != INVALID_HANDLE_VALUE)
+            CloseHandle(log);
+    });
+    return true;
+}
+
 void ConsoleRelay::Finish()
 {
     if (pc_) {
@@ -224,6 +280,8 @@ void ConsoleRelay::Finish()
     if (inRead_) CloseHandle(inRead_);
     if (outWrite_) CloseHandle(outWrite_);
     inRead_ = outWrite_ = nullptr;
+    if (drain_.joinable())
+        drain_.join();  // headless: the rest of the output is in the log
 }
 
 ConsoleRelay::~ConsoleRelay()

@@ -78,6 +78,27 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 
 ## What WinBox does
 
+### Isolation tiers (chosen automatically)
+
+| Tier | When | Protects with |
+|---|---|---|
+| **micro-VM + container** | hardware virtualization, Hyper-V or *Virtual Machine Platform*, the micro-VM image, WinBox run as administrator | a disposable WinBox micro-VM with the container inside it |
+| **container** | every other Windows 10 / 11 (Home included, inside other VMs, without admin rights) | AppContainer, job, private desktop, copy-on-write files and registry, the sensor |
+
+Every run says which tier protected it - in the console and in `report.json` / `report.html`
+(`isolation`) - and, when the micro-VM was not possible, exactly why and how to enable it: the
+machine is itself a VM and needs nested virtualization (VMware, VirtualBox, KVM, Parallels, Xen,
+Hyper-V guests are recognised), VT-x / AMD-V is off in the firmware, Virtual Machine Platform is
+not installed, the image is missing, or WinBox is not elevated.
+
+**Invisible by default.** Nothing opens on your desktop: the micro-VM has no display, GUI programs
+run on a private desktop (Ctrl+Alt+B to look), console programs get a pseudoconsole no window shows
+(their output is in `<session>\console.txt`). For the sample, the VM and WinBox are hidden as far
+as user mode allows: VMware / VirtualBox / QEMU / Parallels / **Hyper-V** strings in firmware
+tables, registry and WMI are replaced, guest-integration drivers / services / keys do not exist,
+WinBox's processes are not listed; what cannot be masked (CPUID's hypervisor bit and vendor leaf,
+timing) is detected and reported.
+
 ### Micro-VM (always on where available)
 
 WinBox runs every analysis in **its own micro-VM** when the machine can: a minimal Hyper-V virtual
@@ -124,7 +145,7 @@ analyses run directly on the machine as before.
 | **Access grants** | The container is granted access to exactly what it needs (the sensor, the sample, the session's sandbox folders) - for **its own SID only** - and every grant is revoked at the end. |
 | **File system** | Copy-on-write into `<session>\fs`. Directory listings merge the real and sandboxed views. Opens by device path (`\Device\HarddiskVolumeN\...`) are redirected too. |
 | **Clean sandbox view** | The program sees a fresh-looking machine: the real Windows installation (`Windows`, `Program Files`, `ProgramData`), a `C:\` with only the standard folders, and a user profile and `C:\Users\Public` with the standard, empty folders (`Desktop`, `Documents`, `Downloads`, ...) - **none of your own files or folders are visible, listable or openable** (enforced inside the program for listings, opens and attribute queries, and by the controller), and other users do not exist. The rule is defined once in `common/wb_view.h`. Listings of folders the container may not read are supplied by the controller (names and metadata only, never contents). Everything the program writes appears in its view and lands in the session. |
-| **Sandbox console** | The console window is titled `[WinBox sandbox] <program>`. |
+| **Sandbox console** | Headless: console programs get a pseudoconsole no window shows; their output is saved to `<session>\console.txt`. |
 | **Soft deletes** | A file the program deletes is hidden behind a marker but **its content is kept** - droppers that delete their payload leave it behind as evidence. Overwritten or re-created sandbox files keep their earlier version in `<session>\history`. |
 | **Registry** | Copy-on-write into a random shadow key under `HKCU\Software`, hidden from the program's enumeration. Deleted keys are tombstoned. Handles opened earlier - even by Windows before the sensor loaded - follow the key into the sandbox (reads see later writes, a deleted key's handle fails). |
 | **Process tree** | A job object contains every process, kills the tree on timeout or Ctrl+C, limits the process count, blocks desktop switching, display/system settings, global atoms, shutdown and reading the user's clipboard, and suppresses crash dialogs. |

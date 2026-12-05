@@ -41,6 +41,9 @@ public:
     ~ConsoleRelay();
     // Creates the pseudoconsole and starts the relay window (title shown in it).
     bool Start(const std::wstring& winboxExe, const std::wstring& title, std::wstring* error);
+    // Headless (the default): the pseudoconsole with no window; its output (escape sequences
+    // removed) goes to logPath.
+    bool StartHeadless(const std::wstring& logPath, std::wstring* error);
     HPCON Handle() const { return pc_; }
     void Finish();  // the program ended: close the pseudoconsole (the relay drains and waits for a key)
 
@@ -50,6 +53,7 @@ private:
     HANDLE sizeRead_ = nullptr, sizeWrite_ = nullptr;
     HANDLE relay_ = nullptr;
     std::thread resizer_;
+    std::thread drain_;  // headless: console output -> log file
 };
 
 // winbox.exe --console-relay <in> <out> <size>: the relay window's main (handles are inherited).
