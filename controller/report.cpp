@@ -51,6 +51,8 @@ main{max-width:1180px;margin:0 auto;padding:24px 16px 64px}h1{font-size:22px;mar
 .g-file{stroke:var(--med)}.g-net{stroke:var(--low)}.g-reg{stroke:var(--hi)}.g-run{stroke:var(--hi);stroke-width:2.2}
 .g-edge,.g-tree{fill:none;stroke:var(--line);stroke-width:1.2}.g-exec{fill:none;stroke:var(--hi);stroke-width:1.6;stroke-dasharray:6 3}
 .g-inj{fill:none;stroke:var(--hi);stroke-width:1.6}.g-arrowhead{fill:var(--hi)}
+.g-sev3{stroke:var(--hi);stroke-width:2.4}.g-sev2{stroke:var(--med);stroke-width:2}
+ol.chain{margin:0;padding-left:22px}ol.chain li{margin:6px 0}ol.chain .tag{margin-right:6px}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--muted);font-weight:600}td.mono,code,.mono{font-family:Consolas,"Cascadia Mono",monospace;font-size:12px;word-break:break-all}
 .tag{display:inline-block;padding:1px 6px;border-radius:4px;background:var(--code);font-size:11px;margin:0 4px 2px 0}
@@ -86,6 +88,11 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
 
     WriteStixMisp(samplePath, sampleSha, score, verdict, techniques, ev);
 
+    std::string graphJson, chainJson;
+    std::wstring graphHtml, chainHtml;
+    WriteGraph(&graphJson, &graphHtml);
+    KillChain(sorted, &chainJson, &chainHtml);
+
     // ---------------------------------------------------------------- report.json
     std::string j = "{\n";
     j += "\"tool\":\"WinBox\",\"generated\":" + JsonStr(NowText()) + ",\n";
@@ -93,6 +100,7 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
          std::to_string(exitCode) + ",\"killed\":" + (killed ? "true" : "false") + "},\n";
     j += "\"verdict\":{\"score\":" + std::to_string(score) + ",\"label\":" + JsonStr(verdict) + "},\n";
     j += "\"attack_techniques\":" + JsonArray(techniques) + ",\n";
+    j += "\"kill_chain\":" + chainJson + ",\n";
     j += "\"indicators\":[";
     for (size_t i = 0; i < sorted.size(); ++i) {
         const Indicator& ind = *sorted[i];
@@ -108,9 +116,6 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
              ",\"instrumented\":" + (p.instrumented ? "true" : "false") + "}";
         first = false;
     }
-    std::string graphJson;
-    std::wstring graphHtml;
-    WriteGraph(&graphJson, &graphHtml);
     j += "\n],\n\"graph\":" + graphJson + ",\n\"configs\":[";
     for (size_t i = 0; i < extraction_.configs.size(); ++i) {
         const ExtractedConfig& c = extraction_.configs[i];
@@ -184,6 +189,8 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
     h += L"<div><div class=muted>sample</div><div class=mono>" + HtmlEscape(samplePath) + L"</div><div class=mono>sha256 " +
          HtmlEscape(sampleSha) + L"</div><div class=muted>exit code " + std::to_wstring(exitCode) +
          (killed ? L" (process tree terminated at the end of the session)" : L"") + L"</div></div></div>";
+
+    h += chainHtml;
 
     if (!techniques.empty()) {
         h += L"<h2>MITRE ATT&amp;CK techniques</h2><div>";
@@ -364,6 +371,84 @@ std::wstring BaseOf(const std::wstring& p)
 
 }  // namespace
 
+// ======================================================================= kill chain
+//
+// The indicators grouped into the phases of an attack, in the order they unfold - the first
+// thing a reader of the report sees: what the sample got as far as doing.
+
+namespace {
+
+struct Phase {
+    const wchar_t*            name;
+    const wchar_t*            what;       // one line for the reader
+    std::vector<const wchar_t*> prefixes;  // ATT&CK technique ids (prefix match)
+};
+
+const std::vector<Phase>& Phases()
+{
+    static const std::vector<Phase> k = {
+        {L"Evasion checks", L"looked for a sandbox, a VM, a debugger or the sensor", {L"T1497", L"T1622"}},
+        {L"Defence evasion", L"disabled or bypassed defences (AMSI / ETW / hooks), hid or obfuscated code", {L"T1562", L"T1027", L"T1070", L"T1112", L"T1014"}},
+        {L"Execution", L"ran code: shells, scripts, WMI, dropped programs, in-memory payloads", {L"T1059", L"T1106", L"T1204", L"T1047", L"T1620", L"T1129"}},
+        {L"Privilege / injection", L"moved into other processes", {L"T1055", L"T1134", L"T1548"}},
+        {L"Persistence", L"set itself up to survive a reboot", {L"T1547", L"T1053", L"T1543", L"T1546", L"T1574", L"T1197"}},
+        {L"Credential access", L"went after passwords, cookies, keys or wallets", {L"T1555", L"T1003", L"T1552", L"T1539", L"T1056", L"T1528"}},
+        {L"Discovery", L"looked around the machine and its security products", {L"T1082", L"T1057", L"T1012", L"T1518", L"T1016", L"T1083", L"T1033"}},
+        {L"Collection", L"collected screen, clipboard, keystrokes or files", {L"T1113", L"T1115", L"T1005", L"T1119"}},
+        {L"Command and control", L"talked to its operators or fetched more code", {L"T1071", L"T1105", L"T1573", L"T1090", L"T1102", L"T1219"}},
+        {L"Exfiltration", L"sent data out", {L"T1041", L"T1048", L"T1567"}},
+        {L"Impact", L"damaged data or the system (encryption, deleted backups, payment demands)", {L"T1486", L"T1490", L"T1485", L"T1657", L"T1489"}},
+    };
+    return k;
+}
+
+}  // namespace
+
+void Session::KillChain(const std::vector<const Indicator*>& sorted, std::string* json, std::wstring* html)
+{
+    std::string j = "[";
+    std::wstring h;
+    bool first = true;
+    for (const Phase& ph : Phases()) {
+        const Indicator* top = nullptr;
+        size_t count = 0;
+        std::set<std::wstring> techs;
+        for (const Indicator* ind : sorted) {  // sorted by severity: the first match is the strongest
+            bool hit = false;
+            size_t start = 0;
+            for (size_t i = 0; i <= ind->attack.size(); ++i)
+                if (i == ind->attack.size() || ind->attack[i] == L',') {
+                    const std::wstring t = ind->attack.substr(start, i - start);
+                    for (const wchar_t* p : ph.prefixes)
+                        if (!t.empty() && t.rfind(p, 0) == 0) {
+                            hit = true;
+                            techs.insert(t);
+                        }
+                    start = i + 1;
+                }
+            if (hit) {
+                ++count;
+                if (!top)
+                    top = ind;
+            }
+        }
+        if (!top)
+            continue;
+        std::wstring t;
+        for (const auto& x : techs)
+            t += (t.empty() ? L"" : L", ") + x;
+        j += std::string(first ? "" : ",") + "\n {\"phase\":" + JsonStr(ph.name) + ",\"indicators\":" + std::to_string(count) +
+             ",\"severity\":" + JsonStr(SeverityName(top->severity)) + ",\"techniques\":" + JsonStr(t) + ",\"example\":" +
+             JsonStr(Pretty(top->text).substr(0, 300)) + "}";
+        first = false;
+        h += L"<li><span class='tag sev-" + std::to_wstring(top->severity) + L"'>" + ph.name + L"</span> " + ph.what + L" <span class=muted>(" +
+             std::to_wstring(count) + L" indicator" + (count == 1 ? L"" : L"s") + L": " + HtmlEscape(t) + L")</span><div class='mono muted'>" +
+             HtmlEscape(Pretty(top->text).substr(0, 220)) + L"</div></li>";
+    }
+    *json = j + (first ? "]" : "\n]");
+    *html = h.empty() ? L"" : L"<h2>What it did</h2><div class=card><ol class=chain>" + h + L"</ol></div>";
+}
+
 void Session::WriteGraph(std::string* json, std::wstring* html)
 {
     // processes in tree order (depth-first from the roots)
@@ -456,7 +541,9 @@ void Session::WriteGraph(std::string* json, std::wstring* html)
         uint32_t       ranAs;  // the process this dropped file became
     };
     const int kRow = 24, kBoxW = 300, kChipX = 400, kChipW = 620, kIndent = 22, kMaxChips = 12;
-    std::map<uint32_t, int> boxY;
+    std::map<uint32_t, int> boxY, worst;
+    for (const auto& ind : indicators_)
+        worst[ind.pid] = std::max(worst[ind.pid], ind.severity);
     std::wstring body;
     struct Pending {
         int x, y;
@@ -491,8 +578,9 @@ void Session::WriteGraph(std::string* json, std::wstring* html)
         const int x = 10 + depth * kIndent;
         boxY[pid] = y;
         const std::wstring name = p.image.empty() ? L"?" : BaseOf(Pretty(p.image));
+        const int sev = worst.count(pid) ? worst[pid] : 0;
         body += L"<g><title>" + HtmlEscape(Pretty(p.image) + L"\n" + p.cmdline) + L"</title><rect class='g-box" +
-                (p.instrumented ? L"" : L" g-out") + L"' x='" + std::to_wstring(x) + L"' y='" + std::to_wstring(y) + L"' width='" +
+                (p.instrumented ? L"" : L" g-out") + (sev >= 3 ? L" g-sev3" : sev == 2 ? L" g-sev2" : L"") + L"' x='" + std::to_wstring(x) + L"' y='" + std::to_wstring(y) + L"' width='" +
                 std::to_wstring(kBoxW - depth * kIndent) + L"' height='20' rx='4'/><text x='" + std::to_wstring(x + 6) + L"' y='" +
                 std::to_wstring(y + 14) + L"'>" + std::to_wstring(pid) + L"  " + HtmlEscape(Shorten(name, 34)) + L"</text></g>";
         for (size_t i = 0; i < chips.size(); ++i) {

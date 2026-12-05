@@ -115,6 +115,7 @@ private:
     };
     void GraphNote(uint32_t pid, std::set<std::wstring> Proc::*what, const std::wstring& item);  // mu_ held
     void WriteGraph(std::string* json, std::wstring* html);                                     // report.cpp, mu_ held
+    void KillChain(const std::vector<const Indicator*>& sorted, std::string* json, std::wstring* html);  // report.cpp, mu_ held
 
     void AcceptLoop(HANDLE first);
     void ClientLoop(HANDLE pipe);
