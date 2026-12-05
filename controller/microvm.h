@@ -26,7 +26,8 @@ struct MicroVm {
     std::wstring baseImage;     // the base VHDX
     bool         hcs = false;   // computecore.dll present (Hyper-V / Virtual Machine Platform)
     bool         elevated = false;
-    std::wstring why;           // why it cannot be used (for the console)
+    std::wstring hypervisor;    // the hypervisor this machine itself runs under ("" = bare metal)
+    std::wstring why;           // why it cannot be used, and the fix (console, report)
     bool Available() const { return hcs && elevated && !baseImage.empty(); }
 };
 

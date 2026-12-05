@@ -11,6 +11,7 @@
 #include <initguid.h>
 #include <virtdisk.h>
 #include <stdio.h>
+#include <intrin.h>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -124,12 +125,40 @@ void CollectBin(const std::wstring& dir, const std::wstring& rel, std::vector<st
 
 }  // namespace
 
+// The hypervisor this machine runs under, from CPUID ("" without one). Hyper-V's root partition
+// reports "Microsoft Hv" too; a Hyper-V *guest* is told apart by its firmware model.
+std::wstring HypervisorBelow()
+{
+    int r[4];
+    __cpuid(r, 1);
+    if (!(r[2] & (1 << 31)))
+        return L"";
+    __cpuid(r, 0x40000000);
+    char v[13] = {};
+    memcpy(v, &r[1], 4), memcpy(v + 4, &r[2], 4), memcpy(v + 8, &r[3], 4);
+    const std::string s = v;
+    if (s == "VMwareVMware") return L"VMware";
+    if (s == "VBoxVBoxVBox") return L"VirtualBox";
+    if (s == "KVMKVMKVM") return L"KVM / QEMU";
+    if (s.rfind("prl hyperv", 0) == 0 || s == " lrpepyh  vr") return L"Parallels";
+    if (s == "XenVMMXenVMM") return L"Xen";
+    if (s == "Microsoft Hv") {
+        wchar_t model[128] = L"";
+        DWORD n = sizeof(model);
+        RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SystemInformation", L"SystemProductName", RRF_RT_REG_SZ,
+                     nullptr, model, &n);
+        return wcsstr(model, L"Virtual Machine") ? L"Hyper-V (this machine is a Hyper-V guest)" : L"Hyper-V";
+    }
+    return L"an unknown hypervisor (" + std::wstring(s.begin(), s.end()) + L")";
+}
+
 MicroVm DetectMicroVm()
 {
     MicroVm vm;
     Hcs h;
     vm.hcs = h.Load();
     vm.elevated = Elevated();
+    vm.hypervisor = HypervisorBelow();
     wchar_t local[MAX_PATH] = L"", exe[MAX_PATH] = L"";
     GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -140,10 +169,20 @@ MicroVm DetectMicroVm()
             vm.baseImage = p;
             break;
         }
-    vm.why = !vm.hcs ? L"Hyper-V's compute service is not installed"
-           : vm.baseImage.empty() ? L"no micro-VM image (tools\\microvm-image.ps1 builds one)"
-           : !vm.elevated ? L"creating a VM needs administrator rights"
-                          : L"";
+    // the first obstacle, with what fixes it
+    const bool foreignVm = !vm.hypervisor.empty() && vm.hypervisor != L"Hyper-V";
+    if (foreignVm && !vm.hcs)
+        vm.why = L"this machine is itself a VM (" + vm.hypervisor + L") - enable nested virtualization for it (VMware: \"Virtualize Intel "
+                 L"VT-x/EPT\"; VirtualBox: \"Nested VT-x/AMD-V\"; Hyper-V: Set-VMProcessor -ExposeVirtualizationExtensions $true), "
+                 L"then turn on Virtual Machine Platform";
+    else if (vm.hypervisor.empty() && !IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED))
+        vm.why = L"hardware virtualization is off - enable Intel VT-x / AMD-V (SVM) in the BIOS / UEFI settings";
+    else if (!vm.hcs)
+        vm.why = L"turn on \"Virtual Machine Platform\" (or Hyper-V) in Windows Features and restart";
+    else if (vm.baseImage.empty())
+        vm.why = L"no micro-VM image - build it once: tools\\microvm-image.ps1";
+    else if (!vm.elevated)
+        vm.why = L"creating a VM needs administrator rights - run WinBox as administrator";
     return vm;
 }
 

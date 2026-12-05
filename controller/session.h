@@ -43,6 +43,9 @@ struct SessionOptions {
     std::wstring sensorPath;   // winbox_hook.dll (winbox_hook32.dll next to it for WoW64 programs)
     DWORD        sensorStartRva = 0;  // WbStartRemote in the x64 sensor (remote-thread fallback)
     ConsoleMode  console = ConsoleMode::Default;
+    // which isolation protected this run: "micro-VM + container" or "container" (+ why not more)
+    std::wstring isolation = L"container";
+    std::wstring isolationNote;
 };
 
 // One indicator line of the summary / report.

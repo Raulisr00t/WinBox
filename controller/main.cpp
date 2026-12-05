@@ -447,10 +447,20 @@ int wmain(int argc, wchar_t** argv)
 
     // ---- micro-VM backend: WinBox's own Hyper-V micro-VM, when this machine can (controller/microvm.h).
     // Inside the micro-VM (--no-vm) and for the test suite (WINBOX_NO_VM) the analysis runs here.
+    wchar_t isolationEnv[32] = L"";
+    GetEnvironmentVariableW(L"WINBOX_ISOLATION", isolationEnv, _countof(isolationEnv));
+    if (_wcsicmp(isolationEnv, L"microvm") == 0) {  // set by the micro-VM's agent
+        o.session.isolation = L"micro-VM + container";
+        o.session.isolationNote = L"a disposable WinBox micro-VM (Hyper-V, no network adapter, no shared folders), destroyed after the run";
+    } else if (o.noVm || GetEnvironmentVariableW(L"WINBOX_NO_VM", nullptr, 0)) {
+        o.session.isolationNote = L"micro-VM not used for this run (local analysis requested)";
+    }
     if (!o.noVm && !GetEnvironmentVariableW(L"WINBOX_NO_VM", nullptr, 0)) {
         const MicroVm vm = DetectMicroVm();
-        if (!vm.Available() && !vm.baseImage.empty())
-            wprintf(L"[winbox] micro-VM image found but not used: %ls - analysing here\n", vm.why.c_str());
+        if (!vm.Available()) {
+            o.session.isolationNote = L"container only: " + vm.why;
+            wprintf(L"[winbox] isolation: container only - %ls\n", vm.why.c_str());
+        }
         if (vm.Available()) {
             const std::wstring sample = FullPath(ResolveProgram(o.program));
             if (GetFileAttributesW(sample.c_str()) == INVALID_FILE_ATTRIBUTES) {

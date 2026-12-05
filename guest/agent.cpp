@@ -232,6 +232,7 @@ void Serve(SOCKET s, const std::string& token)
     std::atomic<bool> stop{false};
     std::thread fetchPipe(ServeFetchPipe, &ch, std::wstring(pipe), &stop);
     SetEnvironmentVariableW(L"WINBOX_FETCH_RELAY", pipe);
+    SetEnvironmentVariableW(L"WINBOX_ISOLATION", L"microvm");  // recorded in the guest's report
     const std::wstring session = g_work + L"\\session";
     std::wstring cmd = Quote(in + L"\\bin\\winbox.exe") + L" --no-vm --same-console --plain-console" +
                        ((flags & 1) ? L" -q" : (flags & 2) ? L" -v" : L"") + L" --timeout " + std::to_wstring(timeoutSec) +

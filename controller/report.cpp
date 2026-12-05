@@ -100,6 +100,7 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
     j += "\"sample\":{\"path\":" + JsonStr(samplePath) + ",\"sha256\":" + JsonStr(sampleSha) + ",\"exit_code\":" +
          std::to_string(exitCode) + ",\"killed\":" + (killed ? "true" : "false") + "},\n";
     j += "\"verdict\":{\"score\":" + std::to_string(score) + ",\"label\":" + JsonStr(verdict) + "},\n";
+    j += "\"isolation\":{\"level\":" + JsonStr(opts_.isolation) + ",\"note\":" + JsonStr(opts_.isolationNote) + "},\n";
     j += "\"attack_techniques\":" + JsonArray(techniques) + ",\n";
     j += "\"kill_chain\":" + chainJson + ",\n";
     j += "\"script_layers\":" + layersJson + ",\n";
@@ -190,7 +191,9 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
          L"</div><div class=muted>score " + std::to_wstring(score) + L"/100 &middot; " + std::to_wstring(indicators_.size()) +
          L" indicators &middot; " + std::to_wstring(totalEvents_) + L" events</div></div>";
     h += L"<div><div class=muted>sample</div><div class=mono>" + HtmlEscape(samplePath) + L"</div><div class=mono>sha256 " +
-         HtmlEscape(sampleSha) + L"</div><div class=muted>exit code " + std::to_wstring(exitCode) +
+         HtmlEscape(sampleSha) + L"</div><div class=muted>isolation: <b>" + HtmlEscape(opts_.isolation) + L"</b>" +
+         (opts_.isolationNote.empty() ? L"" : L" - " + HtmlEscape(opts_.isolationNote)) + L"</div><div class=muted>exit code " +
+         std::to_wstring(exitCode) +
          (killed ? L" (process tree terminated at the end of the session)" : L"") + L"</div></div></div>";
 
     h += chainHtml;
