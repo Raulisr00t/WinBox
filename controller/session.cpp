@@ -13,6 +13,8 @@
 #include <softpub.h>
 #include <wintrust.h>
 #include <algorithm>
+#include <math.h>
+#include <tuple>
 #include <thread>
 
 namespace {
@@ -1143,8 +1145,31 @@ void Session::OnEvent(const WbEvent& in)
     if (StartsWith(api, "DNS.")) {
         dns_.insert(Before(detail, L" ["));
         std::wstring name = Before(Before(detail, L" "), L" ->");
-        if (!name.empty() && name != L"(null)")
+        if (!name.empty() && name != L"(null)") {
             domains_.insert(name);
+            if (dnsNames_.size() < 5000)
+                dnsNames_.insert(name);
+        }
+    }
+    if (strcmp(api, "FakeNet.DNS") == 0)  // "<endpoint>  query NAME -> ..."
+        if (size_t q = detail.find(L"query "); q != std::wstring::npos && dnsNames_.size() < 5000)
+            dnsNames_.insert(Before(detail.substr(q + 6), L" "));
+    if (strcmp(api, "FakeNet.TLS") == 0)
+        if (size_t j = detail.find(L"JA3="); j != std::wstring::npos && ja3_.size() < 200) {
+            std::wstring sni;
+            if (size_t p = detail.find(L"SNI="); p != std::wstring::npos)
+                sni = Before(detail.substr(p + 4), L" ");
+            ja3_.insert(detail.substr(j + 4, 32) + (sni.empty() || sni == L"<none>" ? L"" : L"  " + sni));
+        }
+    if ((strcmp(api, "AFD.Connect") == 0 || strcmp(api, "AFD.SendTo") == 0) && e.pid != fakenetPid_.load()) {
+        std::wstring dest = Before(Before(detail, L" ["), L" ->");
+        if (dest.rfind(L"udp ", 0) == 0)
+            dest = dest.substr(4);
+        if (!dest.empty() && dest[0] != L'<' && dest.rfind(L"127.", 0) != 0 && dest.find(L":53") == std::wstring::npos) {
+            auto& times = contacts_[{e.pid, dest}];
+            if (times.size() < 2000)
+                times.push_back(e.time);
+        }
     }
     if (StartsWith(api, "FakeNet.")) {
         simulated_.insert(Widen(api + 8) + L"  " + detail);
@@ -1298,6 +1323,77 @@ bool Session::SignedInstalled(const std::wstring& image)
     return ok;
 }
 
+// Network behaviour that only shows over time:
+//   beaconing       5+ connections from one process to one destination at a regular interval
+//                   (coefficient of variation of the gaps <= 0.25): a C2 poll loop
+//   DNS tunnelling  8+ distinct long (16+ chars), high-entropy (3.2+ bits/char) subdomains of one
+//                   domain: data encoded into names (exfiltration, DNS C2)
+void Session::AnalyzeNetwork()
+{
+    std::vector<std::tuple<std::wstring, std::string, int, uint32_t>> found;  // text, attack, severity, pid
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& [key, times] : contacts_) {
+            if (times.size() < 5)
+                continue;
+            std::sort(times.begin(), times.end());
+            std::vector<double> gaps;
+            for (size_t i = 1; i < times.size(); ++i)
+                gaps.push_back((double)(times[i] - times[i - 1]) / 1e7);
+            double mean = 0, var = 0;
+            for (double g : gaps)
+                mean += g;
+            mean /= (double)gaps.size();
+            for (double g : gaps)
+                var += (g - mean) * (g - mean);
+            const double cv = mean > 0 ? sqrt(var / (double)gaps.size()) / mean : 1;
+            if (mean < 0.1 || cv > 0.25)
+                continue;
+            wchar_t text[400];
+            swprintf_s(text, L"%zu connections to %ls every %.1f s (jitter %.0f%%) - a C2 poll loop%ls", times.size(), key.second.c_str(),
+                       mean, cv * 100, opts_.sleepCapMs ? L"; sleeps were shortened, the real interval may be longer" : L"");
+            found.emplace_back(text, key.second.find(L":443") != std::wstring::npos ? "T1071.001,T1573" : "T1071", 2, key.first);
+        }
+        std::map<std::wstring, std::set<std::wstring>> bySuffix;  // registrable part -> long random-looking subdomains
+        for (const auto& n : dnsNames_) {
+            std::wstring name = n;
+            for (wchar_t& c : name)
+                c = (wchar_t)towlower(c);
+            size_t dots = 0, cut = std::wstring::npos;
+            for (size_t i = name.size(); i-- > 0;)
+                if (name[i] == L'.' && ++dots == 2) {
+                    cut = i;
+                    break;
+                }
+            if (cut == std::wstring::npos)
+                continue;
+            const std::wstring sub = name.substr(0, cut), suffix = name.substr(cut + 1);
+            size_t longest = 0, run = 0;
+            int counts[128] = {};
+            size_t total = 0;
+            for (wchar_t c : sub) {
+                run = c == L'.' ? 0 : run + 1;
+                longest = std::max(longest, run);
+                if (c != L'.' && c < 128)
+                    ++counts[c], ++total;
+            }
+            double entropy = 0;
+            for (int k : counts)
+                if (k)
+                    entropy -= (double)k / (double)total * log2((double)k / (double)total);
+            if (longest >= 16 && entropy >= 3.2)
+                bySuffix[suffix].insert(sub);
+        }
+        for (const auto& [suffix, subs] : bySuffix)
+            if (subs.size() >= 8)
+                found.emplace_back(std::to_wstring(subs.size()) + L" long random-looking names under " + suffix + L" (e.g. " + *subs.begin() +
+                                       L") - data carried in DNS queries (tunnel / exfiltration)",
+                                   "T1071.004,T1048.003", 3, 0u);
+    }
+    for (const auto& [text, attack, severity, pid] : found)
+        ExternalIndicator(severity == 3 ? L"Net.DnsTunnel" : L"Net.Beacon", text, attack.c_str(), severity, pid);
+}
+
 // Configurations and hidden indicators in everything collected (config.cpp): indicators, IOCs,
 // evidence\configs.json.
 void Session::ExtractFromEvidence()
@@ -1359,6 +1455,7 @@ void Session::Finish(const std::wstring& samplePath, const std::wstring& sampleS
         evidence_.CollectDroppedFiles(&files);
     }
     ExtractFromEvidence();
+    AnalyzeNetwork();
 
     int score = 0;
     {

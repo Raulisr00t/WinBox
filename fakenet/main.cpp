@@ -571,6 +571,53 @@ std::wstring TlsSni(const std::string& d)
     return {};
 }
 
+// JA3 of a ClientHello (record included): MD5 of "version,ciphers,extensions,groups,point formats"
+// with GREASE values left out - a fingerprint of the client's TLS library (and often of the family).
+std::wstring Ja3(const std::string& d)
+{
+    auto u8 = [&](size_t at) { return at < d.size() ? (unsigned)(unsigned char)d[at] : 0u; };
+    auto u16 = [&](size_t at) { return (u8(at) << 8) | u8(at + 1); };
+    auto grease = [](unsigned v) { return (v & 0x0F0F) == 0x0A0A && (v >> 8) == (v & 0xFF); };
+    if (d.size() < 5 + 4 + 2 + 32 + 1 || u8(5) != 1)
+        return L"";
+    size_t p = 9;
+    std::string s = std::to_string(u16(p)) + ",";
+    p += 2 + 32;
+    p += 1 + u8(p);
+    const size_t cEnd = p + 2 + u16(p);
+    bool first = true;
+    for (size_t i = p + 2; i + 1 < cEnd && i + 1 < d.size(); i += 2)
+        if (!grease(u16(i)))
+            s += (first ? "" : "-") + std::to_string(u16(i)), first = false;
+    p = cEnd;
+    p += 1 + u8(p);
+    std::string ext, groups, formats;
+    if (p + 2 <= d.size()) {
+        const size_t end = p + 2 + u16(p);
+        for (size_t e = p + 2; e + 4 <= end && e + 4 <= d.size();) {
+            const unsigned type = u16(e), len = u16(e + 2);
+            if (!grease(type))
+                ext += (ext.empty() ? "" : "-") + std::to_string(type);
+            if (type == 10)
+                for (size_t i = e + 6; i + 1 < e + 6 + u16(e + 4) && i + 1 < d.size(); i += 2)
+                    if (!grease(u16(i)))
+                        groups += (groups.empty() ? "" : "-") + std::to_string(u16(i));
+            if (type == 11)
+                for (size_t i = e + 5; i < e + 5 + u8(e + 4) && i < d.size(); ++i)
+                    formats += (formats.empty() ? "" : "-") + std::to_string(u8(i));
+            e += 4 + len;
+        }
+    }
+    s += "," + ext + "," + groups + "," + formats;
+    BYTE md5[16];
+    if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, (PUCHAR)s.data(), (ULONG)s.size(), md5, sizeof(md5)) < 0)
+        return L"";
+    wchar_t hex[33];
+    for (int i = 0; i < 16; ++i)
+        swprintf_s(hex + i * 2, 3, L"%02x", md5[i]);
+    return hex;
+}
+
 // ===================================================================== TCP
 
 void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
@@ -614,13 +661,15 @@ void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
         tls.rawRecv = [&c](char* b, int l) { return c.RawRecv(b, l); };
         tls.rawSend = [&c](const std::string& d) { c.RawSend(d); };
         std::wstring sni = TlsSni(first), problem = L"TLS server unavailable";
+        const std::wstring ja3 = Ja3(first), ja3Text = ja3.empty() ? std::wstring() : L" JA3=" + ja3;
         if (!g_tlsReady || !tls.Handshake(first, &sni, &problem)) {
-            Log(m, "FakeNet.TLS", L"ClientHello SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + L" - not terminated: " + problem);
+            Log(m, "FakeNet.TLS", L"ClientHello SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + ja3Text + L" - not terminated: " + problem);
             closesocket(s);
             return;
         }
         c.tls = &tls;
-        Log(m, "FakeNet.TLS", L"SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + L" - handshake completed (" + tls.Negotiated() + L"), TLS terminated");
+        Log(m, "FakeNet.TLS", L"SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + ja3Text + L" - handshake completed (" + tls.Negotiated() +
+                                  L"), TLS terminated");
         char pbuf[8192];
         const int pn = c.Recv(pbuf, sizeof(pbuf));
         if (pn > 0) {
