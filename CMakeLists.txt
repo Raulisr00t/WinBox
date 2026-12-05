@@ -58,11 +58,13 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     # stops inside the sensor and origin attribution never reaches the program's own frames
     target_compile_options(winbox_hook32 PRIVATE /Oy-)
     target_link_options(winbox_hook32 PRIVATE /INCREMENTAL:NO /SAFESEH)
-    # 32-bit test programs
-    add_executable(behavior_sample32 tests/behavior_sample.cpp)
-    target_link_libraries(behavior_sample32 PRIVATE ws2_32 bcrypt crypt32)
-    add_executable(evasion_tests32 tests/evasion_tests.cpp)
-    target_link_libraries(evasion_tests32 PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
+    # 32-bit test programs (the tests folder is kept out of the public repository: optional)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/behavior_sample.cpp")
+        add_executable(behavior_sample32 tests/behavior_sample.cpp)
+        target_link_libraries(behavior_sample32 PRIVATE ws2_32 bcrypt crypt32)
+        add_executable(evasion_tests32 tests/evasion_tests.cpp)
+        target_link_libraries(evasion_tests32 PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
+    endif()
     return()
 endif()
 
@@ -123,8 +125,7 @@ add_executable(winbox
     controller/yara.cpp
     controller/config.cpp
     controller/fetch.cpp
-    controller/vm.cpp
-    controller/gateway.cpp
+    controller/microvm.cpp
     controller/hosts.cpp
     controller/diff.cpp
     controller/util.cpp
@@ -151,13 +152,18 @@ add_custom_target(winbox_rules ALL
 
 # ---- tests: a benign sample that exercises every detection, an evasion-technique suite and a
 # protocol fuzzer for the controller
-add_executable(behavior_sample tests/behavior_sample.cpp)
-target_link_libraries(behavior_sample PRIVATE ws2_32 bcrypt crypt32)
-add_executable(evasion_tests tests/evasion_tests.cpp)
-target_link_libraries(evasion_tests PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
-add_executable(tls_selftest tests/tls_selftest.cpp fakenet/tls.cpp)
-target_link_libraries(tls_selftest PRIVATE ws2_32)
-add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
-               controller/util.cpp)
-target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
-add_executable(proto_fuzz tests/proto_fuzz.cpp)
+# (optional: the tests folder is kept out of the public repository)
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/behavior_sample.cpp")
+    add_executable(behavior_sample tests/behavior_sample.cpp)
+    target_link_libraries(behavior_sample PRIVATE ws2_32 bcrypt crypt32)
+    add_executable(evasion_tests tests/evasion_tests.cpp)
+    target_link_libraries(evasion_tests PRIVATE ws2_32 ole32 advapi32 user32 gdi32)
+    add_executable(tls_selftest tests/tls_selftest.cpp fakenet/tls.cpp)
+    target_link_libraries(tls_selftest PRIVATE ws2_32)
+    add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
+                   controller/util.cpp)
+    target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
+    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/util.cpp)
+    target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv)
+    add_executable(proto_fuzz tests/proto_fuzz.cpp)
+endif()

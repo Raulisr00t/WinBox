@@ -78,6 +78,22 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
 
 ## What WinBox does
 
+### Micro-VM (always on where available)
+
+When **Windows Sandbox** is installed (Windows 10/11 Pro or Enterprise: *Windows Features ->
+Windows Sandbox*), every analysis runs in a fresh, disposable micro-VM - a lightweight Hyper-V VM
+built from your own Windows, booted in seconds and discarded completely afterwards. WinBox's
+AppContainer sandbox then runs *inside* the VM: two layers between the sample and your machine.
+
+- WinBox and the sample are mapped read-only; a single `out` folder is the only writable mapping.
+- vGPU, clipboard, printers, audio and camera are off; the client is protected (`ProtectedClient`).
+- Defender is excluded and real-time scanning turned off *inside the guest only* (it would
+  otherwise quarantine the sample before it runs; the VM is thrown away afterwards).
+- The guest's console is streamed to yours; the session comes back into the usual session folder
+  with `microvm.json` (backend, duration, errors). Analyses run one at a time.
+- `wsb.exe` (Windows 11 24H2+) is used when present, otherwise `WindowsSandbox.exe`.
+- Without Windows Sandbox, analyses run directly on the machine as before.
+
 ### Isolation (always on)
 
 | Layer | What WinBox does |
@@ -533,8 +549,8 @@ a WMI broker.
    the sensor.
 2. **ETW consumer** (administrator mode) for processes started outside the job.
 3. **MI / CIM emulation**: the WMI broker for `Get-CimInstance` and other MI clients.
-4. **Hyper-V micro-VM backend**: snapshot-restored VM per analysis, EPT-based syscall tracing
-   with no artefacts in the guest.
+4. **Hypervisor-level tracing** in the micro-VM: EPT-based syscall tracing with no artefacts in
+   the guest.
 
 ---
 
