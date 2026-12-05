@@ -192,6 +192,13 @@ private:
     // network behaviour over the whole run (AnalyzeNetwork)
     std::map<std::pair<uint32_t, std::wstring>, std::vector<int64_t>> contacts_;  // (pid, destination) -> times
     std::set<std::wstring>               dnsNames_, ja3_;
+    struct ScriptLayer {
+        int64_t      time;
+        uint32_t     pid;
+        std::wstring detail;  // AMSI event text: app, length, preview, evidence file
+    };
+    std::vector<ScriptLayer>             scriptLayers_;  // in the order the script engines saw them
+    void ScriptTimeline(std::string* json, std::wstring* html);  // report.cpp, mu_ held
     std::map<std::wstring, bool>         signedCache_;  // configs / hidden indicators (config.cpp), end of session
     std::map<std::wstring, size_t>       indicatorIndex_;
     const LivedIn* livedIn_ = nullptr;

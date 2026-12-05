@@ -1201,8 +1201,11 @@ void Session::OnEvent(const WbEvent& in)
         (strstr(api, "VirtualMemory") || strstr(api, "Thread") || strstr(api, "Apc") || strstr(api, "ViewOfSection") ||
          strstr(api, "Context")))
         procs_[e.pid].injected.insert(e.targetPid);
-    if (e.category == WB_CAT_SCRIPT && strcmp(api, "Evidence.Script") != 0)
+    if (e.category == WB_CAT_SCRIPT && strcmp(api, "Evidence.Script") != 0) {
         scripts_.insert(detail.substr(0, 160));
+        if (scriptLayers_.size() < 500)
+            scriptLayers_.push_back({e.time, e.pid, detail});
+    }
 
     if (severity > 0) {
         std::wstring key = Widen(api) + L"  " + detail.substr(0, 180);

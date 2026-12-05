@@ -88,10 +88,11 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
 
     WriteStixMisp(samplePath, sampleSha, score, verdict, techniques, ev);
 
-    std::string graphJson, chainJson;
-    std::wstring graphHtml, chainHtml;
+    std::string graphJson, chainJson, layersJson;
+    std::wstring graphHtml, chainHtml, layersHtml;
     WriteGraph(&graphJson, &graphHtml);
     KillChain(sorted, &chainJson, &chainHtml);
+    ScriptTimeline(&layersJson, &layersHtml);
 
     // ---------------------------------------------------------------- report.json
     std::string j = "{\n";
@@ -101,6 +102,7 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
     j += "\"verdict\":{\"score\":" + std::to_string(score) + ",\"label\":" + JsonStr(verdict) + "},\n";
     j += "\"attack_techniques\":" + JsonArray(techniques) + ",\n";
     j += "\"kill_chain\":" + chainJson + ",\n";
+    j += "\"script_layers\":" + layersJson + ",\n";
     j += "\"indicators\":[";
     for (size_t i = 0; i < sorted.size(); ++i) {
         const Indicator& ind = *sorted[i];
@@ -246,6 +248,7 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
             node(pid);
     h += L"</ul></div>";
     h += L"<h2>Behaviour graph</h2>" + graphHtml;
+    h += layersHtml;
 
     // extracted configuration
     if (!extraction_.configs.empty() || !extraction_.findings.empty()) {
@@ -370,6 +373,81 @@ std::wstring BaseOf(const std::wstring& p)
 }
 
 }  // namespace
+
+// ======================================================================= script layers
+//
+// Obfuscated scripts unpack in layers (an encoded command runs a string through IEX, which runs
+// the next one ...): AMSI sees every layer. They are listed in the order the engines saw them,
+// with what each one does; PowerShell's own module scripts are counted, not listed.
+
+void Session::ScriptTimeline(std::string* json, std::wstring* html)
+{
+    struct Trait {
+        const wchar_t* needle;
+        const wchar_t* says;
+    };
+    static const Trait kTraits[] = {
+        {L"frombase64string", L"decodes Base64"},    {L"-enc", L"encoded command"},          {L"invoke-expression", L"runs a string as code"},
+        {L"iex", L"runs a string as code"},          {L"eval(", L"runs a string as code"},   {L"execute(", L"runs a string as code"},
+        {L"downloadstring", L"downloads"},           {L"downloadfile", L"downloads"},        {L"invoke-webrequest", L"downloads"},
+        {L"net.webclient", L"downloads"},            {L"xmlhttp", L"downloads"},             {L"[reflection.assembly]::load", L"loads an assembly"},
+        {L"virtualalloc", L"allocates memory for code"}, {L"amsiutils", L"AMSI bypass"},     {L"start-process", L"starts a process"},
+        {L"wscript.shell", L"starts a process"},     {L"-bxor", L"XOR decoding"},            {L"[char]", L"builds strings from characters"},
+        {L"gzipstream", L"decompresses"},            {L"deflatestream", L"decompresses"},     {L"add-mppreference", L"weakens Defender"},
+        {L"set-mppreference", L"weakens Defender"},
+    };
+    std::vector<const ScriptLayer*> shown;
+    size_t modules = 0;
+    for (const auto& l : scriptLayers_) {
+        std::wstring low = l.detail;
+        for (wchar_t& c : low)
+            c = (wchar_t)towlower(c);
+        if (low.find(L"\\modules\\") != std::wstring::npos || low.find(L"_modules_") != std::wstring::npos ||
+            low.find(L"set-strictmode -version 1") != std::wstring::npos) {
+            ++modules;  // PowerShell's own module and formatting scripts
+            continue;
+        }
+        shown.push_back(&l);
+    }
+    std::string j = "[";
+    std::wstring rows;
+    const int64_t t0 = shown.empty() ? 0 : shown.front()->time;
+    for (size_t i = 0; i < shown.size(); ++i) {
+        const ScriptLayer& l = *shown[i];
+        std::wstring low = l.detail;
+        for (wchar_t& c : low)
+            c = (wchar_t)towlower(c);
+        std::set<std::wstring> says;
+        for (const Trait& t : kTraits)
+            if (low.find(t.needle) != std::wstring::npos)
+                says.insert(t.says);
+        std::wstring what;
+        for (const auto& s : says)
+            what += (what.empty() ? L"" : L", ") + s;
+        std::wstring app, file;
+        if (size_t a = l.detail.find(L"app=\""); a != std::wstring::npos)
+            app = l.detail.substr(a + 5, l.detail.find(L'"', a + 5) - a - 5);
+        if (size_t f = l.detail.find(L"evidence\\scripts\\"); f != std::wstring::npos)
+            file = l.detail.substr(f, l.detail.find(L']', f) == std::wstring::npos ? std::wstring::npos : l.detail.find(L']', f) - f);
+        const double at = (double)(l.time - t0) / 1e7;
+        wchar_t when[32];
+        swprintf_s(when, L"+%.1f s", at);
+        j += std::string(i ? "," : "") + "\n {\"layer\":" + std::to_string(i + 1) + ",\"seconds\":" + std::to_string(at) +
+             ",\"pid\":" + std::to_string(l.pid) + ",\"engine\":" + JsonStr(app) + ",\"does\":" + JsonStr(what) + ",\"file\":" +
+             JsonStr(file) + ",\"text\":" + JsonStr(l.detail.substr(0, 400)) + "}";
+        if (i < 200)
+            rows += L"<tr><td>" + std::to_wstring(i + 1) + L"</td><td>" + when + L"</td><td>" + std::to_wstring(l.pid) + L"</td><td>" +
+                    HtmlEscape(app.substr(0, 40)) + L"</td><td>" + (what.empty() ? L"<span class=muted>-</span>" : HtmlEscape(what)) +
+                    L"</td><td class=mono>" + HtmlEscape(l.detail.substr(0, 220)) + L"</td></tr>";
+    }
+    *json = j + (shown.empty() ? "]" : "\n]");
+    html->clear();
+    if (!shown.empty() || modules)
+        *html = L"<h2>Script layers <span class=muted>(" + std::to_wstring(shown.size()) + L" in the order the script engines ran them" +
+                (modules ? L"; " + std::to_wstring(modules) + L" PowerShell module scripts not listed" : L"") + L")</span></h2>" +
+                (rows.empty() ? L"" : L"<div class=wrap><table><tr><th>#</th><th>When</th><th>PID</th><th>Engine</th><th>What it does</th>"
+                                      L"<th>Content (AMSI)</th></tr>" + rows + L"</table></div>");
+}
 
 // ======================================================================= kill chain
 //
