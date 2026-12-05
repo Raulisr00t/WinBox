@@ -405,6 +405,9 @@ int wmain(int argc, wchar_t** argv)
             }
             return RunServer(port, out, pass, ExeDir() + L"\\winbox.exe");
         }
+    // --microvm-prepare <base.vhdx>: internal, used by tools\microvm-image.ps1 (controller/microvm.h)
+    if (argc == 3 && wcscmp(argv[1], L"--microvm-prepare") == 0)
+        return PrepareMicroVmImage(FullPath(argv[2]));
     // --batch <folder | list.txt> [--jobs N] [--out dir]: every other option goes to each sample's run
     for (int i = 1; i < argc; ++i)
         if (wcscmp(argv[i], L"--batch") == 0 && i + 1 < argc) {
@@ -442,10 +445,12 @@ int wmain(int argc, wchar_t** argv)
     if (o.clean)
         return CleanSessions();
 
-    // ---- micro-VM backend: Windows Sandbox, when this machine has it (controller/microvm.h).
+    // ---- micro-VM backend: WinBox's own Hyper-V micro-VM, when this machine can (controller/microvm.h).
     // Inside the micro-VM (--no-vm) and for the test suite (WINBOX_NO_VM) the analysis runs here.
     if (!o.noVm && !GetEnvironmentVariableW(L"WINBOX_NO_VM", nullptr, 0)) {
         const MicroVm vm = DetectMicroVm();
+        if (!vm.Available() && !vm.baseImage.empty())
+            wprintf(L"[winbox] micro-VM image found but not used: %ls - analysing here\n", vm.why.c_str());
         if (vm.Available()) {
             const std::wstring sample = FullPath(ResolveProgram(o.program));
             if (GetFileAttributesW(sample.c_str()) == INVALID_FILE_ATTRIBUTES) {

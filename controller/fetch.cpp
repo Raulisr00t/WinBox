@@ -18,9 +18,68 @@ struct Handle {
 
 }  // namespace
 
+// Inside WinBox's micro-VM there is no network: the guest agent relays the download to the host
+// (WINBOX_FETCH_RELAY names its pipe). Request: "METHOD\nURL\nUser-Agent\nAccept" (UTF-8). Reply:
+// i32 status, u32 type length, content type, then the body (or the error text when status is 0).
+static FetchResult FetchViaRelay(const wchar_t* pipe, const std::wstring& url, const std::wstring& method, const std::wstring& userAgent,
+                                 const std::wstring& accept, size_t maxBytes)
+{
+    FetchResult r;
+    HANDLE p = CreateFileW(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (p == INVALID_HANDLE_VALUE) {
+        r.error = L"the micro-VM's download relay is not reachable";
+        return r;
+    }
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(p, &mode, nullptr, nullptr);
+    auto utf8 = [](const std::wstring& w) {
+        std::string s(WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), (int)s.size(), nullptr, nullptr);
+        return s;
+    };
+    const std::string req = utf8(method) + "\n" + utf8(url) + "\n" + utf8(userAgent) + "\n" + utf8(accept);
+    DWORD n = 0;
+    std::string reply;
+    if (WriteFile(p, req.data(), (DWORD)req.size(), &n, nullptr)) {
+        std::vector<char> buf(1 << 20);
+        for (;;) {
+            if (ReadFile(p, buf.data(), (DWORD)buf.size(), &n, nullptr) || GetLastError() == ERROR_MORE_DATA) {
+                reply.append(buf.data(), n);
+                if (reply.size() > maxBytes + 4096)
+                    break;
+                continue;
+            }
+            break;  // the agent closed the pipe: the reply is complete
+        }
+    }
+    CloseHandle(p);
+    if (reply.size() < 8) {
+        r.error = L"no reply from the micro-VM's download relay";
+        return r;
+    }
+    int32_t status = 0;
+    uint32_t ctLen = 0;
+    memcpy(&status, reply.data(), 4);
+    memcpy(&ctLen, reply.data() + 4, 4);
+    if (8 + (size_t)ctLen > reply.size())
+        return r;
+    r.contentType = reply.substr(8, ctLen);
+    const std::string body = reply.substr(8 + ctLen);
+    if (!status) {
+        r.error = std::wstring(body.begin(), body.end());
+        return r;
+    }
+    r.status = status;
+    r.body.assign(body.begin(), body.end());
+    return r;
+}
+
 FetchResult FetchUrl(const std::wstring& url, const std::wstring& method, const std::wstring& userAgent, const std::wstring& accept,
                      size_t maxBytes, DWORD timeoutMs)
 {
+    wchar_t relay[128];
+    if (GetEnvironmentVariableW(L"WINBOX_FETCH_RELAY", relay, _countof(relay)))
+        return FetchViaRelay(relay, url, method, userAgent, accept, maxBytes);
     FetchResult r;
     URL_COMPONENTS uc{sizeof(uc)};
     wchar_t host[256] = L"", path[2048] = L"";

@@ -136,6 +136,13 @@ target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintru
 add_dependencies(winbox winbox_hook)
 
 # ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload
+# ---- the agent inside WinBox's micro-VM (built into the image by tools\microvm-image.ps1)
+add_executable(winbox_guest guest/agent.cpp)
+target_compile_options(winbox_guest PRIVATE /sdl /guard:cf)
+target_link_options(winbox_guest PRIVATE /guard:cf)
+target_link_libraries(winbox_guest PRIVATE ws2_32 ole32)
+add_dependencies(winbox winbox_guest)
+
 add_executable(winbox_fakenet fakenet/main.cpp fakenet/tls.cpp)
 target_compile_options(winbox_fakenet PRIVATE /sdl /guard:cf)
 target_link_options(winbox_fakenet PRIVATE /guard:cf)
@@ -163,7 +170,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/behavior_sample.cpp")
     add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
                    controller/util.cpp)
     target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
-    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/util.cpp)
-    target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv)
+    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/fetch.cpp controller/util.cpp)
+    target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp)
     add_executable(proto_fuzz tests/proto_fuzz.cpp)
 endif()

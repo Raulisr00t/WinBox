@@ -1,107 +1,125 @@
 // microvm.cpp - see microvm.h.
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "microvm.h"
+#include "fetch.h"
 #include "util.h"
+#include "../common/wb_vmchan.h"
+#include <objbase.h>
+#include <hvsocket.h>
+#include <computecore.h>
+#include <initguid.h>
+#include <virtdisk.h>
 #include <stdio.h>
-#include <string>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace {
 
-std::wstring System32(const wchar_t* file)
-{
-    wchar_t sys[MAX_PATH];
-    GetSystemDirectoryW(sys, MAX_PATH);
-    return std::wstring(sys) + L"\\" + file;
-}
+// ---- HCS (computecore.dll) and virtdisk.dll, loaded on demand: winbox.exe must start everywhere
+struct Hcs {
+    decltype(&::HcsCreateOperation)            CreateOperation = nullptr;
+    decltype(&::HcsCloseOperation)             CloseOperation = nullptr;
+    decltype(&::HcsWaitForOperationResult)     Wait = nullptr;
+    decltype(&::HcsCreateComputeSystem)        Create = nullptr;
+    decltype(&::HcsStartComputeSystem)         Start = nullptr;
+    decltype(&::HcsTerminateComputeSystem)     Terminate = nullptr;
+    decltype(&::HcsCloseComputeSystem)         Close = nullptr;
+    decltype(&::HcsGetComputeSystemProperties) Properties = nullptr;
+    decltype(&::HcsGrantVmAccess)              Grant = nullptr;
+    decltype(&::CreateVirtualDisk)             CreateDisk = nullptr;
+    bool Load()
+    {
+        HMODULE c = LoadLibraryExW(L"computecore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        HMODULE v = LoadLibraryExW(L"virtdisk.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!c || !v)
+            return false;
+#define WB_GET(field, mod, name) *(FARPROC*)&field = GetProcAddress(mod, name)
+        WB_GET(CreateOperation, c, "HcsCreateOperation");
+        WB_GET(CloseOperation, c, "HcsCloseOperation");
+        WB_GET(Wait, c, "HcsWaitForOperationResult");
+        WB_GET(Create, c, "HcsCreateComputeSystem");
+        WB_GET(Start, c, "HcsStartComputeSystem");
+        WB_GET(Terminate, c, "HcsTerminateComputeSystem");
+        WB_GET(Close, c, "HcsCloseComputeSystem");
+        WB_GET(Properties, c, "HcsGetComputeSystemProperties");
+        WB_GET(Grant, c, "HcsGrantVmAccess");
+        WB_GET(CreateDisk, v, "CreateVirtualDisk");
+#undef WB_GET
+        return CreateOperation && CloseOperation && Wait && Create && Start && Terminate && Close && Properties && Grant && CreateDisk;
+    }
+    // runs one asynchronous HCS call to completion; the result document in *result
+    template <class F>
+    HRESULT Run(F call, DWORD timeoutMs, std::wstring* result = nullptr)
+    {
+        HCS_OPERATION op = CreateOperation(nullptr, nullptr);
+        if (!op)
+            return E_OUTOFMEMORY;
+        HRESULT hr = call(op);
+        PWSTR doc = nullptr;
+        if (SUCCEEDED(hr))
+            hr = Wait(op, timeoutMs, &doc);
+        if (doc) {
+            if (result)
+                *result = doc;
+            LocalFree(doc);
+        }
+        CloseOperation(op);
+        return hr;
+    }
+};
 
-bool Exists(const std::wstring& p) { return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
-
-std::wstring Xml(const std::wstring& s)
+std::wstring JsonEsc(const std::wstring& s)
 {
     std::wstring o;
     for (wchar_t c : s)
-        o += c == L'&' ? L"&amp;" : c == L'<' ? L"&lt;" : c == L'>' ? L"&gt;" : std::wstring(1, c);
+        o += c == L'\\' ? L"\\\\" : c == L'"' ? L"\\\"" : std::wstring(1, c);
     return o;
 }
 
-// one cmd.exe argument: quoted, % doubled (a batch file expands it), quotes dropped
-std::string CmdArg(const std::wstring& a)
+bool Elevated()
 {
-    std::string s = "\"";
-    for (char c : Utf8(a)) {
-        if (c == '"')
-            continue;
-        if (c == '%')
-            s += '%';
-        s += c;
-    }
-    return s + "\"";
-}
-
-// Runs a program and returns its output (wsb.exe).
-bool Run(const std::wstring& cmdline, std::string* output, DWORD timeoutMs)
-{
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE r, w;
-    if (!CreatePipe(&r, &w, &sa, 0))
-        return false;
-    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{sizeof(si)};
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = si.hStdError = w;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = cmdline;
-    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(w);
-    if (!ok) {
-        CloseHandle(r);
-        return false;
-    }
-    char buf[4096];
+    HANDLE t = nullptr;
+    TOKEN_ELEVATION e{};
     DWORD n = 0;
-    while (ReadFile(r, buf, sizeof(buf), &n, nullptr) && n)
-        output->append(buf, n);
-    const bool done = WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0;
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(r);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return done && code == 0;
+    const bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t) && GetTokenInformation(t, TokenElevation, &e, sizeof(e), &n) &&
+                    e.TokenIsElevated;
+    if (t)
+        CloseHandle(t);
+    return ok;
 }
 
-// the sandbox id in "wsb start" output (a GUID)
-std::wstring FindGuid(const std::string& s)
+std::wstring Hex(HRESULT hr)
 {
-    for (size_t i = 0; i + 36 <= s.size(); ++i) {
-        bool ok = true;
-        for (size_t k = 0; k < 36 && ok; ++k) {
-            const char c = s[i + k];
-            ok = (k == 8 || k == 13 || k == 18 || k == 23) ? c == '-' : isxdigit((unsigned char)c) != 0;
-        }
-        if (ok)
-            return Widen(s.substr(i, 36).c_str());
-    }
-    return L"";
+    wchar_t b[16];
+    swprintf_s(b, L"0x%08lX", (unsigned long)hr);
+    return b;
 }
 
-void CopyTail(const std::wstring& file, uint64_t* offset)
+// every file the guest needs: WinBox's binaries and rules
+void CollectBin(const std::wstring& dir, const std::wstring& rel, std::vector<std::pair<std::wstring, std::wstring>>* out)
 {
-    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
-                           nullptr);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE)
         return;
-    LARGE_INTEGER pos;
-    pos.QuadPart = (LONGLONG)*offset;
-    SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
-    char buf[8192];
-    DWORD n = 0;
-    while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n) {
-        fwrite(buf, 1, n, stdout);
-        *offset += n;
-    }
-    fflush(stdout);
-    CloseHandle(h);
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..")
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (_wcsicmp(n.c_str(), L"rules") == 0)
+                CollectBin(dir + L"\\" + n, rel + n + L"\\", out);
+            continue;
+        }
+        const size_t dot = n.find_last_of(L'.');
+        const std::wstring ext = dot == std::wstring::npos ? L"" : n.substr(dot);
+        if (_wcsicmp(ext.c_str(), L".exe") == 0 || _wcsicmp(ext.c_str(), L".dll") == 0 || _wcsicmp(ext.c_str(), L".rules") == 0 ||
+            _wcsicmp(ext.c_str(), L".yar") == 0)
+            out->push_back({dir + L"\\" + n, rel + n});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
 }
 
 }  // namespace
@@ -109,174 +127,321 @@ void CopyTail(const std::wstring& file, uint64_t* offset)
 MicroVm DetectMicroVm()
 {
     MicroVm vm;
-    wchar_t found[MAX_PATH];
-    if (SearchPathW(nullptr, L"wsb.exe", nullptr, MAX_PATH, found, nullptr))  // Windows 11 24H2+ CLI (also an app alias)
-        vm.wsb = found;
-    else if (Exists(System32(L"wsb.exe")))
-        vm.wsb = System32(L"wsb.exe");
-    if (Exists(System32(L"WindowsSandbox.exe")))
-        vm.client = System32(L"WindowsSandbox.exe");
+    Hcs h;
+    vm.hcs = h.Load();
+    vm.elevated = Elevated();
+    wchar_t local[MAX_PATH] = L"", exe[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring exeDir = exe;
+    exeDir = exeDir.substr(0, exeDir.find_last_of(L'\\'));
+    for (const std::wstring& p : {std::wstring(local) + L"\\WinBox\\microvm\\base.vhdx", exeDir + L"\\microvm\\base.vhdx"})
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            vm.baseImage = p;
+            break;
+        }
+    vm.why = !vm.hcs ? L"Hyper-V's compute service is not installed"
+           : vm.baseImage.empty() ? L"no micro-VM image (tools\\microvm-image.ps1 builds one)"
+           : !vm.elevated ? L"creating a VM needs administrator rights"
+                          : L"";
     return vm;
 }
 
-std::wstring MicroVmConfig(const std::wstring& binDir, const std::wstring& inDir, const std::wstring& outDir, unsigned memoryMb)
+std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors)
 {
-    auto map = [](const std::wstring& host, const wchar_t* guest, bool readOnly) {
-        return L"<MappedFolder><HostFolder>" + Xml(host) + L"</HostFolder><SandboxFolder>" + guest + L"</SandboxFolder><ReadOnly>" +
-               (readOnly ? L"true" : L"false") + L"</ReadOnly></MappedFolder>";
-    };
-    return L"<Configuration>"
-           L"<vGPU>Disable</vGPU>"
-           L"<Networking>Enable</Networking>"  // WinBox's real downloads; the sample has no network in the guest either
-           L"<ClipboardRedirection>Disable</ClipboardRedirection>"
-           L"<PrinterRedirection>Disable</PrinterRedirection>"
-           L"<AudioInput>Disable</AudioInput>"
-           L"<VideoInput>Disable</VideoInput>"
-           L"<ProtectedClient>Enable</ProtectedClient>"
-           L"<MemoryInMB>" + std::to_wstring(memoryMb) + L"</MemoryInMB>"
-           L"<MappedFolders>" +
-           map(binDir, L"C:\\WinBox\\src\\bin", true) + map(inDir, L"C:\\WinBox\\in", true) + map(outDir, L"C:\\WinBox\\out", false) +
-           L"</MappedFolders>"
-           L"<LogonCommand><Command>C:\\WinBox\\in\\run.cmd</Command></LogonCommand>"
-           L"</Configuration>";
+    const std::wstring doc =
+        L"{\"SchemaVersion\":{\"Major\":2,\"Minor\":1},"
+        L"\"Owner\":\"WinBox\","
+        L"\"ShouldTerminateOnLastHandleClosed\":true,"
+        L"\"VirtualMachine\":{"
+        L"\"StopOnReset\":true,"
+        L"\"Chipset\":{\"Uefi\":{\"BootThis\":{\"DeviceType\":\"ScsiDrive\",\"DevicePath\":\"Primary\",\"DiskNumber\":0}}},"
+        L"\"ComputeTopology\":{\"Memory\":{\"SizeInMB\":" + std::to_wstring(memoryMb) + L",\"AllowOvercommit\":true},"
+        L"\"Processor\":{\"Count\":" + std::to_wstring(processors) + L"}},"
+        L"\"Devices\":{"
+        L"\"Scsi\":{\"Primary\":{\"Attachments\":{\"0\":{\"Type\":\"VirtualDisk\",\"Path\":\"" + JsonEsc(diskPath) + L"\"}}}},"
+        // the agent's service: only the host (SYSTEM / administrators) may connect to it
+        L"\"HvSocket\":{\"HvSocketConfig\":{\"DefaultBindSecurityDescriptor\":\"D:P(D;;FA;;;WD)\","
+        L"\"ServiceTable\":{\"" WB_VM_SERVICE_ID_STR L"\":{\"BindSecurityDescriptor\":\"D:P(A;;FA;;;WD)\","
+        L"\"ConnectSecurityDescriptor\":\"D:P(A;;FA;;;SY)(A;;FA;;;BA)\",\"AllowWildcardBinds\":true}}}}"
+        L"}}}";
+    return Utf8(doc);
 }
 
-std::string MicroVmScript(const std::wstring& sampleName, const std::vector<std::wstring>& args, unsigned timeoutSec, bool quiet,
-                          bool verbose)
+int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring& binDir, const std::wstring& sample,
+                    const std::vector<std::wstring>& args, unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose,
+                    std::wstring* error)
 {
-    std::string argLine;
+    WbVmChannel ch((SOCKET)sock);
+    if (!ch.Send(WB_VM_HELLO, token)) {
+        *error = L"the agent did not accept the connection";
+        return -1;
+    }
+    // WinBox and the sample
+    std::vector<std::pair<std::wstring, std::wstring>> files;
+    CollectBin(binDir, L"bin\\", &files);
+    const std::wstring sampleName = sample.substr(sample.find_last_of(L"\\/") + 1);
+    files.push_back({sample, sampleName});
+    for (const auto& [path, rel] : files) {
+        std::string data;
+        if (!ReadWholeFile(path, &data)) {
+            *error = L"cannot read " + path;
+            return -1;
+        }
+        const std::string name = Utf8(rel);
+        std::string msg;
+        msg += (char)(name.size() & 0xFF), msg += (char)(name.size() >> 8);
+        msg += name + data;
+        if (!ch.Send(WB_VM_PUT, msg)) {
+            *error = L"the connection to the agent broke while sending " + rel;
+            return -1;
+        }
+    }
+    std::string run;
+    WbVmPut32(run, timeoutSec);
+    WbVmPut32(run, quiet ? 1u : verbose ? 2u : 0u);
+    run += Utf8(sampleName);
     for (const auto& a : args)
-        argLine += " " + CmdArg(a);
-    std::string s =
-        "@echo off\r\n"
-        "rem WinBox micro-VM: runs in the disposable guest at logon (controller/microvm.h)\r\n"
-        "set OUT=C:\\WinBox\\out\r\n"
-        "echo [winbox-microvm] guest up: preparing> %OUT%\\console.txt\r\n"
-        "mkdir C:\\WinBox\\bin C:\\WinBox\\work 2>nul\r\n"
-        "robocopy C:\\WinBox\\src\\bin C:\\WinBox\\bin /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul\r\n"
-        "rem the guest is thrown away afterwards: Defender must not quarantine the sample before it runs\r\n"
-        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionPath 'C:\\WinBox',$env:TEMP; "
-        "Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true "
-        "-DisableScriptScanning $true\" >nul 2>&1\r\n"
-        "echo [winbox-microvm] analysing>> %OUT%\\console.txt\r\n"
-        "C:\\WinBox\\bin\\winbox.exe --no-vm --same-console --plain-console" +
-        std::string(quiet ? " -q" : verbose ? " -v" : "") + " --timeout " + std::to_string(timeoutSec) +
-        " --session-dir C:\\WinBox\\work\\session " + CmdArg(L"C:\\WinBox\\in\\" + sampleName) + argLine + " >> %OUT%\\console.txt 2>&1\r\n"
-        "set CODE=%ERRORLEVEL%\r\n"
-        "tar -cf %OUT%\\session.tar -C C:\\WinBox\\work\\session . >> %OUT%\\console.txt 2>&1\r\n"
-        "echo %CODE%> %OUT%\\done.txt\r\n";
-    return s;
+        run += '\0' + Utf8(a);
+    ch.Send(WB_VM_RUN, run);
+
+    // console, download requests, the session
+    const std::wstring tar = sessionDir + L"\\guest-session.tar";
+    HANDLE out = CreateFileW(tar.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    int code = -1;
+    bool done = false;
+    uint32_t type = 0;
+    std::string msg;
+    while (!done && ch.Receive(&type, &msg)) {
+        switch (type) {
+        case WB_VM_OUT:
+            fwrite(msg.data(), 1, msg.size(), stdout);
+            fflush(stdout);
+            break;
+        case WB_VM_FETCH: {  // "METHOD\nURL\nUA\nAccept" after the id
+            const uint32_t id = WbVmGet32(msg, 0);
+            std::vector<std::wstring> part;
+            size_t start = 4;
+            for (size_t i = 4; i <= msg.size(); ++i)
+                if (i == msg.size() || msg[i] == '\n') {
+                    part.push_back(WideFromUtf8(msg.substr(start, i - start)));
+                    start = i + 1;
+                }
+            part.resize(4);
+            const FetchResult r = FetchUrl(part[1], part[0], part[2], part[3], 100u << 20, 30000);
+            std::string reply;
+            WbVmPut32(reply, id);
+            WbVmPut32(reply, (uint32_t)r.status);
+            const std::string ct = r.status ? r.contentType : std::string();
+            WbVmPut32(reply, (uint32_t)ct.size());
+            reply += ct;
+            if (r.status)
+                reply.append((const char*)r.body.data(), r.body.size());
+            else
+                reply += Utf8(r.error);
+            ch.Send(WB_VM_FETCHED, reply);
+            break;
+        }
+        case WB_VM_EXIT:
+            code = (int)WbVmGet32(msg, 0);
+            break;
+        case WB_VM_FILE: {
+            DWORD w = 0;
+            WriteFile(out, msg.data(), (DWORD)msg.size(), &w, nullptr);
+            break;
+        }
+        case WB_VM_DONE:
+            done = true;
+            break;
+        case WB_VM_ERROR:
+            *error = L"in the micro-VM: " + WideFromUtf8(msg);
+            CloseHandle(out);
+            DeleteFileW(tar.c_str());
+            return -1;
+        }
+    }
+    CloseHandle(out);
+    if (!done) {
+        *error = L"the connection to the micro-VM ended before the session was complete";
+        DeleteFileW(tar.c_str());
+        return -1;
+    }
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -xf \"" + tar + L"\" -C \"" + sessionDir + L"\"";
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 600000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    DeleteFileW(tar.c_str());
+    if (GetFileAttributesW((sessionDir + L"\\report.json").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        *error = L"the session from the micro-VM has no report";
+        return -1;
+    }
+    return code;
+}
+
+// Image preparation (tools\microvm-image.ps1): the base image boots once, writable, through Windows
+// setup and the first logon, until its agent answers; then it shuts down cleanly. Every later
+// analysis starts from that state on a differencing disk.
+int PrepareMicroVmImage(const std::wstring& image)
+{
+    Hcs hcs;
+    if (!hcs.Load()) {
+        fwprintf(stderr, L"winbox: the Host Compute Service is not available (Hyper-V / Virtual Machine Platform)\n");
+        return 1;
+    }
+    const std::wstring id = L"winbox-prepare-" + RandomHex(4);
+    HCS_SYSTEM system = nullptr;
+    std::wstring result;
+    HRESULT hr = hcs.Grant(id.c_str(), image.c_str());
+    const std::wstring doc = WideFromUtf8(MicroVmDocument(image, 4096, 2));
+    if (SUCCEEDED(hr))
+        hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, &system); }, 60000, &result);
+    if (SUCCEEDED(hr))
+        hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Start(system, op, nullptr); }, 60000, &result);
+    if (FAILED(hr)) {
+        fwprintf(stderr, L"winbox: the image did not boot (%ls) %ls\n", Hex(hr).c_str(), result.c_str());
+        return 1;
+    }
+    wprintf(L"[winbox-microvm] preparing %ls: Windows setup and the first logon (this takes a few minutes)\n", image.c_str());
+    std::wstring props;
+    GUID runtime{};
+    if (SUCCEEDED(hcs.Run([&](HCS_OPERATION op) { return hcs.Properties(system, op, nullptr); }, 30000, &props)))
+        if (const size_t at = props.find(L"\"RuntimeId\":\""); at != std::wstring::npos)
+            CLSIDFromString((L"{" + props.substr(at + 13, 36) + L"}").c_str(), &runtime);
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    bool ready = false;
+    const ULONGLONG started = GetTickCount64();
+    while (!ready && GetTickCount64() - started < 40 * 60 * 1000) {
+        SOCKET s = socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
+        SOCKADDR_HV a{};
+        a.Family = AF_HYPERV;
+        a.VmId = runtime;
+        CLSIDFromString(L"{" WB_VM_SERVICE_ID_STR L"}", &a.ServiceId);
+        if (s != INVALID_SOCKET && connect(s, (sockaddr*)&a, sizeof(a)) == 0) {
+            WbVmChannel ch(s);
+            uint32_t type = 0;
+            std::string msg;
+            ready = ch.Send(WB_VM_HELLO, std::string("__shutdown__")) && ch.Receive(&type, &msg) && type == WB_VM_DONE;
+        }
+        if (s != INVALID_SOCKET)
+            closesocket(s);
+        if (!ready)
+            Sleep(5000);
+    }
+    // give the guest time to shut down on its own; then make sure the VM is gone
+    for (int i = 0; ready && i < 120; ++i) {
+        std::wstring p;
+        if (FAILED(hcs.Run([&](HCS_OPERATION op) { return hcs.Properties(system, op, nullptr); }, 10000, &p)) ||
+            p.find(L"\"State\":\"Stopped\"") != std::wstring::npos)
+            break;
+        Sleep(1000);
+    }
+    hcs.Run([&](HCS_OPERATION op) { return hcs.Terminate(system, op, nullptr); }, 60000);
+    hcs.Close(system);
+    if (!ready) {
+        fwprintf(stderr, L"winbox: the image's agent never answered (check the unattend / auto-logon settings)\n");
+        return 1;
+    }
+    wprintf(L"[winbox-microvm] image ready: %ls\n", image.c_str());
+    return 0;
 }
 
 int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstring& sample, const std::vector<std::wstring>& args,
                  unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose)
 {
-    // one micro-VM at a time
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\WinBox-MicroVM");
-    if (mutex && WaitForSingleObject(mutex, 0) == WAIT_TIMEOUT) {
-        wprintf(L"[winbox-microvm] another analysis is using the micro-VM - waiting\n");
-        WaitForSingleObject(mutex, INFINITE);
-    }
-    struct Release {
-        HANDLE m;
-        ~Release()
-        {
-            if (m) {
-                ReleaseMutex(m);
-                CloseHandle(m);
-            }
-        }
-    } release{mutex};
-
-    const unsigned runTimeout = timeoutSec ? timeoutSec : 300;  // a VM run always ends
-    const std::wstring stage = sessionDir + L"\\microvm", inDir = stage + L"\\in", outDir = stage + L"\\out";
-    const size_t slash = sample.find_last_of(L"\\/");
-    const std::wstring name = slash == std::wstring::npos ? sample : sample.substr(slash + 1);
-    if (!CreateDirs(inDir) || !CreateDirs(outDir) || !CopyFileW(sample.c_str(), (inDir + L"\\" + name).c_str(), FALSE)) {
-        fwprintf(stderr, L"winbox: cannot stage the sample in %ls\n", stage.c_str());
+    Hcs hcs;
+    if (!hcs.Load()) {
+        fwprintf(stderr, L"winbox: the Host Compute Service is not available\n");
         return 1;
     }
-    const std::string script = MicroVmScript(name, args, runTimeout, quiet, verbose);
-    WriteWholeFile(inDir + L"\\run.cmd", script.data(), script.size());
-    const std::wstring config = MicroVmConfig(binDir, inDir, outDir, 4096);
-
-    wprintf(L"[winbox-microvm] starting a disposable Windows Sandbox for %ls\n", name.c_str());
-    fflush(stdout);
-    std::wstring id;
-    PROCESS_INFORMATION client{};
     const ULONGLONG started = GetTickCount64();
-    if (!vm.wsb.empty()) {
-        std::string out;
-        Run(L"\"" + vm.wsb + L"\" start --config \"" + config + L"\"", &out, 120000);
-        id = FindGuid(out);
-        if (id.empty()) {
-            fprintf(stderr, "winbox: Windows Sandbox did not start: %s\n", out.c_str());
-            return 1;
-        }
-    } else {
-        const std::wstring wsbFile = stage + L"\\winbox.wsb";
-        const std::string xml = Utf8(config);
-        WriteWholeFile(wsbFile, xml.data(), xml.size());
-        STARTUPINFOW si{sizeof(si)};
-        std::wstring cmd = L"\"" + vm.client + L"\" \"" + wsbFile + L"\"";
-        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &client)) {
-            fwprintf(stderr, L"winbox: Windows Sandbox did not start (%lu)\n", GetLastError());
-            return 1;
-        }
-    }
+    const std::wstring id = L"winbox-" + RandomHex(8);
+    const std::wstring disk = sessionDir + L"\\" + id + L".vhdx";
+    std::wstring failure;
+    int code = -1;
+    HCS_SYSTEM system = nullptr;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    // follow the guest until it reports done (or the budget runs out)
-    const ULONGLONG budget = (ULONGLONG)(240 + runTimeout + 180) * 1000;  // boot + analysis + packing
-    uint64_t offset = 0;
-    bool done = false;
-    while (!done && GetTickCount64() - started < budget) {
-        Sleep(500);
-        CopyTail(outDir + L"\\console.txt", &offset);
-        done = Exists(outDir + L"\\done.txt");
+    // 1. a differencing disk on the base image: the base is never written
+    {
+        VIRTUAL_STORAGE_TYPE type{VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
+        CREATE_VIRTUAL_DISK_PARAMETERS p{};
+        p.Version = CREATE_VIRTUAL_DISK_VERSION_2;
+        p.Version2.ParentPath = vm.baseImage.c_str();
+        HANDLE h = nullptr;
+        const DWORD e = hcs.CreateDisk(&type, disk.c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr, CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &p, nullptr, &h);
+        if (e != ERROR_SUCCESS)
+            failure = L"cannot create the analysis disk (" + std::to_wstring(e) + L")";
+        if (h)
+            CloseHandle(h);
     }
-    CopyTail(outDir + L"\\console.txt", &offset);
-
-    // the VM is discarded: nothing of it survives
-    if (!id.empty()) {
-        std::string ignored;
-        Run(L"\"" + vm.wsb + L"\" stop --id " + id, &ignored, 120000);
-    } else {
-        std::string ignored;  // the window and its session host
-        Run(L"\"" + System32(L"taskkill.exe") + L"\" /f /im WindowsSandboxRemoteSession.exe /im WindowsSandboxClient.exe /im WindowsSandbox.exe",
-            &ignored, 30000);
-        if (client.hProcess) {
-            CloseHandle(client.hProcess);
-            CloseHandle(client.hThread);
+    // 2. the VM: created, granted its disk, started
+    if (failure.empty()) {
+        HRESULT hr = hcs.Grant(id.c_str(), disk.c_str());
+        const std::string docUtf8 = MicroVmDocument(disk, 2048, 2);
+        const std::wstring doc = WideFromUtf8(docUtf8);
+        std::wstring result;
+        if (SUCCEEDED(hr))
+            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, &system); }, 60000, &result);
+        if (SUCCEEDED(hr))
+            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Start(system, op, nullptr); }, 60000, &result);
+        if (FAILED(hr))
+            failure = L"the micro-VM did not start (" + Hex(hr) + L") " + result;
+    }
+    wprintf(L"[winbox-microvm] %ls %ls\n", id.c_str(), failure.empty() ? L"started - waiting for its agent" : L"");
+    fflush(stdout);
+    // 3. the agent: connect over the Hyper-V socket until it answers (boot)
+    if (failure.empty()) {
+        std::wstring props;
+        GUID runtime{};
+        if (SUCCEEDED(hcs.Run([&](HCS_OPERATION op) { return hcs.Properties(system, op, nullptr); }, 30000, &props))) {
+            const size_t at = props.find(L"\"RuntimeId\":\"");
+            if (at != std::wstring::npos)
+                CLSIDFromString((L"{" + props.substr(at + 13, 36) + L"}").c_str(), &runtime);
+        }
+        SOCKET s = INVALID_SOCKET;
+        while (GetTickCount64() - started < 300000) {
+            s = socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
+            SOCKADDR_HV a{};
+            a.Family = AF_HYPERV;
+            a.VmId = runtime;
+            CLSIDFromString(L"{" WB_VM_SERVICE_ID_STR L"}", &a.ServiceId);
+            if (s != INVALID_SOCKET && connect(s, (sockaddr*)&a, sizeof(a)) == 0)
+                break;
+            if (s != INVALID_SOCKET)
+                closesocket(s);
+            s = INVALID_SOCKET;
+            Sleep(1000);
+        }
+        if (s == INVALID_SOCKET) {
+            failure = L"the micro-VM's agent did not answer within 5 minutes (is the image built by tools\\microvm-image.ps1?)";
+        } else {
+            wprintf(L"[winbox-microvm] agent connected after %llu s\n", (GetTickCount64() - started) / 1000);
+            code = RunAgentSession((uintptr_t)s, "", binDir, sample, args, timeoutSec ? timeoutSec : 300, sessionDir, quiet, verbose, &failure);
+            closesocket(s);
         }
     }
-
-    std::string code = "1", failure;
-    if (!done) {
-        failure = "the micro-VM did not finish within its time budget (did Windows Sandbox start? is the feature enabled?)";
-    } else {
-        std::string d;
-        ReadWholeFile(outDir + L"\\done.txt", &d);
-        code = d.substr(0, d.find_first_of("\r\n "));
-        std::string ignored;
-        if (!Run(L"\"" + System32(L"tar.exe") + L"\" -xf \"" + outDir + L"\\session.tar\" -C \"" + sessionDir + L"\"", &ignored, 300000))
-            failure = "the session could not be unpacked from the micro-VM";
+    // 4. nothing of the VM survives
+    if (system) {
+        hcs.Run([&](HCS_OPERATION op) { return hcs.Terminate(system, op, nullptr); }, 60000);
+        hcs.Close(system);
     }
-    MoveFileExW((outDir + L"\\console.txt").c_str(), (sessionDir + L"\\console.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
-    // the staged copy of the sample is live malware under its real name: not left in the session
-    for (const std::wstring& f : {inDir + L"\\" + name, inDir + L"\\run.cmd", outDir + L"\\session.tar", outDir + L"\\done.txt",
-                                  stage + L"\\winbox.wsb"})
-        DeleteFileW(f.c_str());
-    RemoveDirectoryW(inDir.c_str());
-    RemoveDirectoryW(outDir.c_str());
-    RemoveDirectoryW(stage.c_str());
-    const std::string meta = "{\"backend\":\"windows-sandbox\",\"cli\":" + std::string(id.empty() ? "false" : "true") + ",\"id\":" +
-                             JsonStr(id) + ",\"seconds\":" + std::to_string((GetTickCount64() - started) / 1000) + ",\"guest_exit\":" + std::to_string(atoi(code.c_str())) +
-                             ",\"error\":" + JsonStr(Widen(failure.c_str())) + "}\n";
+    DeleteFileW(disk.c_str());
+    const std::string meta = "{\"backend\":\"winbox-microvm\",\"id\":" + JsonStr(id) + ",\"base_image\":" + JsonStr(vm.baseImage) +
+                             ",\"seconds\":" + std::to_string((GetTickCount64() - started) / 1000) + ",\"guest_exit\":" + std::to_string(code) +
+                             ",\"error\":" + JsonStr(failure) + "}\n";
     WriteWholeFile(sessionDir + L"\\microvm.json", meta.data(), meta.size());
     if (!failure.empty()) {
-        fprintf(stderr, "winbox: %s\n", failure.c_str());
+        fwprintf(stderr, L"winbox: %ls\n", failure.c_str());
         return 1;
     }
-    wprintf(L"[winbox-microvm] done in %llu s - the micro-VM is gone; session %ls\n", (GetTickCount64() - started) / 1000, sessionDir.c_str());
-    return atoi(code.c_str());
+    wprintf(L"[winbox-microvm] done in %llu s - the VM and its disk are gone\n", (GetTickCount64() - started) / 1000);
+    return code;
 }
