@@ -206,10 +206,16 @@ severity: medium
 attack:   T1016
 
 rule:     Data sent by e-mail (SMTP)
-api:      FakeNet.TCP
-contains: mail from: | rcpt to:
+api:      FakeNet.SMTP
+contains: message(s)
 severity: high
 attack:   T1048.003
+
+rule:     Mailbox credentials used to send mail (the operators' account?)
+api:      FakeNet.SMTP
+contains: auth user=
+severity: high
+attack:   T1071.003,T1586.002
 
 rule:     IRC command channel
 api:      FakeNet.TCP

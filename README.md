@@ -116,7 +116,9 @@ AppContainer sandbox then runs *inside* the VM: two layers between the sample an
 - **Every outbound TCP connection and UDP datagram** is rewritten inside
   `NtDeviceIoControlFile` (AFD) to `winbox_fakenet.exe`, which runs in the same container and
   plays the server: HTTP (stand-in executables and scripts for downloads), DNS over UDP,
-  SMTP/FTP/POP3/IMAP/IRC dialogues, TLS ClientHello / SNI capture, raw capture.
+  a real SMTP dialogue (EHLO, STARTTLS, AUTH LOGIN / PLAIN, DATA - stealers get as far as
+  sending their log; the mailbox account they use becomes an IOC with sender, recipients,
+  subject and attachment names), FTP/POP3/IMAP/IRC greetings, TLS with JA3 fingerprints, raw capture.
 - `getpeername` reports the address the program connected to, not loopback.
 - **All traffic is written to `net\traffic.pcap`** as if it had happened on the wire, ready for
   Wireshark, Zeek or Suricata.

@@ -15,11 +15,14 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
 #include <mutex>
 #include <thread>
+#include <memory>
+#include <algorithm>
 #include "../common/wb_protocol.h"
 #include "../common/wb_fakeip.h"
 #include "tls.h"
@@ -618,6 +621,178 @@ std::wstring Ja3(const std::string& d)
     return hex;
 }
 
+// ===================================================================== SMTP
+//
+// Stealers send what they took by mail, logging in to their operators' mailbox: a real SMTP
+// dialogue lets them get that far - EHLO, STARTTLS (terminated here like any TLS), AUTH LOGIN /
+// PLAIN, MAIL / RCPT / DATA - and the account they use (an IOC, often the operators' own) is
+// recorded with the message's sender, recipients, subject and attachment names.
+
+std::string B64Decode(const std::string& s)
+{
+    DWORD n = 0;
+    if (!CryptStringToBinaryA(s.c_str(), (DWORD)s.size(), CRYPT_STRING_BASE64, nullptr, &n, nullptr, nullptr))
+        return {};
+    std::string out(n, '\0');
+    CryptStringToBinaryA(s.c_str(), (DWORD)s.size(), CRYPT_STRING_BASE64, (BYTE*)out.data(), &n, nullptr, nullptr);
+    out.resize(n);
+    return out;
+}
+
+std::string Upper(std::string s)
+{
+    for (char& ch : s)
+        ch = (char)toupper((unsigned char)ch);
+    return s;
+}
+
+// One line (CRLF removed) from the connection; false at the end of the connection.
+bool ReadLine(Conn& c, std::string& pending, std::string* line)
+{
+    for (;;) {
+        const size_t nl = pending.find('\n');
+        if (nl != std::string::npos) {
+            *line = pending.substr(0, nl);
+            if (!line->empty() && line->back() == '\r')
+                line->pop_back();
+            pending.erase(0, nl + 1);
+            return true;
+        }
+        if (pending.size() > 1024 * 1024)
+            return false;
+        char buf[8192];
+        const int n = c.Recv(buf, sizeof(buf));
+        if (n <= 0)
+            return false;
+        pending.append(buf, (size_t)n);
+    }
+}
+
+void ServeSmtp(Conn& c, const Mapping& m, std::string pending, bool greeted)
+{
+    if (!greeted)
+        c.Send("220 mail.example.com ESMTP ready\r\n");
+    std::wstring account, password, from, subject;
+    std::vector<std::wstring> to, attachments;
+    size_t messageBytes = 0, messages = 0;
+    bool starttls = false;
+    std::unique_ptr<TlsServer> tls;
+    std::string line;
+    auto quoted = [](const std::string& s) { return Widen(s.substr(0, 200)); };
+    while (ReadLine(c, pending, &line)) {
+        const std::string up = Upper(line);
+        if (up.rfind("EHLO", 0) == 0) {
+            c.Send(std::string("250-mail.example.com Hello\r\n250-SIZE 52428800\r\n250-8BITMIME\r\n") +
+                   (c.tls ? "" : "250-STARTTLS\r\n") + "250 AUTH LOGIN PLAIN\r\n");
+        } else if (up.rfind("HELO", 0) == 0) {
+            c.Send("250 mail.example.com\r\n");
+        } else if (up == "STARTTLS" && !c.tls && g_tlsReady) {
+            c.Send("220 2.0.0 Ready to start TLS\r\n");
+            tls = std::make_unique<TlsServer>();
+            tls->rawRecv = [&c](char* b, int l) { return c.RawRecv(b, l); };
+            tls->rawSend = [&c](const std::string& d) { c.RawSend(d); };
+            std::wstring sni, problem;
+            if (!tls->Handshake(pending, &sni, &problem)) {
+                Log(m, "FakeNet.SMTP", L"STARTTLS failed: " + problem);
+                return;
+            }
+            pending.clear();
+            c.tls = tls.get();
+            starttls = true;
+        } else if (up.rfind("AUTH LOGIN", 0) == 0) {
+            std::string u = line.size() > 11 ? line.substr(11) : "";
+            if (u.empty()) {
+                c.Send("334 VXNlcm5hbWU6\r\n");  // "Username:"
+                if (!ReadLine(c, pending, &u))
+                    break;
+            }
+            std::string p;
+            c.Send("334 UGFzc3dvcmQ6\r\n");  // "Password:"
+            if (!ReadLine(c, pending, &p))
+                break;
+            account = quoted(B64Decode(u));
+            password = quoted(B64Decode(p));
+            c.Send("235 2.7.0 Authentication successful\r\n");
+        } else if (up.rfind("AUTH PLAIN", 0) == 0) {
+            std::string b = line.size() > 11 ? line.substr(11) : "";
+            if (b.empty()) {
+                c.Send("334 \r\n");
+                if (!ReadLine(c, pending, &b))
+                    break;
+            }
+            const std::string plain = B64Decode(b);  // authzid \0 user \0 password
+            const size_t z1 = plain.find('\0'), z2 = z1 == std::string::npos ? std::string::npos : plain.find('\0', z1 + 1);
+            if (z2 != std::string::npos) {
+                account = quoted(plain.substr(z1 + 1, z2 - z1 - 1));
+                password = quoted(plain.substr(z2 + 1));
+            }
+            c.Send("235 2.7.0 Authentication successful\r\n");
+        } else if (up.rfind("MAIL FROM:", 0) == 0) {
+            from = quoted(line.substr(10));
+            c.Send("250 2.1.0 OK\r\n");
+        } else if (up.rfind("RCPT TO:", 0) == 0) {
+            if (to.size() < 20)
+                to.push_back(quoted(line.substr(8)));
+            c.Send("250 2.1.5 OK\r\n");
+        } else if (up == "DATA") {
+            c.Send("354 End data with <CR><LF>.<CR><LF>\r\n");
+            std::string body;
+            while (ReadLine(c, pending, &line) && line != ".") {
+                body += line + "\n";
+                if (body.size() > 64u << 20)
+                    break;
+            }
+            ++messages;
+            messageBytes += body.size();
+            const std::string low = [&] {
+                std::string s = body;
+                for (char& ch : s)
+                    ch = (char)tolower((unsigned char)ch);
+                return s;
+            }();
+            const size_t sp = low.rfind("subject:", 0) == 0 ? 0 : low.find("\nsubject:");
+            if (sp != std::string::npos && subject.empty()) {
+                const size_t at = low.find(':', sp) + 1;
+                std::string sub = body.substr(at, body.find('\n', at) - at);
+                while (!sub.empty() && (sub.front() == ' ' || sub.front() == '\t'))
+                    sub.erase(0, 1);
+                subject = quoted(sub);
+            }
+            // attachment names: Content-Disposition filename= (most clients), Content-Type name= (.NET)
+            for (const char* key : {"filename=", "; name="})
+                for (size_t p = 0; (p = low.find(key, p)) != std::string::npos && attachments.size() < 20; p += strlen(key)) {
+                    const size_t v = p + strlen(key);
+                    std::string name = body.substr(v, body.find_first_of("\r\n;", v) - v);
+                    if (!name.empty() && name.front() == '"')
+                        name = name.substr(1, name.find('"', 1) == std::string::npos ? std::string::npos : name.find('"', 1) - 1);
+                    const std::wstring w = quoted(name);
+                    if (!w.empty() && std::find(attachments.begin(), attachments.end(), w) == attachments.end())
+                        attachments.push_back(w);
+                }
+            c.Send("250 2.0.0 OK queued\r\n");
+        } else if (up == "QUIT") {
+            c.Send("221 2.0.0 Bye\r\n");
+            break;
+        } else {
+            c.Send("250 OK\r\n");  // RSET, NOOP, anything else
+        }
+    }
+    std::wstring text = starttls ? L"STARTTLS" : (c.tls ? L"TLS" : L"plaintext");
+    if (!account.empty())
+        text += L"  AUTH user=" + account + L" password=" + password;
+    if (!from.empty())
+        text += L"  FROM " + from;
+    for (const auto& t : to)
+        text += L"  TO " + t;
+    if (messages)
+        text += L"  " + std::to_wstring(messages) + L" message(s), " + std::to_wstring(messageBytes) + L" bytes";
+    if (!subject.empty())
+        text += L"  subject=\"" + subject + L"\"";
+    for (const auto& a : attachments)
+        text += L"  attachment=\"" + a + L"\"";
+    Log(m, "FakeNet.SMTP", text, account.empty() && !messages ? WB_F_MODIFIED : WB_F_MODIFIED | WB_F_SUSPICIOUS);
+}
+
 // ===================================================================== TCP
 
 void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
@@ -632,7 +807,10 @@ void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
     const char* banner = nullptr;
     switch (m.port) {
     case 21: banner = "220 FTP server ready\r\n"; break;
-    case 25: case 587: banner = "220 mail.example.com ESMTP\r\n"; break;
+    case 25: case 587: case 2525:  // SMTP has its own dialogue
+        ServeSmtp(c, m, std::string(), false);
+        closesocket(s);
+        return;
     case 110: banner = "+OK POP3 ready\r\n"; break;
     case 143: banner = "* OK IMAP4rev1 ready\r\n"; break;
     case 6667: banner = ":irc.example.com NOTICE * :*** Looking up your hostname\r\n"; break;
@@ -670,6 +848,11 @@ void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
         c.tls = &tls;
         Log(m, "FakeNet.TLS", L"SNI=" + (sni.empty() ? std::wstring(L"<none>") : sni) + ja3Text + L" - handshake completed (" + tls.Negotiated() +
                                   L"), TLS terminated");
+        if (m.port == 465) {  // SMTP over implicit TLS: the server speaks first
+            ServeSmtp(c, m, std::string(), false);
+            closesocket(s);
+            return;
+        }
         char pbuf[8192];
         const int pn = c.Recv(pbuf, sizeof(pbuf));
         if (pn > 0) {
@@ -686,14 +869,10 @@ void ServeTcp(SOCKET s, int kind, int index, uint16_t clientPort)
         return;
     }
 
-    // Line protocols (SMTP & co.): acknowledge every line so clients keep talking; log all of it.
+    // Line protocols (FTP, POP3, IMAP, IRC): acknowledge every line so clients keep talking; log all of it.
     std::string all = first;
-    const bool smtp = m.port == 25 || m.port == 587;
     for (int rounds = 0; rounds < 64 && all.size() < 64 * 1024; ++rounds) {
-        if (smtp) {
-            const bool data = all.find("DATA\r\n") != std::string::npos && all.find("\r\n.\r\n") == std::string::npos;
-            c.Send(data && first.find("DATA\r\n") != std::string::npos ? "354 go ahead\r\n" : "250 OK\r\n");
-        } else if (banner) {
+        if (banner) {
             c.Send(m.port == 110 ? "+OK\r\n" : m.port == 21 ? "230 OK\r\n" : "OK\r\n");
         }
         n = c.Recv(buf, sizeof(buf));

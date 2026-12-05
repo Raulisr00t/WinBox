@@ -191,7 +191,7 @@ private:
     Extraction                           extraction_;
     // network behaviour over the whole run (AnalyzeNetwork)
     std::map<std::pair<uint32_t, std::wstring>, std::vector<int64_t>> contacts_;  // (pid, destination) -> times
-    std::set<std::wstring>               dnsNames_, ja3_;
+    std::set<std::wstring>               dnsNames_, ja3_, accounts_;  // accounts: mailbox / FTP logins the program used
     struct ScriptLayer {
         int64_t      time;
         uint32_t     pid;

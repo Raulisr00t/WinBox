@@ -1154,6 +1154,11 @@ void Session::OnEvent(const WbEvent& in)
     if (strcmp(api, "FakeNet.DNS") == 0)  // "<endpoint>  query NAME -> ..."
         if (size_t q = detail.find(L"query "); q != std::wstring::npos && dnsNames_.size() < 5000)
             dnsNames_.insert(Before(detail.substr(q + 6), L" "));
+    if (strcmp(api, "FakeNet.SMTP") == 0)
+        if (size_t u = detail.find(L"AUTH user="); u != std::wstring::npos && accounts_.size() < 100) {
+            std::wstring host = Before(Before(detail, L"  "), L" (");
+            accounts_.insert(L"smtp " + Before(detail.substr(u + 10), L" password=") + L" @ " + host);
+        }
     if (strcmp(api, "FakeNet.TLS") == 0)
         if (size_t j = detail.find(L"JA3="); j != std::wstring::npos && ja3_.size() < 200) {
             std::wstring sni;

@@ -133,7 +133,7 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
              JsonStr(f.source) + ",\"detail\":" + JsonStr(f.detail) + "}";
     }
     j += "],\n\"iocs\":{\"domains\":" + JsonArray(domains_) + ",\"urls\":" + JsonArray(urls_) + ",\"endpoints\":" +
-         JsonArray(ips_) + ",\"mutexes\":" + JsonArray(mutexes_) + ",\"ja3\":" + JsonArray(ja3_) + "},\n";
+         JsonArray(ips_) + ",\"mutexes\":" + JsonArray(mutexes_) + ",\"ja3\":" + JsonArray(ja3_) + ",\"accounts\":" + JsonArray(accounts_) + "},\n";
     j += "\"files\":{\"written\":" + JsonArray(filesWritten_) + ",\"deleted\":" + JsonArray(filesDeleted_) +
          ",\"renamed\":" + JsonArray(filesRenamed_) + "},\n";
     j += "\"registry\":{\"set\":" + JsonArray(regSet_) + ",\"deleted\":" + JsonArray(regDeleted_) + "},\n";
@@ -166,6 +166,7 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
     iocSection(L"endpoints", ips_);
     iocSection(L"mutexes", mutexes_);
     iocSection(L"TLS client fingerprints (JA3, server name)", ja3_);
+    iocSection(L"accounts the program logged in with (mail / FTP)", accounts_);
     std::set<std::wstring> hashes;
     for (const auto& it : ev)
         if (it.pe)
