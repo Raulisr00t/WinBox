@@ -117,8 +117,12 @@ the sample and your machine.
 - **Minimal VM**: UEFI, 2 vCPUs, 2 GB, one disk - **no network adapter, no shared folders, no
   display**. Everything crosses one Hyper-V socket that only administrators on the host may
   connect to. `ShouldTerminateOnLastHandleClosed`: if WinBox dies, the VM dies with it.
-- **Disposable**: each analysis boots from a new differencing disk; the base image is never
-  written. The VM and its disk are deleted when the analysis ends.
+- **Disposable**: each analysis gets a new differencing disk; the base image is never written.
+  The VM and its disk are deleted when the analysis ends.
+- **Warm start**: image preparation saves the running, logged-on VM once (`base.vmrs`). Every
+  analysis **resumes** that state on its new disk - no Windows boot, the agent answers in seconds;
+  the host sets the guest's clock. If resuming fails, WinBox boots the image instead
+  (`microvm.json`: `start` warm / cold, `agent_ms`, `warm_error`).
 - **Real downloads** still work: the guest's WinBox asks the agent, the host fetches - the guest
   itself has no network.
 - **Session**: the guest's console is streamed to yours; the session comes back into the usual
@@ -134,8 +138,31 @@ powershell -ExecutionPolicy Bypass -File tools\microvm-image.ps1 -Source D:\iso\
 
 It creates `%LOCALAPPDATA%\WinBox\microvm\base.vhdx` (GPT, Windows applied with DISM, bootable,
 the agent started at logon of an auto-logon local account, Defender never submitting samples),
-boots it once through WinBox for Windows setup, and makes it read-only. Without all three,
-analyses run directly on the machine as before.
+boots it once through WinBox for Windows setup, boots it again to save the warm state
+(`base.vmrs`), and makes both read-only. Without all three, analyses run directly on the machine
+as before.
+
+Native Hyper-V only: no VMware, VirtualBox or other product is involved, and none is needed. (A
+WinBox-written hypervisor through the Windows Hypervisor Platform API would have to emulate a
+whole PC - firmware, storage, interrupt controllers, timers - before Windows could boot in it;
+the Host Compute Service already gives WinBox exactly that, from the same hypervisor.)
+
+### Analysis database (always on)
+
+Every analysis is recorded in `%LOCALAPPDATA%\WinBox\winbox.db` (Windows' own SQLite,
+`winsqlite3.dll` - nothing to install): the sample's **MD5, SHA-1 and SHA-256**, size and name,
+every analysis (time, verdict, score, isolation tier, session), and every **indicator** from
+`iocs.txt` (domains, URLs, endpoints, mutexes, JA3, mailbox accounts, SHA-256 of dropped / in-memory
+PE files) linked to the samples that showed it. Micro-VM runs are recorded by the host.
+
+- **Known samples answer at once**: `winbox sample.exe` for a sample this build of WinBox (same
+  programs, same rules) has analysed before prints the stored verdict and report in milliseconds.
+  Analyse again with an explicit `--timeout`, after `winbox --clean`, or with changed rules.
+- **Shared indicators**: after every analysis WinBox lists indicators other samples showed too
+  (same C2 domain, same mutex, same dropped payload).
+- **Lookup**: `winbox <md5 | sha1 | sha256>` shows the sample, its analyses and indicators;
+  `winbox <indicator>` (a domain, URL, mutex ...) every sample that showed it. The API serves the
+  same as JSON: `GET /lookup?q=...`.
 
 ### Isolation (always on)
 
@@ -311,6 +338,7 @@ winbox --batch <folder|list.txt>   analyse many samples in parallel (cached by S
 winbox --serve [port]              local HTTP/JSON API on 127.0.0.1 (default 8770, bearer token)
 winbox --diff <session> <session>  what changed between two analyses (diff.html)
 winbox --clean                     remove all stored sessions
+winbox <md5|sha1|sha256|indicator> look it up in the analysis database
 
 --timeout <sec>                    stop after <sec> seconds (default: when the program ends, or Ctrl+C;
                                    batch and API runs: 120 s)
@@ -552,6 +580,8 @@ controller/   winbox.exe
   evidence.cpp   memory dumps, exit scans (file comparison), AMSI content, dropped files
   rules.cpp      detection rules engine
   report.cpp     report.html, report.json, iocs.txt
+  db.cpp         analysis database (winsqlite3): samples, analyses, indicators, lookups
+  microvm.cpp    WinBox's micro-VM: HCS document, warm state, differencing disks, the agent session
   util.cpp       JSON/HTML, SHA-256, random names, per-container access grants
 hook/         winbox_hook.dll, the sensor
   dllmain.cpp    bootstrap (boot block from the import table)

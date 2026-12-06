@@ -126,13 +126,14 @@ add_executable(winbox
     controller/config.cpp
     controller/fetch.cpp
     controller/microvm.cpp
+    controller/db.cpp
     controller/hosts.cpp
     controller/diff.cpp
     controller/util.cpp
 )
 target_compile_options(winbox PRIVATE /sdl /guard:cf)
 target_link_options(winbox PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT)
-target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintrust winhttp crypt32)
+target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintrust winhttp crypt32 winsqlite3)
 add_dependencies(winbox winbox_hook)
 
 # ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload

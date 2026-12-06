@@ -29,6 +29,8 @@ struct Hcs {
     decltype(&::HcsCloseComputeSystem)         Close = nullptr;
     decltype(&::HcsGetComputeSystemProperties) Properties = nullptr;
     decltype(&::HcsGrantVmAccess)              Grant = nullptr;
+    decltype(&::HcsPauseComputeSystem)         Pause = nullptr;  // warm state (image preparation)
+    decltype(&::HcsSaveComputeSystem)          Save = nullptr;
     decltype(&::CreateVirtualDisk)             CreateDisk = nullptr;
     bool Load()
     {
@@ -46,6 +48,8 @@ struct Hcs {
         WB_GET(Close, c, "HcsCloseComputeSystem");
         WB_GET(Properties, c, "HcsGetComputeSystemProperties");
         WB_GET(Grant, c, "HcsGrantVmAccess");
+        WB_GET(Pause, c, "HcsPauseComputeSystem");
+        WB_GET(Save, c, "HcsSaveComputeSystem");
         WB_GET(CreateDisk, v, "CreateVirtualDisk");
 #undef WB_GET
         return CreateOperation && CloseOperation && Wait && Create && Start && Terminate && Close && Properties && Grant && CreateDisk;
@@ -169,6 +173,11 @@ MicroVm DetectMicroVm()
             vm.baseImage = p;
             break;
         }
+    if (!vm.baseImage.empty()) {
+        const std::wstring state = vm.baseImage.substr(0, vm.baseImage.find_last_of(L'.')) + L".vmrs";
+        if (GetFileAttributesW(state.c_str()) != INVALID_FILE_ATTRIBUTES)
+            vm.savedState = state;
+    }
     // the first obstacle, with what fixes it
     const bool foreignVm = !vm.hypervisor.empty() && vm.hypervisor != L"Hyper-V";
     if (foreignVm && !vm.hcs)
@@ -186,14 +195,16 @@ MicroVm DetectMicroVm()
     return vm;
 }
 
-std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors)
+std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors, const std::wstring& restoreState)
 {
     const std::wstring doc =
         L"{\"SchemaVersion\":{\"Major\":2,\"Minor\":1},"
         L"\"Owner\":\"WinBox\","
         L"\"ShouldTerminateOnLastHandleClosed\":true,"
         L"\"VirtualMachine\":{"
-        L"\"StopOnReset\":true,"
+        L"\"StopOnReset\":true," +
+        // resume the image's saved running state instead of booting (same devices, a new disk on top)
+        (restoreState.empty() ? std::wstring() : L"\"RestoreState\":{\"SaveStateFilePath\":\"" + JsonEsc(restoreState) + L"\"},") +
         L"\"Chipset\":{\"Uefi\":{\"BootThis\":{\"DeviceType\":\"ScsiDrive\",\"DevicePath\":\"Primary\",\"DiskNumber\":0}}},"
         L"\"ComputeTopology\":{\"Memory\":{\"SizeInMB\":" + std::to_wstring(memoryMb) + L",\"AllowOvercommit\":true},"
         L"\"Processor\":{\"Count\":" + std::to_wstring(processors) + L"}},"
@@ -215,6 +226,13 @@ int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring
     if (!ch.Send(WB_VM_HELLO, token)) {
         *error = L"the agent did not accept the connection";
         return -1;
+    }
+    {  // a VM resumed from the saved state wakes up at the snapshot's time
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        std::string clock;
+        WbVmPut64(clock, ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime);
+        ch.Send(WB_VM_CLOCK, clock);
     }
     // WinBox and the sample
     std::vector<std::pair<std::wstring, std::wstring>> files;
@@ -323,9 +341,72 @@ int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring
     return code;
 }
 
-// Image preparation (tools\microvm-image.ps1): the base image boots once, writable, through Windows
-// setup and the first logon, until its agent answers; then it shuts down cleanly. Every later
-// analysis starts from that state on a differencing disk.
+namespace {
+
+const unsigned kVmMemoryMb = 2048, kVmProcessors = 2;  // the warm state is saved with these: keep them equal
+
+GUID RuntimeIdOf(Hcs& hcs, HCS_SYSTEM system)
+{
+    std::wstring props;
+    GUID runtime{};
+    if (SUCCEEDED(hcs.Run([&](HCS_OPERATION op) { return hcs.Properties(system, op, nullptr); }, 30000, &props)))
+        if (const size_t at = props.find(L"\"RuntimeId\":\""); at != std::wstring::npos)
+            CLSIDFromString((L"{" + props.substr(at + 13, 36) + L"}").c_str(), &runtime);
+    return runtime;
+}
+
+// One connection to the agent's Hyper-V socket (INVALID_SOCKET if nothing listens yet).
+SOCKET ConnectAgent(const GUID& runtime)
+{
+    SOCKET s = socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
+    SOCKADDR_HV a{};
+    a.Family = AF_HYPERV;
+    a.VmId = runtime;
+    CLSIDFromString(L"{" WB_VM_SERVICE_ID_STR L"}", &a.ServiceId);
+    if (s != INVALID_SOCKET && connect(s, (sockaddr*)&a, sizeof(a)) == 0)
+        return s;
+    if (s != INVALID_SOCKET)
+        closesocket(s);
+    return INVALID_SOCKET;
+}
+
+// HELLO <word>, expecting DONE: "__ping__" (agent up, keeps listening) / "__shutdown__" (powers off)
+bool AgentSays(const GUID& runtime, const char* word)
+{
+    SOCKET s = ConnectAgent(runtime);
+    if (s == INVALID_SOCKET)
+        return false;
+    WbVmChannel ch(s);
+    uint32_t type = 0;
+    std::string msg;
+    const bool ok = ch.Send(WB_VM_HELLO, std::string(word)) && ch.Receive(&type, &msg) && type == WB_VM_DONE;
+    closesocket(s);
+    return ok;
+}
+
+bool WaitAgent(const GUID& runtime, const char* word, ULONGLONG timeoutMs)
+{
+    for (const ULONGLONG t0 = GetTickCount64(); GetTickCount64() - t0 < timeoutMs; Sleep(3000))
+        if (AgentSays(runtime, word))
+            return true;
+    return false;
+}
+
+void Discard(Hcs& hcs, HCS_SYSTEM& system)
+{
+    if (!system)
+        return;
+    hcs.Run([&](HCS_OPERATION op) { return hcs.Terminate(system, op, nullptr); }, 60000);
+    hcs.Close(system);
+    system = nullptr;
+}
+
+}  // namespace
+
+// Image preparation (tools\microvm-image.ps1), two boots of the still-writable base image:
+//   1. Windows setup and the first logon, until the agent answers; then a clean shutdown
+//   2. warm-up: boot, let the logon settle, then pause the running VM and save it next to the
+//      image (base.vmrs). Analyses resume that state on a differencing disk - seconds, no boot.
 int PrepareMicroVmImage(const std::wstring& image)
 {
     Hcs hcs;
@@ -333,61 +414,71 @@ int PrepareMicroVmImage(const std::wstring& image)
         fwprintf(stderr, L"winbox: the Host Compute Service is not available (Hyper-V / Virtual Machine Platform)\n");
         return 1;
     }
-    const std::wstring id = L"winbox-prepare-" + RandomHex(4);
-    HCS_SYSTEM system = nullptr;
-    std::wstring result;
-    HRESULT hr = hcs.Grant(id.c_str(), image.c_str());
-    const std::wstring doc = WideFromUtf8(MicroVmDocument(image, 4096, 2));
-    if (SUCCEEDED(hr))
-        hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, &system); }, 60000, &result);
-    if (SUCCEEDED(hr))
-        hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Start(system, op, nullptr); }, 60000, &result);
-    if (FAILED(hr)) {
-        fwprintf(stderr, L"winbox: the image did not boot (%ls) %ls\n", Hex(hr).c_str(), result.c_str());
-        return 1;
-    }
-    wprintf(L"[winbox-microvm] preparing %ls: Windows setup and the first logon (this takes a few minutes)\n", image.c_str());
-    std::wstring props;
-    GUID runtime{};
-    if (SUCCEEDED(hcs.Run([&](HCS_OPERATION op) { return hcs.Properties(system, op, nullptr); }, 30000, &props)))
-        if (const size_t at = props.find(L"\"RuntimeId\":\""); at != std::wstring::npos)
-            CLSIDFromString((L"{" + props.substr(at + 13, 36) + L"}").c_str(), &runtime);
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    bool ready = false;
-    const ULONGLONG started = GetTickCount64();
-    while (!ready && GetTickCount64() - started < 40 * 60 * 1000) {
-        SOCKET s = socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
-        SOCKADDR_HV a{};
-        a.Family = AF_HYPERV;
-        a.VmId = runtime;
-        CLSIDFromString(L"{" WB_VM_SERVICE_ID_STR L"}", &a.ServiceId);
-        if (s != INVALID_SOCKET && connect(s, (sockaddr*)&a, sizeof(a)) == 0) {
-            WbVmChannel ch(s);
-            uint32_t type = 0;
-            std::string msg;
-            ready = ch.Send(WB_VM_HELLO, std::string("__shutdown__")) && ch.Receive(&type, &msg) && type == WB_VM_DONE;
-        }
-        if (s != INVALID_SOCKET)
-            closesocket(s);
-        if (!ready)
-            Sleep(5000);
-    }
-    // give the guest time to shut down on its own; then make sure the VM is gone
-    for (int i = 0; ready && i < 120; ++i) {
+    auto boot = [&](const std::wstring& id, unsigned mb, HCS_SYSTEM* system) {
+        std::wstring result;
+        HRESULT hr = hcs.Grant(id.c_str(), image.c_str());
+        const std::wstring doc = WideFromUtf8(MicroVmDocument(image, mb, kVmProcessors));
+        if (SUCCEEDED(hr))
+            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, system); }, 60000, &result);
+        if (SUCCEEDED(hr))
+            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Start(*system, op, nullptr); }, 60000, &result);
+        if (FAILED(hr))
+            fwprintf(stderr, L"winbox: the image did not boot (%ls) %ls\n", Hex(hr).c_str(), result.c_str());
+        return SUCCEEDED(hr);
+    };
+
+    // ---- 1. setup + first logon, then a clean shutdown
+    HCS_SYSTEM system = nullptr;
+    if (!boot(L"winbox-prepare-" + RandomHex(4), 4096, &system))
+        return 1;
+    wprintf(L"[winbox-microvm] preparing %ls: Windows setup and the first logon (this takes a few minutes)\n", image.c_str());
+    const GUID first = RuntimeIdOf(hcs, system);
+    const bool ready = WaitAgent(first, "__shutdown__", 40 * 60 * 1000);
+    for (int i = 0; ready && i < 120; ++i) {  // let the guest power off on its own
         std::wstring p;
         if (FAILED(hcs.Run([&](HCS_OPERATION op) { return hcs.Properties(system, op, nullptr); }, 10000, &p)) ||
             p.find(L"\"State\":\"Stopped\"") != std::wstring::npos)
             break;
         Sleep(1000);
     }
-    hcs.Run([&](HCS_OPERATION op) { return hcs.Terminate(system, op, nullptr); }, 60000);
-    hcs.Close(system);
+    Discard(hcs, system);
     if (!ready) {
         fwprintf(stderr, L"winbox: the image's agent never answered (check the unattend / auto-logon settings)\n");
         return 1;
     }
-    wprintf(L"[winbox-microvm] image ready: %ls\n", image.c_str());
+
+    // ---- 2. warm state
+    const std::wstring state = image.substr(0, image.find_last_of(L'.')) + L".vmrs";
+    DeleteFileW(state.c_str());
+    if (!hcs.Pause || !hcs.Save) {
+        wprintf(L"[winbox-microvm] image ready (this Windows cannot save VM state: every analysis boots it): %ls\n", image.c_str());
+        return 0;
+    }
+    const std::wstring warmId = L"winbox-warm-" + RandomHex(4);
+    if (!boot(warmId, kVmMemoryMb, &system))
+        return 1;
+    wprintf(L"[winbox-microvm] warming up: booting once more and saving the running VM\n");
+    const GUID runtime = RuntimeIdOf(hcs, system);
+    bool saved = WaitAgent(runtime, "__ping__", 10 * 60 * 1000);
+    if (saved) {
+        Sleep(90 * 1000);  // the logon's background work (services, scheduled tasks) settles first
+        hcs.Grant(warmId.c_str(), state.c_str());
+        const std::wstring options = L"{\"SaveType\":\"ToFile\",\"SaveStateFilePath\":\"" + JsonEsc(state) + L"\"}";
+        std::wstring result;
+        HRESULT hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Pause(system, op, nullptr); }, 60000, &result);
+        if (SUCCEEDED(hr))
+            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Save(system, op, options.c_str()); }, 10 * 60 * 1000, &result);
+        saved = SUCCEEDED(hr);
+        if (!saved)
+            fwprintf(stderr, L"winbox: saving the warm state failed (%ls) %ls - analyses will boot the image\n", Hex(hr).c_str(),
+                     result.c_str());
+    }
+    Discard(hcs, system);  // paused, nothing written since: the base image matches the saved state
+    if (!saved)
+        DeleteFileW(state.c_str());
+    wprintf(L"[winbox-microvm] image ready: %ls%ls\n", image.c_str(), saved ? (L"\n                 warm state: " + state).c_str() : L"");
     return 0;
 }
 
@@ -402,78 +493,74 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
     const ULONGLONG started = GetTickCount64();
     const std::wstring id = L"winbox-" + RandomHex(8);
     const std::wstring disk = sessionDir + L"\\" + id + L".vhdx";
-    std::wstring failure;
+    std::wstring failure, warmFailure;
     int code = -1;
     HCS_SYSTEM system = nullptr;
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    // 1. a differencing disk on the base image: the base is never written
-    {
+    // a new differencing disk on the base image (the base is never written), the VM on it:
+    // resumed from the saved warm state, or booted
+    auto start = [&](bool warm) -> std::wstring {
+        DeleteFileW(disk.c_str());
         VIRTUAL_STORAGE_TYPE type{VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
         CREATE_VIRTUAL_DISK_PARAMETERS p{};
         p.Version = CREATE_VIRTUAL_DISK_VERSION_2;
         p.Version2.ParentPath = vm.baseImage.c_str();
         HANDLE h = nullptr;
         const DWORD e = hcs.CreateDisk(&type, disk.c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr, CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &p, nullptr, &h);
-        if (e != ERROR_SUCCESS)
-            failure = L"cannot create the analysis disk (" + std::to_wstring(e) + L")";
         if (h)
             CloseHandle(h);
-    }
-    // 2. the VM: created, granted its disk, started
-    if (failure.empty()) {
+        if (e != ERROR_SUCCESS)
+            return L"cannot create the analysis disk (" + std::to_wstring(e) + L")";
         HRESULT hr = hcs.Grant(id.c_str(), disk.c_str());
-        const std::string docUtf8 = MicroVmDocument(disk, 2048, 2);
-        const std::wstring doc = WideFromUtf8(docUtf8);
+        if (SUCCEEDED(hr) && warm)
+            hr = hcs.Grant(id.c_str(), vm.savedState.c_str());
+        const std::wstring doc = WideFromUtf8(MicroVmDocument(disk, kVmMemoryMb, kVmProcessors, warm ? vm.savedState : L""));
         std::wstring result;
         if (SUCCEEDED(hr))
             hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, &system); }, 60000, &result);
         if (SUCCEEDED(hr))
-            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Start(system, op, nullptr); }, 60000, &result);
-        if (FAILED(hr))
-            failure = L"the micro-VM did not start (" + Hex(hr) + L") " + result;
+            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Start(system, op, nullptr); }, 120000, &result);
+        if (FAILED(hr)) {
+            Discard(hcs, system);
+            return (warm ? L"resuming the warm state failed (" : L"the micro-VM did not start (") + Hex(hr) + L") " + result;
+        }
+        return L"";
+    };
+    bool warm = !vm.savedState.empty();
+    if (warm && !(warmFailure = start(true)).empty()) {
+        fwprintf(stderr, L"[winbox-microvm] %ls - booting instead\n", warmFailure.c_str());
+        warm = false;
     }
-    wprintf(L"[winbox-microvm] %ls %ls\n", id.c_str(), failure.empty() ? L"started - waiting for its agent" : L"");
+    if (!warm)
+        failure = start(false);
+    if (failure.empty())
+        wprintf(L"[winbox-microvm] %ls %ls - waiting for its agent\n", id.c_str(), warm ? L"resumed from the warm state" : L"booting");
     fflush(stdout);
-    // 3. the agent: connect over the Hyper-V socket until it answers (boot)
+
+    // the agent: connect over the Hyper-V socket until it answers
+    ULONGLONG agentMs = 0;
     if (failure.empty()) {
-        std::wstring props;
-        GUID runtime{};
-        if (SUCCEEDED(hcs.Run([&](HCS_OPERATION op) { return hcs.Properties(system, op, nullptr); }, 30000, &props))) {
-            const size_t at = props.find(L"\"RuntimeId\":\"");
-            if (at != std::wstring::npos)
-                CLSIDFromString((L"{" + props.substr(at + 13, 36) + L"}").c_str(), &runtime);
-        }
+        const GUID runtime = RuntimeIdOf(hcs, system);
         SOCKET s = INVALID_SOCKET;
-        while (GetTickCount64() - started < 300000) {
-            s = socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
-            SOCKADDR_HV a{};
-            a.Family = AF_HYPERV;
-            a.VmId = runtime;
-            CLSIDFromString(L"{" WB_VM_SERVICE_ID_STR L"}", &a.ServiceId);
-            if (s != INVALID_SOCKET && connect(s, (sockaddr*)&a, sizeof(a)) == 0)
-                break;
-            if (s != INVALID_SOCKET)
-                closesocket(s);
-            s = INVALID_SOCKET;
-            Sleep(1000);
-        }
+        while (GetTickCount64() - started < 300000 && (s = ConnectAgent(runtime)) == INVALID_SOCKET)
+            Sleep(warm ? 100 : 1000);
         if (s == INVALID_SOCKET) {
             failure = L"the micro-VM's agent did not answer within 5 minutes (is the image built by tools\\microvm-image.ps1?)";
         } else {
-            wprintf(L"[winbox-microvm] agent connected after %llu s\n", (GetTickCount64() - started) / 1000);
+            agentMs = GetTickCount64() - started;
+            wprintf(L"[winbox-microvm] agent connected after %.1f s\n", agentMs / 1000.0);
             code = RunAgentSession((uintptr_t)s, "", binDir, sample, args, timeoutSec ? timeoutSec : 300, sessionDir, quiet, verbose, &failure);
             closesocket(s);
         }
     }
-    // 4. nothing of the VM survives
-    if (system) {
-        hcs.Run([&](HCS_OPERATION op) { return hcs.Terminate(system, op, nullptr); }, 60000);
-        hcs.Close(system);
-    }
+    // nothing of the VM survives
+    Discard(hcs, system);
     DeleteFileW(disk.c_str());
     const std::string meta = "{\"backend\":\"winbox-microvm\",\"id\":" + JsonStr(id) + ",\"base_image\":" + JsonStr(vm.baseImage) +
+                             ",\"start\":\"" + (warm ? "warm" : "cold") + "\",\"agent_ms\":" + std::to_string(agentMs) +
+                             ",\"warm_error\":" + JsonStr(warmFailure) +
                              ",\"seconds\":" + std::to_string((GetTickCount64() - started) / 1000) + ",\"guest_exit\":" + std::to_string(code) +
                              ",\"error\":" + JsonStr(failure) + "}\n";
     WriteWholeFile(sessionDir + L"\\microvm.json", meta.data(), meta.size());

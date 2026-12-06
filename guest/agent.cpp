@@ -155,15 +155,43 @@ void ServeFetchPipe(WbVmChannel* ch, std::wstring pipeName, std::atomic<bool>* s
     }
 }
 
-// ---- the session
-void Serve(SOCKET s, const std::string& token)
+bool g_realVm = true;  // false in the loopback self-test: never touch the test machine's clock
+
+// The host's time (CLOCK): a VM resumed from the image's saved state wakes up at the snapshot's time.
+void SetClock(const std::string& msg)
+{
+    if (!g_realVm || msg.size() < 8)
+        return;
+    uint64_t ft = 0;
+    for (int i = 7; i >= 0; --i)
+        ft = (ft << 8) | (uint8_t)msg[i];
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        TOKEN_PRIVILEGES tp{1};
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (LookupPrivilegeValueW(nullptr, SE_SYSTEMTIME_NAME, &tp.Privileges[0].Luid))
+            AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+        CloseHandle(tok);
+    }
+    FILETIME f{(DWORD)ft, (DWORD)(ft >> 32)};
+    SYSTEMTIME st;
+    if (!FileTimeToSystemTime(&f, &st) || !SetSystemTime(&st))
+        Log("could not set the clock");
+}
+
+// ---- the session. true: keep listening (a ping, a refused connection); false: done.
+bool Serve(SOCKET s, const std::string& token)
 {
     WbVmChannel ch(s);
     uint32_t type = 0;
     std::string msg;
     if (!ch.Receive(&type, &msg) || type != WB_VM_HELLO) {
         Log("rejected a connection (no valid HELLO)");
-        return;
+        return true;
+    }
+    if (msg == "__ping__") {  // image warm-up: the agent is up; the host saves the VM in this state
+        ch.Send(WB_VM_DONE, nullptr, 0);
+        return true;
     }
     if (msg == "__shutdown__") {  // image preparation finished: power the guest off cleanly
         Log("shutting down");
@@ -175,11 +203,11 @@ void Serve(SOCKET s, const std::string& token)
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
-        return;
+        return false;
     }
     if (!token.empty() && msg != token) {
         Log("rejected a connection (wrong token)");
-        return;
+        return true;
     }
     const std::wstring in = g_work + L"\\in";
     MakeDirs(in);
@@ -189,12 +217,16 @@ void Serve(SOCKET s, const std::string& token)
     // files, then RUN; FETCHED replies are handled on this thread later
     for (;;) {
         if (!ch.Receive(&type, &msg))
-            return;
+            return false;
+        if (type == WB_VM_CLOCK) {
+            SetClock(msg);
+            continue;
+        }
         if (type == WB_VM_PUT) {
             const uint32_t nameLen = msg.size() >= 2 ? (uint8_t)msg[0] | ((uint8_t)msg[1] << 8) : 0;
             if (msg.size() < 2 + nameLen) {
                 ch.Send(WB_VM_ERROR, std::string("bad PUT"));
-                return;
+                return false;
             }
             std::wstring name = W(msg.substr(2, nameLen));
             for (wchar_t& c : name)
@@ -202,7 +234,7 @@ void Serve(SOCKET s, const std::string& token)
                     c = L'\\';
             if (!SafeRelative(name) || !WriteFileAll(in + L"\\" + name, msg.data() + 2 + nameLen, msg.size() - 2 - nameLen)) {
                 ch.Send(WB_VM_ERROR, "cannot write " + msg.substr(2, nameLen));
-                return;
+                return false;
             }
         } else if (type == WB_VM_RUN) {
             timeoutSec = WbVmGet32(msg, 0);
@@ -223,7 +255,7 @@ void Serve(SOCKET s, const std::string& token)
     }
     if (sample.empty() || !SafeRelative(sample)) {
         ch.Send(WB_VM_ERROR, std::string("no sample"));
-        return;
+        return false;
     }
 
     // fetch relay + the analysis
@@ -252,7 +284,7 @@ void Serve(SOCKET s, const std::string& token)
         ch.Send(WB_VM_ERROR, "winbox.exe did not start (" + std::to_string(GetLastError()) + ")");
         stop = true;
         fetchPipe.detach();
-        return;
+        return false;
     }
     CloseHandle(outW);
     std::thread pump([&] {  // console -> host
@@ -319,6 +351,7 @@ void Serve(SOCKET s, const std::string& token)
     }
     shutdown(s, SD_SEND);
     replies.join();
+    return false;
 }
 
 }  // namespace
@@ -364,13 +397,20 @@ int wmain(int argc, wchar_t** argv)
             return 1;
         }
     }
+    g_realVm = tcpPort == 0;
     listen(ls, 1);
     Log("ready");
-    SOCKET s = accept(ls, nullptr, nullptr);
+    // pings (image warm-up) and refused connections leave the agent listening; one analysis ends it
+    // (the VM is thrown away after it)
+    for (;;) {
+        SOCKET s = accept(ls, nullptr, nullptr);
+        if (s == INVALID_SOCKET)
+            break;
+        const bool again = Serve(s, token);
+        closesocket(s);
+        if (!again)
+            break;
+    }
     closesocket(ls);
-    if (s == INVALID_SOCKET)
-        return 1;
-    Serve(s, token);
-    closesocket(s);
     return 0;
 }

@@ -5,11 +5,13 @@
 //   GET  /status/<id>                         {"status": "running" | "done", "score": n, "verdict": ...}
 //   GET  /report/<id>  /stix/<id>  /misp/<id> report.json / report.stix.json / report.misp.json
 //   GET  /sessions                            every analysis this server knows
+//   GET  /lookup?q=<md5|sha1|sha256|ioc>      what the analysis database knows about it
 // Every request needs "Authorization: Bearer <token>"; the token is random per start and
 // printed once. Only the loopback interface is bound. Each analysis is a separate winbox.exe
 // (its own sandbox), started with the options given to --serve.
 #include "server.h"
 #include "util.h"
+#include "db.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <map>
@@ -145,6 +147,8 @@ void Handle(SOCKET s, const std::string& token, const std::wstring& outDir, cons
         wprintf(L"[serve] %hs: %ls\n", id.c_str(), sample.c_str());
         return Reply(s, 202, "{\"id\":\"" + id + "\",\"status\":\"running\"}");
     }
+    if (method == "GET" && path == "/lookup")  // the analysis database: hash or indicator
+        return Reply(s, 200, DbQueryJson(WideFromUtf8(Param(query, "q"))));
     if (method == "GET" && path == "/sessions") {
         std::string list;
         for (const auto& [id, j] : g_jobs)
@@ -190,7 +194,7 @@ int RunServer(int port, const std::wstring& outDir, const std::vector<std::wstri
     // the token, for clients started later (readable by this user only - it sits in their profile)
     WriteWholeFile(outDir + L"\\serve.token", token.data(), token.size());
     wprintf(L"WinBox API on http://127.0.0.1:%d   token: %hs\n  (also in %ls\\serve.token)\n"
-            L"  POST /analyze?path=...  GET /status/<id> /report/<id> /stix/<id> /misp/<id> /sessions\n",
+            L"  POST /analyze?path=...  GET /status/<id> /report/<id> /stix/<id> /misp/<id> /sessions /lookup?q=<hash|ioc>\n",
             port, token.c_str(), outDir.c_str());
     for (;;) {
         SOCKET c = accept(ls, nullptr, nullptr);

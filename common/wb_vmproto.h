@@ -3,7 +3,11 @@
 // One stream (a Hyper-V socket over VMBus; loopback TCP in the self-test) carries framed
 // messages: WbVmFrame + payload. The host drives:
 //
-//   host -> guest   HELLO    the session token (the agent accepts nothing before it)
+//   host -> guest   HELLO    the session token (the agent accepts nothing before it);
+//                            "__ping__": answered with DONE, the agent keeps listening (image warm-up)
+//                            "__shutdown__": answered with DONE, the guest powers off (image setup)
+//                   CLOCK    u64 FILETIME (UTC): the guest's clock is set to it (a VM resumed from
+//                            the saved warm state would otherwise wake up at the snapshot's time)
 //                   PUT      u16 name length, name (UTF-8, relative path), file bytes
 //                   RUN      u32 timeout (s), u32 flags (1 quiet, 2 verbose), then '\0'-separated
 //                            UTF-8: sample name, arguments...
@@ -35,6 +39,7 @@ enum WbVmType : uint32_t {
     WB_VM_FILE = 8,
     WB_VM_DONE = 9,
     WB_VM_ERROR = 10,
+    WB_VM_CLOCK = 11,
 };
 
 #pragma pack(push, 1)

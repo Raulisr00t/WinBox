@@ -26,6 +26,8 @@ struct MicroVm {
     std::wstring baseImage;     // the base VHDX
     bool         hcs = false;   // computecore.dll present (Hyper-V / Virtual Machine Platform)
     bool         elevated = false;
+    std::wstring savedState;    // base.vmrs next to the image: the running VM saved after warm-up
+                                // (analyses resume it in seconds; without it Windows boots each time)
     std::wstring hypervisor;    // the hypervisor this machine itself runs under ("" = bare metal)
     std::wstring why;           // why it cannot be used, and the fix (console, report)
     bool Available() const { return hcs && elevated && !baseImage.empty(); }
@@ -34,7 +36,8 @@ struct MicroVm {
 MicroVm DetectMicroVm();
 
 // The HCS compute-system document for one analysis (exposed for the self-test).
-std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors);
+std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors,
+                            const std::wstring& restoreState = std::wstring());
 
 // The host's side of a session with the agent, over any connected stream socket (the Hyper-V
 // socket; loopback TCP in the self-test; a SOCKET): sends WinBox and the sample, runs the analysis, relays

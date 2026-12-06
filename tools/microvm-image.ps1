@@ -40,7 +40,8 @@ if (-not $Password) {
     $Password = -join (1..20 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
 }
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
-if (Test-Path $Out) { Set-ItemProperty $Out -Name IsReadOnly -Value $false; Remove-Item $Out -Force }
+$State = [IO.Path]::ChangeExtension($Out, '.vmrs')   # the saved warm state (written by --microvm-prepare)
+foreach ($f in @($Out, $State)) { if (Test-Path $f) { Set-ItemProperty $f -Name IsReadOnly -Value $false; Remove-Item $f -Force } }
 
 # ---- the installation image
 $iso = $null
@@ -101,9 +102,9 @@ assign letter=$win
     $first = @(
         # samples analysed here must never reach Microsoft's cloud; the agent's folder is excluded
         'powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-MpPreference -SubmitSamplesConsent 2 -MAPSReporting 0; Add-MpPreference -ExclusionPath C:\WinBoxGuest"',
-        'reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run /v WinBoxGuest /t REG_SZ /d C:\WinBoxGuest\agent\winbox_guest.exe /f',
+        'schtasks /create /tn WinBoxGuest /tr C:\WinBoxGuest\agent\winbox_guest.exe /sc onlogon /rl highest /f',
         'sc config wuauserv start= disabled',
-        'cmd /c start "" C:\WinBoxGuest\agent\winbox_guest.exe'
+        'schtasks /run /tn WinBoxGuest'
     )
     $cmds = ''
     for ($i = 0; $i -lt $first.Count; $i++) {
@@ -154,6 +155,7 @@ Write-Host "first boot (Windows setup, first logon, agent start)"
 & (Join-Path $Bin 'winbox.exe') --microvm-prepare $Out
 if ($LASTEXITCODE) { throw "the image did not finish its first boot" }
 Set-ItemProperty $Out -Name IsReadOnly -Value $true
+if (Test-Path $State) { Set-ItemProperty $State -Name IsReadOnly -Value $true; Write-Host "warm state: $State (analyses resume it instead of booting)" }
 Write-Host ""
 Write-Host "micro-VM image ready: $Out" -ForegroundColor Green
 Write-Host "guest account: $User (auto-logon). Analyses now run in the micro-VM when WinBox runs as administrator."

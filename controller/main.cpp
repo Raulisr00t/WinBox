@@ -28,6 +28,7 @@
 #include "session.h"
 #include "util.h"
 #include "microvm.h"
+#include "db.h"
 
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -65,7 +66,8 @@ void Usage()
              L"  winbox --batch <folder|list.txt>  analyse many samples in parallel (cached by SHA-256)\n"
              L"  winbox --serve [port]             local HTTP/JSON API on 127.0.0.1 (default 8770)\n"
              L"  winbox --diff <session> <session> what changed between two analyses\n"
-             L"  winbox --clean                    remove all stored sessions\n\n"
+             L"  winbox --clean                    remove all stored sessions\n"
+             L"  winbox <md5|sha1|sha256|indicator> look it up in the analysis database\n\n"
              L"  --timeout <sec>   stop after <sec> seconds (default: when the program ends, or Ctrl+C)\n"
              L"  -v | -q           every event | only what matters\n\n"
              L"Every analysis has everything on: own AppContainer, copy-on-write files and registry, private\n"
@@ -449,7 +451,32 @@ int wmain(int argc, wchar_t** argv)
     // Inside the micro-VM (--no-vm) and for the test suite (WINBOX_NO_VM) the analysis runs here.
     wchar_t isolationEnv[32] = L"";
     GetEnvironmentVariableW(L"WINBOX_ISOLATION", isolationEnv, _countof(isolationEnv));
-    if (_wcsicmp(isolationEnv, L"microvm") == 0) {  // set by the micro-VM's agent
+    const bool inGuest = _wcsicmp(isolationEnv, L"microvm") == 0;  // set by the micro-VM's agent
+
+    // ---- not a file: a hash (MD5 / SHA-1 / SHA-256) or an indicator to look up in the database
+    const std::wstring target = FullPath(ResolveProgram(o.program));
+    if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES && o.args.empty() && !inGuest) {
+        if (DbQuery(o.program))
+            return 0;
+        fwprintf(stderr, L"winbox: no such file, and nothing in the analysis database matches: %ls\n", o.program.c_str());
+        return 1;
+    }
+    // ---- a sample this build of WinBox has analysed before: the result at once. A run with an
+    // explicit --timeout (or after winbox --clean, a rebuilt engine or edited rules) analyses again.
+    const std::wstring engine = inGuest ? std::wstring() : DbEngineId(ExeDir());
+    if (!inGuest && o.session.sessionDir.empty() && !o.timeoutSec && o.args.empty()) {
+        DbAnalysis known;
+        if (DbCachedAnalysis(Sha256File(target), engine, &known)) {
+            wprintf(L"[winbox] known sample %ls - analysed %ls by this build [%ls]\n"
+                    L"         %ls, score %d\n         report %ls\\report.html\n"
+                    L"         (analyse again: winbox --timeout <sec> %ls)\n",
+                    known.sha256.c_str(), known.at.c_str(), known.isolation.c_str(), known.verdict.c_str(), known.score,
+                    known.session.c_str(), BaseName(target).c_str());
+            DbPrintShared(known.sha256);
+            return 0;
+        }
+    }
+    if (inGuest) {
         o.session.isolation = L"micro-VM + container";
         o.session.isolationNote = L"a disposable WinBox micro-VM (Hyper-V, no network adapter, no shared folders), destroyed after the run";
     } else if (o.noVm || GetEnvironmentVariableW(L"WINBOX_NO_VM", nullptr, 0)) {
@@ -475,8 +502,14 @@ int wmain(int argc, wchar_t** argv)
                 fwprintf(stderr, L"winbox: cannot create session directory %ls\n", dir.c_str());
                 return 1;
             }
-            return RunInMicroVm(vm, ExeDir(), sample, o.args, o.timeoutSec, dir, o.session.console == ConsoleMode::Quiet,
-                                o.session.console == ConsoleMode::Verbose);
+            const int rc = RunInMicroVm(vm, ExeDir(), sample, o.args, o.timeoutSec, dir,
+                                        o.session.console == ConsoleMode::Quiet, o.session.console == ConsoleMode::Verbose);
+            std::wstring dberr;
+            if (DbRecord(sample, dir, engine, &dberr))
+                DbPrintShared(Sha256File(sample));
+            else
+                fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str());
+            return rc;
         }
     }
 
@@ -907,6 +940,13 @@ int wmain(int argc, wchar_t** argv)
     session.CollectDroppedFiles();
     session.Finish(original, sampleSha, exitCode, killed);
     session.Close();
+    if (!inGuest) {  // inside the micro-VM the host records it (the guest's database is thrown away)
+        std::wstring dberr;
+        if (DbRecord(original, sdir, engine, &dberr))
+            DbPrintShared(sampleSha);
+        else
+            fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str());
+    }
 
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
