@@ -114,8 +114,8 @@ the sample and your machine.
          files in, console + session out, real downloads relayed to the host
 ```
 
-- **Minimal VM**: UEFI, 2 vCPUs, 2 GB, one disk - **no network adapter, no shared folders, no
-  display**. Everything crosses one Hyper-V socket that only administrators on the host may
+- **Minimal VM**: UEFI, 4 vCPUs, 4 GB (overcommitted: the host backs only what the guest uses),
+  one disk - **no network adapter, no shared folders, no display**. Everything crosses one Hyper-V socket that only administrators on the host may
   connect to. `ShouldTerminateOnLastHandleClosed`: if WinBox dies, the VM dies with it.
 - **Disposable**: each analysis gets a new differencing disk; the base image is never written.
   The VM and its disk are deleted when the analysis ends.
@@ -133,14 +133,25 @@ administrator (creating VMs needs it), and the base image, built once from Windo
 media:
 
 ```bat
-powershell -ExecutionPolicy Bypass -File tools\microvm-image.ps1 -Source D:\iso\Win11.iso
+powershell -ExecutionPolicy Bypass -File tools\microvm-image.ps1 -Source D:\iso\Win11_Enterprise_LTSC_Eval.iso
 ```
 
-It creates `%LOCALAPPDATA%\WinBox\microvm\base.vhdx` (GPT, Windows applied with DISM, bootable,
-the agent started at logon of an auto-logon local account, Defender never submitting samples),
-boots it once through WinBox for Windows setup, boots it again to save the warm state
-(`base.vmrs`), and makes both read-only. Without all three, analyses run directly on the machine
-as before.
+It builds a **curated guest** in `%LOCALAPPDATA%\WinBox\microvm\`:
+
+| Stage | What the image gets |
+|---|---|
+| Edition | the best one on the media: Enterprise LTSC > IoT Enterprise LTSC > Enterprise > Pro. Windows 11 Enterprise (LTSC) evaluation media are free from Microsoft's Evaluation Center, no product key (90 days - WinBox warns 14 days ahead) |
+| Quiet (offline) | no indexing, SysMain, telemetry, Windows Update, Delivery Optimization, error reporting; Xbox / Teams / Copilot / Clipchamp and other background apps removed - less noise in reports, a smaller warm state |
+| Safe (offline, from the first boot) | Defender's cloud reporting and sample submission off by policy: samples never reach Microsoft |
+| Scrubbed (offline) | Hyper-V integration services that leave traces (KVP exchange, heartbeat, guest interface, PowerShell Direct, time sync, VSS, shutdown) off; the firmware reports a Dell service tag as serial number. The VMBus, the disk and the agent's Hyper-V socket stay |
+| Lived-in (first logon) | a random ordinary user and computer name; months-old install date; documents, invoices, statements, photos and downloads whose names and dates agree; recent-file shortcuts; Chrome, 7-Zip, Reader, Zoom ... in Programs and Features |
+| Defender | **running** (the sample sees a normal protected PC) but excluded from every drive - the exclusions are in an administrators-only key the sandboxed sample cannot read |
+| Clean | the agent folder for SYSTEM / administrators only, the unattend files (they hold the password) deleted |
+| Warm | booted twice by `winbox --microvm-prepare`; the second, logged-on state saved as `base.vmrs` |
+| Versioned | `base.json`: edition, build, expiry, computer / user name, firmware serial, the image's SHA-256 and the image / warm-state fingerprints. WinBox checks it before every analysis: a warm state that no longer matches its image is never resumed |
+
+All three files are read-only. Without Hyper-V, the image or administrator rights, analyses run
+directly on the machine as before.
 
 Native Hyper-V only: no VMware, VirtualBox or other product is involved, and none is needed. (A
 WinBox-written hypervisor through the Windows Hypervisor Platform API would have to emulate a

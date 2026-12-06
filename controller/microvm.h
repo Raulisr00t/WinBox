@@ -30,14 +30,22 @@ struct MicroVm {
                                 // (analyses resume it in seconds; without it Windows boots each time)
     std::wstring hypervisor;    // the hypervisor this machine itself runs under ("" = bare metal)
     std::wstring why;           // why it cannot be used, and the fix (console, report)
+    // base.json, the image's manifest (tools\microvm-image.ps1)
+    std::wstring edition, build, serial, expires;
+    std::wstring notice;        // a warning worth printing (evaluation expiring, image changed)
     bool Available() const { return hcs && elevated && !baseImage.empty(); }
 };
 
 MicroVm DetectMicroVm();
 
+// Reads <image>.json into vm (vm->baseImage set) and checks it against the files: a warm state that
+// no longer matches its image is dropped (vm->savedState cleared), an evaluation edition close to or
+// past its expiry gives vm->notice. nowUtc: FILETIME (0 = now; the self-test passes its own).
+void ReadImageManifest(MicroVm* vm, unsigned long long nowUtc = 0);
+
 // The HCS compute-system document for one analysis (exposed for the self-test).
 std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors,
-                            const std::wstring& restoreState = std::wstring());
+                            const std::wstring& restoreState = std::wstring(), const std::wstring& serial = std::wstring());
 
 // The host's side of a session with the agent, over any connected stream socket (the Hyper-V
 // socket; loopback TCP in the self-test; a SOCKET): sends WinBox and the sample, runs the analysis, relays

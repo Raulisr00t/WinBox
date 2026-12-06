@@ -484,6 +484,8 @@ int wmain(int argc, wchar_t** argv)
     }
     if (!o.noVm && !GetEnvironmentVariableW(L"WINBOX_NO_VM", nullptr, 0)) {
         const MicroVm vm = DetectMicroVm();
+        if (!vm.notice.empty())
+            fwprintf(stderr, L"[winbox] %ls\n", vm.notice.c_str());
         if (!vm.Available()) {
             o.session.isolationNote = L"container only: " + vm.why;
             wprintf(L"[winbox] isolation: container only - %ls\n", vm.why.c_str());

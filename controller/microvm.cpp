@@ -156,6 +156,91 @@ std::wstring HypervisorBelow()
     return L"an unknown hypervisor (" + std::wstring(s.begin(), s.end()) + L")";
 }
 
+namespace {
+
+std::string ManifestText(const std::string& j, const char* key, size_t from = 0)
+{
+    const std::string k = std::string("\"") + key + "\":";
+    size_t p = j.find(k, from);
+    if (p == std::string::npos)
+        return {};
+    p += k.size();
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t'))
+        ++p;
+    if (p < j.size() && j[p] == '"') {
+        const size_t e = j.find('"', p + 1);
+        return e == std::string::npos ? std::string() : j.substr(p + 1, e - p - 1);
+    }
+    size_t e = p;
+    while (e < j.size() && (isalnum((unsigned char)j[e]) || j[e] == '.' || j[e] == '-'))
+        ++e;
+    return j.substr(p, e - p);
+}
+
+// "2027-03-06T10:00:00Z" -> FILETIME (0 if malformed)
+unsigned long long ParseUtc(const std::string& s)
+{
+    SYSTEMTIME st{};
+    if (sscanf_s(s.c_str(), "%hu-%hu-%huT%hu:%hu:%hu", &st.wYear, &st.wMonth, &st.wDay, &st.wHour, &st.wMinute, &st.wSecond) != 6)
+        return 0;
+    FILETIME ft;
+    return SystemTimeToFileTime(&st, &ft) ? ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime : 0;
+}
+
+// size / modified of a file against the manifest's {"size":..,"modified":..} block after `key`
+bool MatchesManifest(const std::string& j, const char* key, const std::wstring& path)
+{
+    const size_t at = j.find(std::string("\"") + key + "\":");
+    if (at == std::string::npos)
+        return true;  // not fingerprinted (an older image): nothing to compare
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a))
+        return false;
+    const unsigned long long size = ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    const unsigned long long mod = ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+    return _strtoui64(ManifestText(j, "size", at).c_str(), nullptr, 10) == size &&
+           _strtoui64(ManifestText(j, "modified", at).c_str(), nullptr, 10) == mod;
+}
+
+}  // namespace
+
+void ReadImageManifest(MicroVm* vm, unsigned long long nowUtc)
+{
+    const std::wstring stem = vm->baseImage.substr(0, vm->baseImage.find_last_of(L'.'));
+    const std::wstring state = stem + L".vmrs";
+    vm->savedState = GetFileAttributesW(state.c_str()) != INVALID_FILE_ATTRIBUTES ? state : L"";
+    std::string j;
+    if (!ReadWholeFile(stem + L".json", &j))
+        return;  // an image without a manifest (built by an older tool): usable as it is
+    vm->edition = WideFromUtf8(ManifestText(j, "edition"));
+    vm->build = WideFromUtf8(ManifestText(j, "build"));
+    vm->serial = WideFromUtf8(ManifestText(j, "serial"));
+    vm->expires = WideFromUtf8(ManifestText(j, "expires"));
+    if (!MatchesManifest(j, "image", vm->baseImage)) {
+        // the base changed after the warm state was saved: resuming it would corrupt the guest
+        vm->notice = L"the micro-VM image changed after it was built - its warm state is not used (rebuild: tools\\microvm-image.ps1)";
+        vm->savedState.clear();
+    } else if (!vm->savedState.empty() && !MatchesManifest(j, "state", vm->savedState)) {
+        vm->notice = L"the micro-VM's warm state does not match its image - booting instead (rebuild: tools\\microvm-image.ps1)";
+        vm->savedState.clear();
+    }
+    if (const unsigned long long exp = ParseUtc(ManifestText(j, "expires"))) {
+        if (!nowUtc) {
+            FILETIME n;
+            GetSystemTimeAsFileTime(&n);
+            nowUtc = ((unsigned long long)n.dwHighDateTime << 32) | n.dwLowDateTime;
+        }
+        const long long days = ((long long)exp - (long long)nowUtc) / (24LL * 3600 * 10000000);
+        std::wstring when = vm->expires.substr(0, 10);
+        if ((long long)exp <= (long long)nowUtc)
+            vm->notice = L"the micro-VM's evaluation Windows expired on " + when +
+                         L" (it shuts down hourly) - rebuild the image: tools\\microvm-image.ps1";
+        else if (days < 14)
+            vm->notice = L"the micro-VM's evaluation Windows expires in " + std::to_wstring(days) + L" day" + (days == 1 ? L"" : L"s") +
+                         L" (" + when + L") - rebuild the image soon: tools\\microvm-image.ps1";
+    }
+}
+
 MicroVm DetectMicroVm()
 {
     MicroVm vm;
@@ -173,11 +258,8 @@ MicroVm DetectMicroVm()
             vm.baseImage = p;
             break;
         }
-    if (!vm.baseImage.empty()) {
-        const std::wstring state = vm.baseImage.substr(0, vm.baseImage.find_last_of(L'.')) + L".vmrs";
-        if (GetFileAttributesW(state.c_str()) != INVALID_FILE_ATTRIBUTES)
-            vm.savedState = state;
-    }
+    if (!vm.baseImage.empty())
+        ReadImageManifest(&vm);
     // the first obstacle, with what fixes it
     const bool foreignVm = !vm.hypervisor.empty() && vm.hypervisor != L"Hyper-V";
     if (foreignVm && !vm.hcs)
@@ -195,7 +277,8 @@ MicroVm DetectMicroVm()
     return vm;
 }
 
-std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors, const std::wstring& restoreState)
+std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, unsigned processors, const std::wstring& restoreState,
+                            const std::wstring& serial)
 {
     const std::wstring doc =
         L"{\"SchemaVersion\":{\"Major\":2,\"Minor\":1},"
@@ -205,7 +288,10 @@ std::string MicroVmDocument(const std::wstring& diskPath, unsigned memoryMb, uns
         L"\"StopOnReset\":true," +
         // resume the image's saved running state instead of booting (same devices, a new disk on top)
         (restoreState.empty() ? std::wstring() : L"\"RestoreState\":{\"SaveStateFilePath\":\"" + JsonEsc(restoreState) + L"\"},") +
-        L"\"Chipset\":{\"Uefi\":{\"BootThis\":{\"DeviceType\":\"ScsiDrive\",\"DevicePath\":\"Primary\",\"DiskNumber\":0}}},"
+        L"\"Chipset\":{\"Uefi\":{\"BootThis\":{\"DeviceType\":\"ScsiDrive\",\"DevicePath\":\"Primary\",\"DiskNumber\":0}}" +
+        // the image's own firmware serial numbers (a Dell service tag) instead of Hyper-V's
+        (serial.empty() ? std::wstring() : L",\"BaseBoardSerialNumber\":\"" + JsonEsc(serial) + L"\",\"ChassisSerialNumber\":\"" + JsonEsc(serial) + L"\"") +
+        L"},"
         L"\"ComputeTopology\":{\"Memory\":{\"SizeInMB\":" + std::to_wstring(memoryMb) + L",\"AllowOvercommit\":true},"
         L"\"Processor\":{\"Count\":" + std::to_wstring(processors) + L"}},"
         L"\"Devices\":{"
@@ -343,7 +429,9 @@ int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring
 
 namespace {
 
-const unsigned kVmMemoryMb = 2048, kVmProcessors = 2;  // the warm state is saved with these: keep them equal
+// What every analysis VM gets (and the warm state is saved with - keep them equal). Memory is
+// overcommitted: the host backs only what the guest touches.
+const unsigned kVmMemoryMb = 4096, kVmProcessors = 4;
 
 GUID RuntimeIdOf(Hcs& hcs, HCS_SYSTEM system)
 {
@@ -416,10 +504,13 @@ int PrepareMicroVmImage(const std::wstring& image)
     }
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    MicroVm manifest;  // the firmware serial the image was built with (base.json)
+    manifest.baseImage = image;
+    ReadImageManifest(&manifest);
     auto boot = [&](const std::wstring& id, unsigned mb, HCS_SYSTEM* system) {
         std::wstring result;
         HRESULT hr = hcs.Grant(id.c_str(), image.c_str());
-        const std::wstring doc = WideFromUtf8(MicroVmDocument(image, mb, kVmProcessors));
+        const std::wstring doc = WideFromUtf8(MicroVmDocument(image, mb, kVmProcessors, L"", manifest.serial));
         if (SUCCEEDED(hr))
             hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, system); }, 60000, &result);
         if (SUCCEEDED(hr))
@@ -431,7 +522,7 @@ int PrepareMicroVmImage(const std::wstring& image)
 
     // ---- 1. setup + first logon, then a clean shutdown
     HCS_SYSTEM system = nullptr;
-    if (!boot(L"winbox-prepare-" + RandomHex(4), 4096, &system))
+    if (!boot(L"winbox-prepare-" + RandomHex(4), kVmMemoryMb, &system))
         return 1;
     wprintf(L"[winbox-microvm] preparing %ls: Windows setup and the first logon (this takes a few minutes)\n", image.c_str());
     const GUID first = RuntimeIdOf(hcs, system);
@@ -516,7 +607,7 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
         HRESULT hr = hcs.Grant(id.c_str(), disk.c_str());
         if (SUCCEEDED(hr) && warm)
             hr = hcs.Grant(id.c_str(), vm.savedState.c_str());
-        const std::wstring doc = WideFromUtf8(MicroVmDocument(disk, kVmMemoryMb, kVmProcessors, warm ? vm.savedState : L""));
+        const std::wstring doc = WideFromUtf8(MicroVmDocument(disk, kVmMemoryMb, kVmProcessors, warm ? vm.savedState : L"", vm.serial));
         std::wstring result;
         if (SUCCEEDED(hr))
             hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, &system); }, 60000, &result);
@@ -559,6 +650,7 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
     Discard(hcs, system);
     DeleteFileW(disk.c_str());
     const std::string meta = "{\"backend\":\"winbox-microvm\",\"id\":" + JsonStr(id) + ",\"base_image\":" + JsonStr(vm.baseImage) +
+                             ",\"edition\":" + JsonStr(vm.edition) + ",\"build\":" + JsonStr(vm.build) +
                              ",\"start\":\"" + (warm ? "warm" : "cold") + "\",\"agent_ms\":" + std::to_string(agentMs) +
                              ",\"warm_error\":" + JsonStr(warmFailure) +
                              ",\"seconds\":" + std::to_string((GetTickCount64() - started) / 1000) + ",\"guest_exit\":" + std::to_string(code) +
