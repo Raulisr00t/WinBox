@@ -133,8 +133,14 @@ administrator (creating VMs needs it), and the base image, built once from Windo
 media:
 
 ```bat
-powershell -ExecutionPolicy Bypass -File tools\microvm-image.ps1 -Source D:\iso\Win11_Enterprise_LTSC_Eval.iso
+build\bin\winbox_image.exe D:\iso\Win11_Enterprise_LTSC_Eval.iso
 ```
+
+`winbox_image.exe` (asks for administrator rights) is compiled code - no PowerShell, batch or
+other script anywhere in the build or in the image: Windows' imaging library (WIMGAPI), the
+virtual-disk and registry APIs, and Windows' own `diskpart` / `bcdboot` / `dism` for the new disk.
+Options: `--index N` (edition), `--out FILE`, `--size-gb N`, `--force`. The guest's one-time setup
+is done by the agent itself (`winbox_guest --first-logon`).
 
 It builds a **curated guest** in `%LOCALAPPDATA%\WinBox\microvm\`:
 
@@ -147,7 +153,7 @@ It builds a **curated guest** in `%LOCALAPPDATA%\WinBox\microvm\`:
 | Lived-in (first logon) | a random ordinary user and computer name; months-old install date; documents, invoices, statements, photos and downloads whose names and dates agree; recent-file shortcuts; Chrome, 7-Zip, Reader, Zoom ... in Programs and Features |
 | Defender | **running** (the sample sees a normal protected PC) but excluded from every drive - the exclusions are in an administrators-only key the sandboxed sample cannot read |
 | Clean | the agent folder for SYSTEM / administrators only, the unattend files (they hold the password) deleted |
-| Warm | booted twice by `winbox --microvm-prepare`; the second, logged-on state saved as `base.vmrs` |
+| Warm | booted twice by `winbox_image`; the second, logged-on state saved as `base.vmrs` |
 | Versioned | `base.json`: edition, build, expiry, computer / user name, firmware serial, the image's SHA-256 and the image / warm-state fingerprints. WinBox checks it before every analysis: a warm state that no longer matches its image is never resumed |
 
 All three files are read-only. Without Hyper-V, the image or administrator rights, analyses run
@@ -615,6 +621,10 @@ hook/         winbox_hook.dll, the sensor
   runtime.cpp    reentrancy guard, safe memory access, module map, handle table
   ipc.cpp        pipe client, event queue and batching sender, event builder
 fakenet/      winbox_fakenet.exe (simulated internet, pcap writer), winbox_fakepayload.exe
+guest/        winbox_guest.exe, the micro-VM's agent: agent.cpp (Hyper-V socket, sessions),
+              firstlogon.cpp (the image's one-time setup: lived-in profile, Defender, logon task)
+image/        winbox_image.exe, the micro-VM image builder: main.cpp (disk, WIMGAPI, offline
+              curation, first boot), imagebuild.cpp (edition choice, identity, unattend, manifest)
 rules/        default.rules
 tests/        behavior_sample, evasion_tests, proto_fuzz, run_tests.ps1
 ```

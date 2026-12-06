@@ -407,9 +407,6 @@ int wmain(int argc, wchar_t** argv)
             }
             return RunServer(port, out, pass, ExeDir() + L"\\winbox.exe");
         }
-    // --microvm-prepare <base.vhdx>: internal, used by tools\microvm-image.ps1 (controller/microvm.h)
-    if (argc == 3 && wcscmp(argv[1], L"--microvm-prepare") == 0)
-        return PrepareMicroVmImage(FullPath(argv[2]));
     // --batch <folder | list.txt> [--jobs N] [--out dir]: every other option goes to each sample's run
     for (int i = 1; i < argc; ++i)
         if (wcscmp(argv[i], L"--batch") == 0 && i + 1 < argc) {

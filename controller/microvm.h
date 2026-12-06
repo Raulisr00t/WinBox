@@ -12,7 +12,7 @@
 //              WinBox and the sample go in, the console and the session come out, real downloads
 //              are relayed to the host (wb_vmproto.h)
 //   inside     winbox.exe --no-vm: the AppContainer sandbox runs inside the VM
-//   image      built once by tools\microvm-image.ps1 from Windows installation media:
+//   image      built once by winbox_image.exe from Windows installation media:
 //              %LOCALAPPDATA%\WinBox\microvm\base.vhdx (or microvm\base.vhdx next to winbox.exe)
 //
 // Used automatically when the machine can (HCS present, base image present, WinBox elevated -
@@ -30,7 +30,7 @@ struct MicroVm {
                                 // (analyses resume it in seconds; without it Windows boots each time)
     std::wstring hypervisor;    // the hypervisor this machine itself runs under ("" = bare metal)
     std::wstring why;           // why it cannot be used, and the fix (console, report)
-    // base.json, the image's manifest (tools\microvm-image.ps1)
+    // base.json, the image's manifest (winbox_image.exe)
     std::wstring edition, build, serial, expires;
     std::wstring notice;        // a warning worth printing (evaluation expiring, image changed)
     bool Available() const { return hcs && elevated && !baseImage.empty(); }
@@ -55,7 +55,7 @@ int RunAgentSession(uintptr_t socket, const std::string& token, const std::wstri
                     const std::vector<std::wstring>& args, unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose,
                     std::wstring* error);
 
-// tools\microvm-image.ps1: boot the new base image once (setup, first logon) and shut it down.
+// winbox_image.exe: boot the new base image (setup, first logon), then save its warm state.
 int PrepareMicroVmImage(const std::wstring& image);
 
 // The whole analysis in a fresh micro-VM.

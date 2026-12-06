@@ -218,10 +218,10 @@ void ReadImageManifest(MicroVm* vm, unsigned long long nowUtc)
     vm->expires = WideFromUtf8(ManifestText(j, "expires"));
     if (!MatchesManifest(j, "image", vm->baseImage)) {
         // the base changed after the warm state was saved: resuming it would corrupt the guest
-        vm->notice = L"the micro-VM image changed after it was built - its warm state is not used (rebuild: tools\\microvm-image.ps1)";
+        vm->notice = L"the micro-VM image changed after it was built - its warm state is not used (rebuild: winbox_image.exe)";
         vm->savedState.clear();
     } else if (!vm->savedState.empty() && !MatchesManifest(j, "state", vm->savedState)) {
-        vm->notice = L"the micro-VM's warm state does not match its image - booting instead (rebuild: tools\\microvm-image.ps1)";
+        vm->notice = L"the micro-VM's warm state does not match its image - booting instead (rebuild: winbox_image.exe)";
         vm->savedState.clear();
     }
     if (const unsigned long long exp = ParseUtc(ManifestText(j, "expires"))) {
@@ -234,10 +234,10 @@ void ReadImageManifest(MicroVm* vm, unsigned long long nowUtc)
         std::wstring when = vm->expires.substr(0, 10);
         if ((long long)exp <= (long long)nowUtc)
             vm->notice = L"the micro-VM's evaluation Windows expired on " + when +
-                         L" (it shuts down hourly) - rebuild the image: tools\\microvm-image.ps1";
+                         L" (it shuts down hourly) - rebuild the image: winbox_image.exe";
         else if (days < 14)
             vm->notice = L"the micro-VM's evaluation Windows expires in " + std::to_wstring(days) + L" day" + (days == 1 ? L"" : L"s") +
-                         L" (" + when + L") - rebuild the image soon: tools\\microvm-image.ps1";
+                         L" (" + when + L") - rebuild the image soon: winbox_image.exe";
     }
 }
 
@@ -271,7 +271,7 @@ MicroVm DetectMicroVm()
     else if (!vm.hcs)
         vm.why = L"turn on \"Virtual Machine Platform\" (or Hyper-V) in Windows Features and restart";
     else if (vm.baseImage.empty())
-        vm.why = L"no micro-VM image - build it once: tools\\microvm-image.ps1";
+        vm.why = L"no micro-VM image - build it once: winbox_image.exe";
     else if (!vm.elevated)
         vm.why = L"creating a VM needs administrator rights - run WinBox as administrator";
     return vm;
@@ -491,7 +491,7 @@ void Discard(Hcs& hcs, HCS_SYSTEM& system)
 
 }  // namespace
 
-// Image preparation (tools\microvm-image.ps1), two boots of the still-writable base image:
+// Image preparation (winbox_image.exe), two boots of the still-writable base image:
 //   1. Windows setup and the first logon, until the agent answers; then a clean shutdown
 //   2. warm-up: boot, let the logon settle, then pause the running VM and save it next to the
 //      image (base.vmrs). Analyses resume that state on a differencing disk - seconds, no boot.
@@ -638,7 +638,7 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
         while (GetTickCount64() - started < 300000 && (s = ConnectAgent(runtime)) == INVALID_SOCKET)
             Sleep(warm ? 100 : 1000);
         if (s == INVALID_SOCKET) {
-            failure = L"the micro-VM's agent did not answer within 5 minutes (is the image built by tools\\microvm-image.ps1?)";
+            failure = L"the micro-VM's agent did not answer within 5 minutes (is the image built by winbox_image.exe?)";
         } else {
             agentMs = GetTickCount64() - started;
             wprintf(L"[winbox-microvm] agent connected after %.1f s\n", agentMs / 1000.0);

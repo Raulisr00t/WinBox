@@ -1,6 +1,6 @@
 // agent.cpp - winbox_guest.exe, WinBox's agent inside its micro-VM (controller/microvm.h).
 //
-// Started at logon in the guest image (tools\microvm-image.ps1). Listens on a Hyper-V socket
+// Started at logon in the guest image (winbox_image.exe). Listens on a Hyper-V socket
 // (AF_HYPERV, service id WB_VM_SERVICE_ID_STR) - reachable only from the host partition over
 // VMBus; the guest has no network device - and serves exactly one session:
 //   HELLO (token) -> PUT files -> RUN: winbox.exe --no-vm on the sample, its console streamed back
@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 #include "../common/wb_vmchan.h"
+#include "firstlogon.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -370,6 +371,19 @@ int wmain(int argc, wchar_t** argv)
         } else if (a == L"--workdir" && i + 1 < argc)
             g_work = argv[++i];
     }
+    // --first-logon [--root <dir> --no-system --seed N]: the image's one-time setup (firstlogon.h)
+    for (int i = 1; i < argc; ++i)
+        if (wcscmp(argv[i], L"--first-logon") == 0) {
+            std::wstring root;
+            bool noSystem = false;
+            uint32_t seed = 0;
+            for (int k = 1; k < argc; ++k) {
+                if (wcscmp(argv[k], L"--root") == 0 && k + 1 < argc) root = argv[++k];
+                else if (wcscmp(argv[k], L"--no-system") == 0) noSystem = true;
+                else if (wcscmp(argv[k], L"--seed") == 0 && k + 1 < argc) seed = (uint32_t)_wtoi(argv[++k]);
+            }
+            return RunFirstLogon(root, noSystem, seed);
+        }
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     MakeDirs(g_work);
