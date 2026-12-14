@@ -4,6 +4,11 @@
 // desktop, fake internet), N at a time, without windows. Results are cached by SHA-256: a sample
 // already analysed in the output folder is not run again. When all are done, batch.json and
 // batch.html list every sample with its verdict, score and report.
+#include "microvm.h"
+#include "vmpool.h"
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include "batch.h"
 #include "util.h"
 #include <windows.h>
@@ -125,6 +130,83 @@ int RunBatch(const std::wstring& input, int jobs, const std::wstring& outDir, co
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof(lim));
     size_t next = 0, running = 0, done = 0;
     std::vector<size_t> active;
+
+    // ---- with WinBox's micro-VM: a pool of VMs started ahead of need, one fresh VM per sample
+    // (vmpool.h); the analyses run through the unprivileged session process, as single runs do
+    MicroVm vm;
+    if (!GetEnvironmentVariableW(L"WINBOX_NO_VM", nullptr, 0) && std::find(passArgs.begin(), passArgs.end(), L"--no-vm") == passArgs.end())
+        vm = DetectMicroVm();
+    if (vm.Available()) {
+        std::vector<size_t> todo;
+        for (size_t i = 0; i < items.size(); ++i) {
+            Item& it = items[i];
+            if (it.error.empty() && !it.cached) {
+                todo.push_back(i);
+                continue;
+            }
+            if (it.cached)
+                ReadVerdict(it);
+            ++done;
+            wprintf(L"  [%zu/%zu] %-40ls %ls\n", done, items.size(), BaseName(it.path).c_str(), it.cached ? L"cached" : it.error.c_str());
+        }
+        unsigned timeout = 120;  // unattended: every sample gets two minutes
+        const auto t = std::find(passArgs.begin(), passArgs.end(), L"--timeout");
+        if (t != passArgs.end() && t + 1 != passArgs.end())
+            timeout = (unsigned)_wtoi((t + 1)->c_str());
+        const unsigned maxAlive = (std::min)((unsigned)jobs * 2, VmPool::MemoryBudget());
+        const unsigned parallel = (std::min)((unsigned)jobs, maxAlive);
+        const std::wstring vmDir = outDir + L"\\.microvm";
+        CreateDirs(vmDir);
+        wprintf(L"  micro-VMs: %u analyses at a time, up to %u VMs at once (memory), each used once\n", parallel, maxAlive);
+        if (!todo.empty()) {
+            VmPool pool([&](LiveVm* v, std::wstring* e) { return StartMicroVm(vm, vmDir, v, e); }, [](LiveVm& v) { StopMicroVm(v); },
+                        (unsigned)todo.size(), parallel, maxAlive);
+            std::mutex printMu;
+            std::atomic<size_t> cursor{0};
+            const std::wstring exeDir = DirName(winboxExe);
+            auto worker = [&] {
+                for (;;) {
+                    const size_t k = cursor++;
+                    if (k >= todo.size())
+                        return;
+                    Item& it = items[todo[k]];
+                    CreateDirs(it.sessionDir);
+                    HANDLE log = CreateFileW((it.sessionDir + L".log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+                    it.started = GetTickCount64();
+                    LiveVm v;
+                    std::wstring err;
+                    int code = -1;
+                    if (pool.Take(&v, &err)) {
+                        bool isolated = false;
+                        code = RunAgentSessionIsolated(v.socket, "", exeDir, it.path, {}, timeout, it.sessionDir, true, false, &err, &isolated,
+                                                       log == INVALID_HANDLE_VALUE ? nullptr : log);
+                        pool.Done(v);
+                        WriteMicroVmJson(vm, v, it.sessionDir, code, err);
+                    }
+                    if (log != INVALID_HANDLE_VALUE)
+                        CloseHandle(log);
+                    it.ms = GetTickCount64() - it.started;
+                    it.exitCode = (DWORD)code;
+                    if (!err.empty())
+                        it.error = err;
+                    ReadVerdict(it);
+                    std::lock_guard<std::mutex> l(printMu);
+                    ++done;
+                    wprintf(L"  [%zu/%zu] %-40ls %3d/100  %ls  (%llu s, micro-VM)\n", done, items.size(), BaseName(it.path).c_str(),
+                            it.score < 0 ? 0 : it.score, it.verdict.empty() ? it.error.c_str() : it.verdict.c_str(), it.ms / 1000);
+                }
+            };
+            std::vector<std::thread> workers;
+            for (unsigned w = 0; w < parallel; ++w)
+                workers.emplace_back(worker);
+            for (auto& w : workers)
+                w.join();
+            const auto st = pool.GetStats();
+            wprintf(L"  micro-VMs: %u started, %u failed, at most %u at once\n", st.started, st.failed, st.peakAlive);
+        }
+        RemoveDirectoryW(vmDir.c_str());
+        next = items.size();  // nothing left for the child processes below
+    }
     for (;;) {
         while (running < (size_t)jobs && next < items.size()) {
             Item& it = items[next++];

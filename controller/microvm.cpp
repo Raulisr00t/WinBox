@@ -628,7 +628,7 @@ void CloseSessionSocket(uintptr_t socket)
 
 int RunAgentSessionIsolated(uintptr_t sock, const std::string& token, const std::wstring& binDir, const std::wstring& sample,
                             const std::vector<std::wstring>& args, unsigned timeoutSec, const std::wstring& sessionDir, bool quiet,
-                            bool verbose, std::wstring* error, bool* isolated)
+                            bool verbose, std::wstring* error, bool* isolated, void* output)
 {
     *isolated = false;
     std::wstring why;
@@ -642,8 +642,10 @@ int RunAgentSessionIsolated(uintptr_t sock, const std::string& token, const std:
         why = L"no pipe";
     if (why.empty()) {
         SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
-        DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE), GetCurrentProcess(), &out, 0, TRUE, DUPLICATE_SAME_ACCESS);
-        DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &err, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        DuplicateHandle(GetCurrentProcess(), output ? (HANDLE)output : GetStdHandle(STD_OUTPUT_HANDLE), GetCurrentProcess(), &out, 0, TRUE,
+                        DUPLICATE_SAME_ACCESS);
+        DuplicateHandle(GetCurrentProcess(), output ? (HANDLE)output : GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &err, 0, TRUE,
+                        DUPLICATE_SAME_ACCESS);
         HANDLE list[3];
         DWORD count = 0;
         for (HANDLE h : {rd, out, err})
@@ -803,46 +805,44 @@ int PrepareMicroVmImage(const std::wstring& image)
     return 0;
 }
 
-int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstring& sample, const std::vector<std::wstring>& args,
-                 unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose, bool* recorded)
+bool StartMicroVm(const MicroVm& vm, const std::wstring& diskDir, LiveVm* out, std::wstring* failure)
 {
-    if (recorded)
-        *recorded = false;
-    Hcs hcs;
-    if (!hcs.Load()) {
-        fwprintf(stderr, L"winbox: the Host Compute Service is not available\n");
-        return 1;
+    static Hcs hcs;
+    static const bool loaded = hcs.Load();
+    if (!loaded) {
+        *failure = L"the Host Compute Service is not available";
+        return false;
     }
-    const ULONGLONG started = GetTickCount64();
-    const std::wstring id = L"winbox-" + RandomHex(8);
-    const std::wstring disk = sessionDir + L"\\" + id + L".vhdx";
-    std::wstring failure, warmFailure;
-    int code = -1;
-    HCS_SYSTEM system = nullptr;
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    LiveVm& v = *out;
+    v = LiveVm{};
+    v.started = GetTickCount64();
+    v.id = L"winbox-" + RandomHex(8);
+    v.disk = diskDir + L"\\" + v.id + L".vhdx";
+    HCS_SYSTEM system = nullptr;
 
     // a new differencing disk on the base image (the base is never written), the VM on it:
     // resumed from the saved warm state, or booted
     auto start = [&](bool warm) -> std::wstring {
-        DeleteFileW(disk.c_str());
+        DeleteFileW(v.disk.c_str());
         VIRTUAL_STORAGE_TYPE type{VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
         CREATE_VIRTUAL_DISK_PARAMETERS p{};
         p.Version = CREATE_VIRTUAL_DISK_VERSION_2;
         p.Version2.ParentPath = vm.baseImage.c_str();
         HANDLE h = nullptr;
-        const DWORD e = hcs.CreateDisk(&type, disk.c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr, CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &p, nullptr, &h);
+        const DWORD e = hcs.CreateDisk(&type, v.disk.c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr, CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &p, nullptr, &h);
         if (h)
             CloseHandle(h);
         if (e != ERROR_SUCCESS)
             return L"cannot create the analysis disk (" + std::to_wstring(e) + L")";
-        HRESULT hr = hcs.Grant(id.c_str(), disk.c_str());
+        HRESULT hr = hcs.Grant(v.id.c_str(), v.disk.c_str());
         if (SUCCEEDED(hr) && warm)
-            hr = hcs.Grant(id.c_str(), vm.savedState.c_str());
-        const std::wstring doc = WideFromUtf8(MicroVmDocument(disk, kVmMemoryMb, kVmProcessors, warm ? vm.savedState : L"", vm.serial));
+            hr = hcs.Grant(v.id.c_str(), vm.savedState.c_str());
+        const std::wstring doc = WideFromUtf8(MicroVmDocument(v.disk, kVmMemoryMb, kVmProcessors, warm ? vm.savedState : L"", vm.serial));
         std::wstring result;
         if (SUCCEEDED(hr))
-            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(id.c_str(), doc.c_str(), op, nullptr, &system); }, 60000, &result);
+            hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Create(v.id.c_str(), doc.c_str(), op, nullptr, &system); }, 60000, &result);
         if (SUCCEEDED(hr))
             hr = hcs.Run([&](HCS_OPERATION op) { return hcs.Start(system, op, nullptr); }, 120000, &result);
         if (FAILED(hr)) {
@@ -851,60 +851,95 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
         }
         return L"";
     };
-    bool warm = !vm.savedState.empty();
-    if (warm && !(warmFailure = start(true)).empty()) {
-        fwprintf(stderr, L"[winbox-microvm] %ls - booting instead\n", warmFailure.c_str());
-        warm = false;
+    v.warm = !vm.savedState.empty();
+    if (v.warm && !(v.warmError = start(true)).empty()) {
+        fwprintf(stderr, L"[winbox-microvm] %ls - booting instead\n", v.warmError.c_str());
+        v.warm = false;
     }
-    if (!warm)
-        failure = start(false);
-    if (failure.empty())
-        wprintf(L"[winbox-microvm] %ls %ls - waiting for its agent\n", id.c_str(), warm ? L"resumed from the warm state" : L"booting");
-    DiagLog(failure.empty() ? DiagLevel::Info : DiagLevel::Error, "microvm.start",
-            failure.empty() ? (warm ? L"resumed from the warm state" : L"booting the image") : failure,
-            {{"vm", id}, {"image", vm.baseImage}, {"start", warm ? L"warm" : L"cold"}, {"warm_error", warmFailure}});
-    fflush(stdout);
-
+    std::wstring err;
+    if (!v.warm)
+        err = start(false);
+    DiagLog(err.empty() ? DiagLevel::Info : DiagLevel::Error, "microvm.start",
+            err.empty() ? (v.warm ? L"resumed from the warm state" : L"booting the image") : err,
+            {{"vm", v.id}, {"image", vm.baseImage}, {"start", v.warm ? L"warm" : L"cold"}, {"warm_error", v.warmError}});
     // the agent: connect over the Hyper-V socket until it answers
-    ULONGLONG agentMs = 0;
-    if (failure.empty()) {
+    if (err.empty()) {
         const GUID runtime = RuntimeIdOf(hcs, system);
         SOCKET s = INVALID_SOCKET;
-        while (GetTickCount64() - started < 300000 && (s = ConnectAgent(runtime)) == INVALID_SOCKET)
-            Sleep(warm ? 100 : 1000);
-        if (s == INVALID_SOCKET) {
-            failure = L"the micro-VM's agent did not answer within 5 minutes (is the image built by winbox_image.exe?)";
-        } else {
-            agentMs = GetTickCount64() - started;
-            wprintf(L"[winbox-microvm] agent connected after %.1f s\n", agentMs / 1000.0);
-            // the guest's data - its console, download requests, session, report - is handled by an
-            // unprivileged copy of WinBox; this process only creates and destroys the VM
-            bool isolated = false;
-            code = RunAgentSessionIsolated((uintptr_t)s, "", binDir, sample, args, timeoutSec ? timeoutSec : 300, sessionDir, quiet, verbose,
-                                           &failure, &isolated);
-            if (recorded)
-                *recorded = isolated;  // the unprivileged process recorded it in the database
-            closesocket(s);
-        }
+        while (GetTickCount64() - v.started < 300000 && (s = ConnectAgent(runtime)) == INVALID_SOCKET)
+            Sleep(v.warm ? 100 : 1000);
+        if (s == INVALID_SOCKET)
+            err = L"the micro-VM's agent did not answer within 5 minutes (is the image built by winbox_image.exe?)";
+        else
+            v.socket = (uintptr_t)s, v.agentMs = GetTickCount64() - v.started;
     }
-    // nothing of the VM survives
-    Discard(hcs, system);
-    DeleteFileW(disk.c_str());
-    const std::string meta = "{\"backend\":\"winbox-microvm\",\"id\":" + JsonStr(id) + ",\"base_image\":" + JsonStr(vm.baseImage) +
+    v.system = system;
+    if (!err.empty()) {
+        StopMicroVm(v);
+        *failure = err;
+        return false;
+    }
+    return true;
+}
+
+void StopMicroVm(LiveVm& v)
+{
+    static Hcs hcs;
+    static const bool loaded = hcs.Load();
+    if (v.socket != (uintptr_t)~(uintptr_t)0) {
+        closesocket((SOCKET)v.socket);
+        v.socket = (uintptr_t)~(uintptr_t)0;
+    }
+    if (loaded && v.system) {
+        HCS_SYSTEM system = (HCS_SYSTEM)v.system;
+        Discard(hcs, system);
+    }
+    v.system = nullptr;
+    if (!v.disk.empty())
+        DeleteFileW(v.disk.c_str());  // nothing of the VM survives
+}
+
+void WriteMicroVmJson(const MicroVm& vm, const LiveVm& v, const std::wstring& sessionDir, int guestExit, const std::wstring& error)
+{
+    const std::string meta = "{\"backend\":\"winbox-microvm\",\"id\":" + JsonStr(v.id) + ",\"base_image\":" + JsonStr(vm.baseImage) +
                              ",\"edition\":" + JsonStr(vm.edition) + ",\"build\":" + JsonStr(vm.build) +
-                             ",\"start\":\"" + (warm ? "warm" : "cold") + "\",\"agent_ms\":" + std::to_string(agentMs) +
-                             ",\"warm_error\":" + JsonStr(warmFailure) +
-                             ",\"seconds\":" + std::to_string((GetTickCount64() - started) / 1000) + ",\"guest_exit\":" + std::to_string(code) +
-                             ",\"error\":" + JsonStr(failure) + "}\n";
+                             ",\"start\":\"" + (v.warm ? "warm" : "cold") + "\",\"pooled\":" + (v.pooled ? "true" : "false") +
+                             ",\"agent_ms\":" + std::to_string(v.agentMs) + ",\"warm_error\":" + JsonStr(v.warmError) +
+                             ",\"seconds\":" + std::to_string((GetTickCount64() - v.started) / 1000) + ",\"guest_exit\":" + std::to_string(guestExit) +
+                             ",\"error\":" + JsonStr(error) + "}\n";
     WriteWholeFile(sessionDir + L"\\microvm.json", meta.data(), meta.size());
+}
+
+int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstring& sample, const std::vector<std::wstring>& args,
+                 unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose, bool* recorded)
+{
+    if (recorded)
+        *recorded = false;
+    LiveVm v;
+    std::wstring failure;
+    int code = -1;
+    if (StartMicroVm(vm, sessionDir, &v, &failure)) {
+        wprintf(L"[winbox-microvm] %ls %ls - agent connected after %.1f s\n", v.id.c_str(), v.warm ? L"resumed from the warm state" : L"booted",
+                v.agentMs / 1000.0);
+        fflush(stdout);
+        // the guest's data - its console, download requests, session, report - is handled by an
+        // unprivileged copy of WinBox; this process only creates and destroys the VM
+        bool isolated = false;
+        code = RunAgentSessionIsolated(v.socket, "", binDir, sample, args, timeoutSec ? timeoutSec : 300, sessionDir, quiet, verbose, &failure,
+                                       &isolated);
+        if (recorded)
+            *recorded = isolated;  // the unprivileged process recorded it in the database
+    }
+    StopMicroVm(v);
+    WriteMicroVmJson(vm, v, sessionDir, code, failure);
     if (!failure.empty()) {
         fwprintf(stderr, L"winbox: %ls\n", failure.c_str());
-        DiagLog(DiagLevel::Error, "microvm.failed", failure, {{"vm", id}, {"image", vm.baseImage}});
+        DiagLog(DiagLevel::Error, "microvm.failed", failure, {{"vm", v.id}, {"image", vm.baseImage}});
         return 1;
     }
-    wprintf(L"[winbox-microvm] done in %llu s - the VM and its disk are gone\n", (GetTickCount64() - started) / 1000);
+    wprintf(L"[winbox-microvm] done in %llu s - the VM and its disk are gone\n", (GetTickCount64() - v.started) / 1000);
     DiagLog(DiagLevel::Info, "microvm.end", L"the VM and its disk are gone",
-            {{"vm", id}, {"seconds", std::to_wstring((GetTickCount64() - started) / 1000)}, {"agent_ms", std::to_wstring(agentMs)},
+            {{"vm", v.id}, {"seconds", std::to_wstring((GetTickCount64() - v.started) / 1000)}, {"agent_ms", std::to_wstring(v.agentMs)},
              {"guest_exit", std::to_wstring(code)}});
     return code;
 }

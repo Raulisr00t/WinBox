@@ -141,6 +141,7 @@ add_executable(winbox
     controller/config.cpp
     controller/fetch.cpp
     controller/microvm.cpp
+    controller/vmpool.cpp
     controller/vmrecv.cpp
     controller/etw.cpp
     controller/screens.cpp
@@ -199,7 +200,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/behavior_sample.cpp")
     add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
                    controller/util.cpp)
     target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
-    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/vmrecv.cpp controller/etw.cpp controller/sigma.cpp controller/fetch.cpp controller/util.cpp controller/diag.cpp image/imagebuild.cpp)
+    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/vmrecv.cpp controller/etw.cpp controller/sigma.cpp controller/fetch.cpp controller/util.cpp controller/diag.cpp controller/vmpool.cpp image/imagebuild.cpp)
     target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp tdh dbghelp)
     add_executable(proto_fuzz tests/proto_fuzz.cpp)
 endif()

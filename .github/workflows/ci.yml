@@ -1,13 +1,17 @@
-name: build-and-test
+name: build-and-check
 
 on:
   push:
   pull_request:
 
+# What runs here is everything in this repository: the build (x64 and x86), the release (hashes,
+# SBOM), and every libFuzzer + AddressSanitizer target in fuzz/. The behaviour suite
+# (tests\run_tests.ps1 - real sandboxing of malware-like test programs) is kept out of the
+# repository and is run locally before pushing.
 jobs:
   windows:
     # syscall stub shapes, structure offsets and loader behaviour change between Windows
-    # releases: build and run the whole suite on each
+    # releases: build and check on each
     strategy:
       fail-fast: false
       matrix:
@@ -16,18 +20,64 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build (x64 controller + sensors, x86 sensor and test programs)
+      - name: Build (x64 controller + sensors, x86 sensor)
         shell: cmd
         run: build.cmd
 
-      - name: End-to-end tests (sandbox, detections, evidence, WoW64, API, controller fuzzing)
-        shell: pwsh
-        run: ./tests/run_tests.ps1 -Bin build/bin -Keep
+      - name: Release (programs, rules, SHA256SUMS.txt, CycloneDX SBOM, zip)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VSDIR=%%i
+          call "%VSDIR%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 >nul || exit /b 1
+          cmake --build build --target release || exit /b 1
 
-      - name: Upload sessions on failure
+      - name: Check the release (every hash, the SBOM)
+        shell: pwsh
+        run: |
+          $r = Get-ChildItem dist -Directory | Select-Object -First 1
+          $bad = Get-Content (Join-Path $r.FullName 'SHA256SUMS.txt') | Where-Object {
+              $h, $f = $_ -split '  ', 2
+              (Get-FileHash (Join-Path $r.FullName $f)).Hash.ToLower() -ne $h }
+          if ($bad) { throw "hash mismatch: $bad" }
+          $sbom = Get-Content (Join-Path $r.FullName 'sbom.cdx.json') -Raw | ConvertFrom-Json
+          if ($sbom.bomFormat -ne 'CycloneDX' -or $sbom.components.Count -lt 7) { throw 'the SBOM is incomplete' }
+          "release ok: $($r.Name), $($sbom.components.Count) components"
+
+      - name: Build the fuzzers (libFuzzer + AddressSanitizer)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VSDIR=%%i
+          call "%VSDIR%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 >nul || exit /b 1
+          cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Release -DWINBOX_FUZZ=ON || exit /b 1
+          cmake --build build-fuzz --target fuzz_tls fuzz_yara_rules fuzz_yara_scan fuzz_rules fuzz_config fuzz_sigma_rule fuzz_sigma_events fuzz_session_name fuzz_wim_xml winbox_rules || exit /b 1
+
+      - name: Fuzz every parser of untrusted input (60 s each)
+        shell: pwsh
+        run: |
+          $seeds = @{ fuzz_yara_rules = 'rules'; fuzz_rules = 'rules'; fuzz_sigma_rule = 'rules/sigma' }
+          $failed = @()
+          New-Item -ItemType Directory -Force fuzz-artifacts | Out-Null
+          foreach ($t in 'fuzz_tls', 'fuzz_yara_rules', 'fuzz_yara_scan', 'fuzz_rules', 'fuzz_config', 'fuzz_sigma_rule', 'fuzz_sigma_events', 'fuzz_session_name', 'fuzz_wim_xml') {
+              $corpus = Join-Path $env:RUNNER_TEMP "corpus-$t"
+              New-Item -ItemType Directory -Force $corpus | Out-Null
+              $a = @($corpus)
+              if ($seeds[$t]) { $a += $seeds[$t] }
+              $a += '-max_total_time=60', '-timeout=10', '-rss_limit_mb=2048', "-artifact_prefix=fuzz-artifacts/$t-"
+              & "build-fuzz/bin/$t.exe" @a 2>&1 | Select-Object -Last 4
+              if ($LASTEXITCODE -ne 0) { $failed += $t }
+          }
+          if ($failed) { throw "fuzzer findings: $($failed -join ', ')" }
+
+      - name: Upload the release
+        uses: actions/upload-artifact@v4
+        with:
+          name: winbox-release-${{ matrix.os }}
+          path: dist/*.zip
+
+      - name: Upload fuzzer findings
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: winbox-test-sessions-${{ matrix.os }}
-          path: ${{ runner.temp }}/winbox-tests-*
+          name: winbox-fuzz-findings-${{ matrix.os }}
+          path: fuzz-artifacts/
           if-no-files-found: ignore

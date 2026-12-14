@@ -70,7 +70,22 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
 // in this process - saying so - if the socket cannot be handed over. *isolated: it was split.
 int RunAgentSessionIsolated(uintptr_t socket, const std::string& token, const std::wstring& binDir, const std::wstring& sample,
                             const std::vector<std::wstring>& args, unsigned timeoutSec, const std::wstring& sessionDir, bool quiet,
-                            bool verbose, std::wstring* error, bool* isolated);
+                            bool verbose, std::wstring* error, bool* isolated, void* output = nullptr);  // output: a log file (batch)
+
+// One running micro-VM with its agent connected: started by StartMicroVm, used for one analysis,
+// destroyed by StopMicroVm (never reused). The pool (vmpool.h) starts them ahead of need.
+struct LiveVm {
+    std::wstring id, disk, warmError;
+    bool         warm = false, pooled = false;
+    void*        system = nullptr;                            // HCS_SYSTEM
+    uintptr_t    socket = (uintptr_t)~(uintptr_t)0;           // the agent's Hyper-V socket
+    unsigned long long started = 0, agentMs = 0;              // GetTickCount64; time to the agent
+};
+// A differencing disk in diskDir, the VM resumed from the warm state (or booted), the agent
+// connected. false: *failure says why (nothing is left behind).
+bool StartMicroVm(const MicroVm& vm, const std::wstring& diskDir, LiveVm* out, std::wstring* failure);
+void StopMicroVm(LiveVm& vm);  // the VM terminated, its disk deleted
+void WriteMicroVmJson(const MicroVm& vm, const LiveVm& v, const std::wstring& sessionDir, int guestExit, const std::wstring& error);
 // For winbox.exe --vm-session: the socket the elevated WinBox handed over through `pipe`.
 uintptr_t AdoptSessionSocket(void* pipe);  // ~0 (INVALID_SOCKET) if it was not
 void CloseSessionSocket(uintptr_t socket);

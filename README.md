@@ -128,6 +128,10 @@ the sample and your machine.
   requests / 512 MB per analysis, and logs every request in `relay.jsonl`.
 - **Session**: the guest's console is streamed to yours; the session comes back into the usual
   session folder, with `microvm.json` (VM id, duration, errors).
+- **Batch mode**: `winbox --batch` keeps micro-VMs resumed ahead of need (`controller/vmpool.h`):
+  as many analyses at a time as `--jobs`, up to twice that many VMs at once within free memory
+  (about 2 GB each). Every sample still gets a fresh VM that is destroyed after it - none is
+  reused - and its `microvm.json` says `"pooled": true`.
 - **Privilege split**: creating a VM needs administrator rights, reading what malware produced
   must not have them. The elevated WinBox only creates, connects and destroys the VM; everything
   the guest sends - console, download requests, the session, the report, the database entry - is
@@ -604,7 +608,11 @@ sanitizer report, a hang or a broken invariant fails, and the input is kept for 
 clean-view privacy check - about 130 expected results. It also keeps the **false-positive
 baseline**: Windows' own tools (`systeminfo`, `getmac`, `tasklist`, `driverquery`, `ipconfig`,
 `whoami`, `certutil`, `tar`) and a harmless script run through batch mode, and none may score as
-"suspicious". CI (`.github/workflows/ci.yml`) builds and runs it on every push.
+"suspicious". The suite stays out of this repository (its test programs behave like malware)
+and is run locally before pushing. CI (`.github/workflows/ci.yml`, Windows Server 2022 and 2025)
+runs everything that is in the repository on every push: the build (x64 and x86), the release
+(every hash in `SHA256SUMS.txt`, the SBOM) and each libFuzzer + AddressSanitizer target for a
+minute, seeded with the shipped rules; findings are uploaded, as is the release zip.
 
 **Real samples** (`tests\real_samples.ps1`) - the regression stage for actual malware. Put samples
 in a folder (never downloaded by the script) with an `expected.txt` next to them:
