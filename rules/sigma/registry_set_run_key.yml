@@ -1,0 +1,28 @@
+title: Program Registered To Start At Logon (Run Keys)
+id: 9d8a907f-fae4-42e8-b244-0f1c8ff55cfb
+status: experimental
+description: A value written under a Run / RunOnce key or Winlogon's Shell / Userinit - the program starts again at every logon.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.persistence
+    - attack.t1547.001
+logsource:
+    category: registry_set
+    product: windows
+detection:
+    run:
+        TargetObject|contains:
+            - '\Software\Microsoft\Windows\CurrentVersion\Run\'
+            - '\Software\Microsoft\Windows\CurrentVersion\RunOnce\'
+            - '\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run\'
+            - '\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run\'
+    winlogon:
+        TargetObject|contains: '\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\'
+        TargetObject|endswith:
+            - '\Shell'
+            - '\Userinit'
+    condition: 1 of them
+falsepositives:
+    - Legitimate software that starts with Windows
+level: high

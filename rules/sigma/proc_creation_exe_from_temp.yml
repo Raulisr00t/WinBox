@@ -1,0 +1,27 @@
+title: Program Started From The User's Temporary Folder
+id: 71d44d63-a3ea-4420-be31-101361d9e297
+status: experimental
+description: An executable runs from %TEMP% - where droppers and downloaders put their next stage.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.execution
+    - attack.t1204.002
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        Image|contains: '\AppData\Local\Temp\'
+        Image|endswith:
+            - '.exe'
+            - '.scr'
+            - '.com'
+    filter_installers:
+        Image|contains:
+            - '\AppData\Local\Temp\is-'     # Inno Setup's own unpacker
+            - '\AppData\Local\Temp\nsu'     # NSIS uninstaller copy
+    condition: selection and not 1 of filter_*
+falsepositives:
+    - Installers that unpack themselves to %TEMP%
+level: medium

@@ -1,0 +1,28 @@
+title: Microsoft Defender Switched Off Through The Registry
+id: a665ff78-0363-4755-bbbd-fb878acc6466
+status: experimental
+description: Defender policy values that turn protection off, or exclusions added behind its back.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.defense-evasion
+    - attack.t1562.001
+logsource:
+    category: registry_set
+    product: windows
+detection:
+    disable:
+        TargetObject|contains: '\Policies\Microsoft\Windows Defender\'
+        TargetObject|endswith:
+            - '\DisableAntiSpyware'
+            - '\DisableRealtimeMonitoring'
+            - '\DisableBehaviorMonitoring'
+            - '\DisableIOAVProtection'
+            - '\DisableScriptScanning'
+        Details: 'DWORD (0x00000001)'
+    exclusion:
+        TargetObject|contains: '\Microsoft\Windows Defender\Exclusions\'
+    condition: 1 of them
+falsepositives:
+    - Administrators managing Defender by hand
+level: high

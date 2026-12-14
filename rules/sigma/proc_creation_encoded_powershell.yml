@@ -1,0 +1,30 @@
+title: PowerShell With An Encoded Command
+id: 34cf8cc0-73f2-4110-b236-838f572ebc54
+status: experimental
+description: PowerShell started with -EncodedCommand (any abbreviation), the usual way to hide a script on the command line.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.execution
+    - attack.t1059.001
+    - attack.defense-evasion
+    - attack.t1027
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection_image:
+        Image|endswith:
+            - '\powershell.exe'
+            - '\pwsh.exe'
+    selection_flag:
+        CommandLine|windash|contains:
+            - ' -e '
+            - ' -en '
+            - ' -enc '
+            - ' -enco'
+            - ' -ec '
+    condition: all of selection_*
+falsepositives:
+    - Management tools that pass scripts encoded
+level: high

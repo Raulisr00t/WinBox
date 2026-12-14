@@ -442,6 +442,36 @@ Matching is against the event's `detail` text. Matches appear in the console as
 
 ---
 
+### Sigma rules
+
+[Sigma](https://sigmahq.io) is how analysts already write detections, so WinBox runs Sigma rules on
+every analysis: every `*.yml` under `rules\sigma\` next to `winbox.exe` (sub-folders too). Drop in
+your own or the SigmaHQ community's Windows rules. A match is an indicator - severity from
+`level`, ATT&CK techniques from `tags` - and counts in the verdict. WinBox ships a few rules of its
+own (execution from `%TEMP%`, encoded PowerShell, LOLBin downloads, shadow-copy deletion, Office
+starting a shell, scheduled tasks, Run keys, Defender switched off, the Startup folder, AMSI
+tampering, paste / chat file hosts).
+
+WinBox's events become Sigma's Windows log sources:
+
+| `logsource: category` | Fields |
+|---|---|
+| `process_creation` | `Image`, `CommandLine`, `ParentImage`, `ParentCommandLine`, `ProcessId`, `ParentProcessId` (the sample's parent is Explorer, as when a user opens it) |
+| `registry_set` / `registry_add` / `registry_delete` / `registry_event` | `TargetObject` (`HKLM\...`, `HKU\<sid>\...\<value>`), `Details` (string data, `DWORD (0x...)`), `EventType`, `Image` |
+| `file_event` / `file_delete` / `file_rename` | `TargetFilename` (`SourceFilename`), `Image` |
+| `image_load` | `ImageLoaded`, `Image` |
+| `dns_query` | `QueryName`, `QueryResults`, `Image` |
+| `network_connection` | `DestinationIp`, `DestinationPort`, `Initiated`, `Protocol`, `Image` |
+| `ps_script` | `ScriptBlockText` - the script as AMSI saw it, deobfuscated - and `Path` |
+
+Supported: the modifiers `contains`, `startswith`, `endswith`, `all`, `re`, `windash`, `cidr`
+(IPv4), `exists`, `gt` / `gte` / `lt` / `lte`; wildcards `*` `?` (and `\*` `\?`); value lists, inline
+lists and `null`; keyword lists; conditions with `and` / `or` / `not`, parentheses, `1 of` /
+`all of` `selection*` and `them`. A rule WinBox cannot run faithfully - aggregations (`| count()`),
+correlations, `base64offset` / `utf16`, event-log rules (`service: security` with `EventID`), other
+platforms - is not loaded; the console says how many and why ("Sigma: 11 rule(s) run, 1 matched,
+2 not usable (first: ...)").
+
 ## Output formats
 
 ### Console

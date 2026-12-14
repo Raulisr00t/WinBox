@@ -129,6 +129,7 @@ add_executable(winbox
     controller/vmrecv.cpp
     controller/etw.cpp
     controller/screens.cpp
+    controller/sigma.cpp
     controller/db.cpp
     controller/hosts.cpp
     controller/diff.cpp
@@ -166,6 +167,7 @@ add_custom_target(winbox_rules ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin/rules
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/rules/default.rules ${CMAKE_BINARY_DIR}/bin/rules/default.rules
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/rules/default.yar ${CMAKE_BINARY_DIR}/bin/rules/default.yar
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/rules/sigma ${CMAKE_BINARY_DIR}/bin/rules/sigma
     DEPENDS ${CMAKE_SOURCE_DIR}/rules/default.rules ${CMAKE_SOURCE_DIR}/rules/default.yar)
 
 # ---- tests: a benign sample that exercises every detection, an evasion-technique suite and a
@@ -181,7 +183,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/behavior_sample.cpp")
     add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
                    controller/util.cpp)
     target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
-    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/vmrecv.cpp controller/etw.cpp controller/fetch.cpp controller/util.cpp image/imagebuild.cpp)
+    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/vmrecv.cpp controller/etw.cpp controller/sigma.cpp controller/fetch.cpp controller/util.cpp image/imagebuild.cpp)
     target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp tdh)
     add_executable(proto_fuzz tests/proto_fuzz.cpp)
 endif()

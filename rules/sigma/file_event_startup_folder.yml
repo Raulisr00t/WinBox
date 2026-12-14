@@ -1,0 +1,21 @@
+title: File Written To A Startup Folder
+id: d85acca8-2db4-4635-9db7-2fc4efc24609
+status: experimental
+description: A file created in the user's or everyone's Startup folder runs at every logon.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.persistence
+    - attack.t1547.001
+logsource:
+    category: file_event
+    product: windows
+detection:
+    selection:
+        TargetFilename|contains: '\Start Menu\Programs\Startup\'
+    filter:
+        TargetFilename|endswith: '\desktop.ini'
+    condition: selection and not filter
+falsepositives:
+    - Software installers adding a shortcut
+level: high

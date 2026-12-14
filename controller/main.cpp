@@ -31,6 +31,7 @@
 #include "db.h"
 #include "etw.h"
 #include "screens.h"
+#include "sigma.h"
 
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -1001,6 +1002,24 @@ int wmain(int argc, wchar_t** argv)
                                                              L" pid " + std::to_wstring(p.pid),
                                       "T1562.001", 3, p.pid);
         session.Note(L"kernel view: " + std::to_wstring(kernel.Events().size()) + L" events in kernel.jsonl");
+    }
+    // Sigma rules (sigma.h): rules\sigma\*.yml on what this run did; matches count in the verdict
+    {
+        SigmaEngine sigma;
+        sigma.LoadDirectory(exeDir + L"\\rules\\sigma");
+        if (sigma.Loaded() || !sigma.Skipped().empty()) {
+            session.Flush();
+            const auto matches = sigma.Run(SigmaEventsFromSession(sdir, pi.dwProcessId, program, cmd));
+            for (const auto& m : matches)
+                session.ExternalIndicator(L"Sigma", L"Sigma: " + WideFromUtf8(m.title) + L" [" + WideFromUtf8(m.level) + L", " +
+                                                        std::to_wstring(m.count) + L" event(s)] - " + WideFromUtf8(m.example),
+                                          m.attack.c_str(), m.severity, m.pid);
+            std::wstring note = L"Sigma: " + std::to_wstring(sigma.Loaded()) + L" rule(s) run, " + std::to_wstring(matches.size()) + L" matched";
+            if (!sigma.Skipped().empty())
+                note += L", " + std::to_wstring(sigma.Skipped().size()) + L" not usable (first: " + WideFromUtf8(sigma.Skipped()[0].first) +
+                        L" - " + WideFromUtf8(sigma.Skipped()[0].second) + L")";
+            session.Note(note);
+        }
     }
     session.Finish(original, sampleSha, exitCode, killed);
     session.Close();

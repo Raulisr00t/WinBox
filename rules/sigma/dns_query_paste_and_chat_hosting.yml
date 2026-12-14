@@ -1,0 +1,26 @@
+title: Name Lookup Of A Paste Site Or Chat File Host
+id: 57f8b11a-47f0-4e7b-b3d9-6ad9d7046745
+status: experimental
+description: Paste sites and chat-app file hosts are favourite places for malware to keep its next stage or its configuration.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.command-and-control
+    - attack.t1102
+logsource:
+    category: dns_query
+    product: windows
+detection:
+    selection:
+        QueryName|endswith:
+            - 'pastebin.com'
+            - 'paste.ee'
+            - 'hastebin.com'
+            - 'rentry.co'
+            - 'cdn.discordapp.com'
+            - 'api.telegram.org'
+            - 'transfer.sh'
+    condition: selection
+falsepositives:
+    - Users of these services
+level: medium
