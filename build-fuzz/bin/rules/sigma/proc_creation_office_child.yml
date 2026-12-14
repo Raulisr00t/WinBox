@@ -1,0 +1,37 @@
+title: Office Application Starting A Shell Or Script Host
+id: c7ddd744-ddd8-4a14-a785-cc2753f95818
+status: experimental
+description: Word, Excel, PowerPoint or Outlook starting a command shell, PowerShell, a script host or a proxy-execution tool - a document running code.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.execution
+    - attack.t1204.002
+    - attack.t1059
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    parent:
+        ParentImage|endswith:
+            - '\WINWORD.EXE'
+            - '\EXCEL.EXE'
+            - '\POWERPNT.EXE'
+            - '\OUTLOOK.EXE'
+            - '\MSACCESS.EXE'
+    child:
+        Image|endswith:
+            - '\cmd.exe'
+            - '\powershell.exe'
+            - '\pwsh.exe'
+            - '\wscript.exe'
+            - '\cscript.exe'
+            - '\mshta.exe'
+            - '\rundll32.exe'
+            - '\regsvr32.exe'
+            - '\certutil.exe'
+            - '\bitsadmin.exe'
+    condition: parent and child
+falsepositives:
+    - Add-ins that shell out
+level: high

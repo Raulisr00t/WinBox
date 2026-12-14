@@ -209,7 +209,9 @@ bool Session::Start(const SessionOptions& opts, SECURITY_ATTRIBUTES* pipeSa, std
     if (outIsConsole_)
         vt_ = SetConsoleMode(out_, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
 
-    if (_wfopen_s(&jsonl_, opts_.jsonlPath.c_str(), L"wb") != 0 || !jsonl_) {
+    // shared for reading (the end-of-run passes - Sigma - and anyone tailing the log); writers excluded
+    jsonl_ = _wfsopen(opts_.jsonlPath.c_str(), L"wb", _SH_DENYWR);
+    if (!jsonl_) {
         *error = L"cannot create log file " + opts_.jsonlPath;
         return false;
     }

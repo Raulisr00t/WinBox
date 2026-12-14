@@ -933,7 +933,42 @@ std::string Quoted(const std::string& d, const char* key)  // key="value"
 }  // namespace
 
 std::vector<SigmaEvent> SigmaEventsFromSession(const std::wstring& sessionDir, unsigned long rootPid, const std::wstring& rootImage,
-                                               const std::wstring& rootCommandLine)
+                                               const std::wstring& rootCommandLine, bool rootEvent)
+{
+    std::string all;
+    ReadWholeFile(sessionDir + L"\\events.jsonl", &all);
+    std::vector<SigmaEvent> out = SigmaEventsFromText(all, rootPid, rootImage, rootCommandLine, rootEvent);
+    // the scripts AMSI saw, deobfuscated: evidence\scripts\NNN_<pid>_<name>.txt
+    const std::wstring scripts = sessionDir + L"\\evidence\\scripts";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((scripts + L"\\*.txt").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            std::string raw;
+            if (!ReadWholeFile(scripts + L"\\" + fd.cFileName, &raw))
+                continue;
+            std::string text = raw;
+            size_t zeros = 0;
+            for (size_t i = 1; i < raw.size(); i += 2)
+                zeros += raw[i] == 0;
+            if (raw.size() >= 2 && zeros * 4 > raw.size())  // UTF-16
+                text = Utf8(std::wstring((const wchar_t*)raw.data(), raw.size() / 2));
+            const std::wstring n = fd.cFileName;
+            const size_t u1 = n.find(L'_'), u2 = u1 == std::wstring::npos ? std::wstring::npos : n.find(L'_', u1 + 1);
+            SigmaEvent e;
+            e.category = "ps_script";
+            e.pid = u1 == std::wstring::npos ? 0 : wcstoul(n.c_str() + u1 + 1, nullptr, 10);
+            e.fields = {{"scriptblocktext", text}, {"path", Utf8(u2 == std::wstring::npos ? n : n.substr(u2 + 1))}, {"processid", std::to_string(e.pid)}};
+            e.summary = "script " + Utf8(n);
+            out.push_back(std::move(e));
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return out;
+}
+
+std::vector<SigmaEvent> SigmaEventsFromText(const std::string& all, unsigned long rootPid, const std::wstring& rootImage,
+                                            const std::wstring& rootCommandLine, bool rootEvent)
 {
     std::vector<SigmaEvent> out;
     std::map<unsigned long, std::string> image, cmdline;
@@ -949,14 +984,14 @@ std::vector<SigmaEvent> SigmaEventsFromSession(const std::wstring& sessionDir, u
         e.summary = summary;
         out.push_back(std::move(e));
     };
-    // the root: started by the user (WinBox stands in for a double-click in Explorer)
-    add("process_creation", rootPid,
-        {{"commandline", Utf8(rootCommandLine)}, {"parentimage", "C:\\Windows\\explorer.exe"}, {"parentcommandline", "C:\\Windows\\explorer.exe"}},
-        "started " + Utf8(rootImage));
-    out.back().fields["image"] = Utf8(rootImage);
+    // the root: a document opened by the user (WinBox stands in for a double-click in Explorer)
+    if (rootEvent) {
+        add("process_creation", rootPid,
+            {{"commandline", Utf8(rootCommandLine)}, {"parentimage", "C:\\Windows\\explorer.exe"}, {"parentcommandline", "C:\\Windows\\explorer.exe"}},
+            "started " + Utf8(rootImage));
+        out.back().fields["image"] = Utf8(rootImage);
+    }
 
-    std::string all;
-    ReadWholeFile(sessionDir + L"\\events.jsonl", &all);
     size_t pos = 0;
     while (pos < all.size()) {
         size_t e = all.find('\n', pos);
@@ -1037,29 +1072,6 @@ std::vector<SigmaEvent> SigmaEventsFromSession(const std::wstring& sessionDir, u
                  {"initiated", "true"}, {"protocol", "tcp"}},
                 "connected to " + target);
         }
-    }
-    // the scripts AMSI saw, deobfuscated: evidence\scripts\NNN_<pid>_<name>.txt
-    const std::wstring scripts = sessionDir + L"\\evidence\\scripts";
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((scripts + L"\\*.txt").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            std::string raw;
-            if (!ReadWholeFile(scripts + L"\\" + fd.cFileName, &raw))
-                continue;
-            std::string text = raw;
-            size_t zeros = 0;
-            for (size_t i = 1; i < raw.size(); i += 2)
-                zeros += raw[i] == 0;
-            if (raw.size() >= 2 && zeros * 4 > raw.size())  // UTF-16
-                text = Utf8(std::wstring((const wchar_t*)raw.data(), raw.size() / 2));
-            const std::wstring n = fd.cFileName;
-            const size_t u1 = n.find(L'_'), u2 = u1 == std::wstring::npos ? std::wstring::npos : n.find(L'_', u1 + 1);
-            const unsigned long pid = u1 == std::wstring::npos ? 0 : wcstoul(n.c_str() + u1 + 1, nullptr, 10);
-            add("ps_script", pid, {{"scriptblocktext", text}, {"path", Utf8(u2 == std::wstring::npos ? n : n.substr(u2 + 1))}},
-                "script " + Utf8(n));
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
     }
     return out;
 }

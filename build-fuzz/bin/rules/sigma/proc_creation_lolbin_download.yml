@@ -1,0 +1,31 @@
+title: Windows Tool Used To Download A File
+id: 54b5e8b2-9614-4cf9-9e92-149dfbd8be77
+status: experimental
+description: certutil, bitsadmin or a script host fetching a file from the internet - living off the land to bring in the next stage.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.command-and-control
+    - attack.t1105
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    certutil:
+        Image|endswith: '\certutil.exe'
+        CommandLine|windash|contains:
+            - '-urlcache'
+            - '-verifyctl'
+    bitsadmin:
+        Image|endswith: '\bitsadmin.exe'
+        CommandLine|contains: '/transfer'
+    script_download:
+        CommandLine|contains:
+            - 'DownloadFile('
+            - 'DownloadString('
+            - 'Invoke-WebRequest'
+            - 'Start-BitsTransfer'
+    condition: 1 of them
+falsepositives:
+    - Administrators fetching tools
+level: high

@@ -1,0 +1,23 @@
+title: Script Tampering With AMSI
+id: 60e87c7f-bf4f-4d62-a66f-9981d979f43c
+status: experimental
+description: A script (as AMSI saw it, deobfuscated) that disables the Antimalware Scan Interface before running its real payload.
+author: WinBox
+date: 2026-12-14
+tags:
+    - attack.defense-evasion
+    - attack.t1562.001
+logsource:
+    category: ps_script
+    product: windows
+detection:
+    selection:
+        ScriptBlockText|contains:
+            - 'AmsiUtils'
+            - 'amsiInitFailed'
+            - 'AmsiScanBuffer'
+            - 'amsiContext'
+    condition: selection
+falsepositives:
+    - Security research scripts
+level: high

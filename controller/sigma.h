@@ -57,6 +57,12 @@ private:
 };
 
 // WinBox's session -> Sigma events: events.jsonl plus the scripts AMSI saw (evidence\scripts).
-// The root process (started by WinBox, not by an event) is given explicitly.
+// The root process (started by WinBox, not by an event) is given explicitly - the parent of what
+// it starts. rootEvent: its own start is a process_creation too. Only when WinBox opened a document
+// with an application (Word, Reader ...) - how a victim opens it; where the analyst keeps a sample
+// is not the sample's behaviour.
 std::vector<SigmaEvent> SigmaEventsFromSession(const std::wstring& sessionDir, unsigned long rootPid, const std::wstring& rootImage,
-                                               const std::wstring& rootCommandLine);
+                                               const std::wstring& rootCommandLine, bool rootEvent = true);
+// The same for events.jsonl's text (no scripts) - what the fuzzer feeds.
+std::vector<SigmaEvent> SigmaEventsFromText(const std::string& jsonl, unsigned long rootPid, const std::wstring& rootImage,
+                                            const std::wstring& rootCommandLine, bool rootEvent = true);

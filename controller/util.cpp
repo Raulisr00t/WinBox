@@ -243,7 +243,8 @@ bool WriteWholeFile(const std::wstring& path, const void* data, size_t size)
 
 bool ReadWholeFile(const std::wstring& path, std::string* out)
 {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    // files still open for writing (the live events.jsonl) can be read too
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
     LARGE_INTEGER size{};

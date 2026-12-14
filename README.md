@@ -456,7 +456,7 @@ WinBox's events become Sigma's Windows log sources:
 
 | `logsource: category` | Fields |
 |---|---|
-| `process_creation` | `Image`, `CommandLine`, `ParentImage`, `ParentCommandLine`, `ProcessId`, `ParentProcessId` (the sample's parent is Explorer, as when a user opens it) |
+| `process_creation` | `Image`, `CommandLine`, `ParentImage`, `ParentCommandLine`, `ProcessId`, `ParentProcessId` - everything the sample starts; the sample's own start only when an application opened it (a document in Word / Reader, parent Explorer) - where you keep a sample is not its behaviour |
 | `registry_set` / `registry_add` / `registry_delete` / `registry_event` | `TargetObject` (`HKLM\...`, `HKU\<sid>\...\<value>`), `Details` (string data, `DWORD (0x...)`), `EventType`, `Image` |
 | `file_event` / `file_delete` / `file_rename` | `TargetFilename` (`SourceFilename`), `Image` |
 | `image_load` | `ImageLoaded`, `Image` |

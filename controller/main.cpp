@@ -1009,9 +1009,20 @@ int wmain(int argc, wchar_t** argv)
         sigma.LoadDirectory(exeDir + L"\\rules\\sigma");
         if (sigma.Loaded() || !sigma.Skipped().empty()) {
             session.Flush();
-            const auto matches = sigma.Run(SigmaEventsFromSession(sdir, pi.dwProcessId, program, cmd));
+            // the sample as the user has it: WinBox's neutral copy (%TEMP%\<random>\) is not where it
+            // came from, and rules about programs running from %TEMP% must not fire on every analysis
+            std::wstring rootImage = program, rootCmd = cmd;
+            const bool copied = StartsWithI(program, workDir + L"\\");
+            if (copied) {
+                rootImage = original;
+                for (size_t p; (p = rootCmd.find(program)) != std::wstring::npos;)
+                    rootCmd.replace(p, program.size(), original);
+            }
+            // the sample's own start is judged only when an application opened it (a document)
+            const bool openedByApp = !copied && _wcsicmp(program.c_str(), original.c_str()) != 0;
+            const auto matches = sigma.Run(SigmaEventsFromSession(sdir, pi.dwProcessId, rootImage, rootCmd, openedByApp));
             for (const auto& m : matches)
-                session.ExternalIndicator(L"Sigma", L"Sigma: " + WideFromUtf8(m.title) + L" [" + WideFromUtf8(m.level) + L", " +
+                session.ExternalIndicator(L"Sigma", WideFromUtf8(m.title) + L" [" + WideFromUtf8(m.level) + L", " +
                                                         std::to_wstring(m.count) + L" event(s)] - " + WideFromUtf8(m.example),
                                           m.attack.c_str(), m.severity, m.pid);
             std::wstring note = L"Sigma: " + std::to_wstring(sigma.Loaded()) + L" rule(s) run, " + std::to_wstring(matches.size()) + L" matched";
