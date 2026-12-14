@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinBox - architecture</title>
+<style>
+:root{--bg:#0f1419;--panel:#161d25;--line:#2a3542;--text:#d8dee6;--muted:#8a97a6;--host:#5b8def;--vm:#a77bf3;--box:#3fb68b;--sensor:#e0a33a;--net:#e2615c;--code:#1c2530}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
+main{max-width:1120px;margin:0 auto;padding:40px 28px 80px}
+h1{font-size:30px;margin:0 0 4px}h2{font-size:21px;margin:44px 0 12px;padding-top:10px;border-top:1px solid var(--line)}
+h3{font-size:16px;margin:22px 0 8px}
+p{margin:8px 0}.muted{color:var(--muted)}
+code{font-family:Consolas,"Cascadia Mono",monospace;font-size:13px;background:var(--code);padding:1px 5px;border-radius:4px}
+nav{display:flex;flex-wrap:wrap;gap:6px 14px;margin:18px 0 6px;font-size:14px}nav a{color:var(--host);text-decoration:none}
+table{width:100%;border-collapse:collapse;font-size:14px;margin:10px 0}
+th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px 18px;margin:12px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);margin-right:4px}
+.ok{color:#3fb68b;border-color:#2c6b55}.todo{color:#e0a33a;border-color:#7a5b23}.no{color:#e2615c;border-color:#7d3836}
+svg{width:100%;height:auto;display:block}
+svg text{font-family:"Segoe UI",system-ui,sans-serif;fill:var(--text)}
+.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:16px;font-size:13px;color:var(--muted)}
+.legend i{width:12px;height:12px;border-radius:3px;display:inline-block}
+ol li,ul li{margin:4px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>WinBox - architecture</h1>
+<p class="muted">A Windows malware-analysis sandbox: a disposable Hyper-V micro-VM, a user-mode container inside it, a syscall sensor in every sandboxed process, a simulated internet, and an analysis pipeline. As of 2026-12-14.</p>
+<nav>
+<a href="#tiers">Isolation tiers</a><a href="#overview">Overview</a><a href="#microvm">Micro-VM</a><a href="#container">Container</a>
+<a href="#sensor">Sensor</a><a href="#fakenet">Fake internet</a><a href="#pipeline">Analysis pipeline</a><a href="#image">Guest image</a>
+<a href="#flow">One analysis</a><a href="#trust">Trust boundaries</a><a href="#quality">Testing</a><a href="#status">Status</a><a href="#layout">Code layout</a>
+</nav>
+
+<!-- ================================================================== tiers -->
+<h2 id="tiers">Isolation tiers</h2>
+<p>WinBox uses the strongest isolation the machine supports and every report states which tier protected the run (<code>report.json</code> &rarr; <code>isolation</code>), and why not more.</p>
+<table>
+<tr><th>Tier</th><th>When</th><th>Protects with</th></tr>
+<tr><td><b>micro-VM + container</b></td><td>hardware virtualization, Hyper-V or Virtual Machine Platform, the image built by <code>winbox_image</code>, WinBox run as administrator</td><td>a disposable Hyper-V VM created by WinBox itself (Host Compute Service), with the whole container inside it</td></tr>
+<tr><td><b>container</b></td><td>every other Windows 10 / 11 (Home, inside other VMs, no admin rights)</td><td>AppContainer, job object, private desktop, copy-on-write files and registry, the sensor</td></tr>
+</table>
+<p class="muted">When the micro-VM is not possible, the console and report give the reason and the fix: the machine is itself a VM (needs nested virtualization), VT-x / AMD-V off in firmware, Virtual Machine Platform missing, no image, not elevated.</p>
+
+<!-- ================================================================== overview -->
+<h2 id="overview">Overview</h2>
+<div class="legend"><span><i style="background:var(--host)"></i>host</span><span><i style="background:var(--vm)"></i>micro-VM</span><span><i style="background:var(--box)"></i>container</span><span><i style="background:var(--sensor)"></i>sensor</span><span><i style="background:var(--net)"></i>fake internet</span></div>
+<div class="card">
+<svg viewBox="0 0 1060 640" role="img" aria-label="WinBox overview">
+  <defs><marker id="a" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#8a97a6"/></marker></defs>
+  <!-- host -->
+  <rect x="10" y="10" width="1040" height="620" rx="12" fill="none" stroke="#5b8def" stroke-width="2"/>
+  <text x="28" y="38" font-size="16" font-weight="600" fill="#5b8def">HOST - the analyst's Windows</text>
+  <rect x="28" y="52" width="300" height="118" rx="8" fill="#1b2638" stroke="#5b8def"/>
+  <text x="44" y="76" font-size="14" font-weight="600">winbox.exe (elevated broker)</text>
+  <text x="44" y="98" font-size="12.5" fill="#b9c4d0">HCS: create / start / terminate the VM</text>
+  <text x="44" y="116" font-size="12.5" fill="#b9c4d0">virtdisk: a differencing disk per run</text>
+  <text x="44" y="134" font-size="12.5" fill="#b9c4d0">connects the Hyper-V socket, hands it over</text>
+  <text x="44" y="152" font-size="12.5" fill="#b9c4d0">never reads what the guest sends</text>
+  <rect x="350" y="52" width="320" height="118" rx="8" fill="#1b2638" stroke="#5b8def"/>
+  <text x="366" y="76" font-size="14" font-weight="600">winbox --vm-session (unprivileged)</text>
+  <text x="366" y="98" font-size="12.5" fill="#b9c4d0">Administrators deny-only, no privileges, medium IL</text>
+  <text x="366" y="116" font-size="12.5" fill="#b9c4d0">console, download relay, validated session files</text>
+  <text x="366" y="134" font-size="12.5" fill="#b9c4d0">job: one process, no children, 4 GB</text>
+  <text x="366" y="152" font-size="12.5" fill="#b9c4d0">records the analysis database</text>
+  <rect x="692" y="52" width="340" height="118" rx="8" fill="#1b2638" stroke="#5b8def"/>
+  <text x="708" y="76" font-size="14" font-weight="600">Host services</text>
+  <text x="708" y="98" font-size="12.5" fill="#b9c4d0">real-download fetcher: public internet only</text>
+  <text x="708" y="116" font-size="12.5" fill="#b9c4d0">winbox.db (SQLite): hashes, analyses, IOCs</text>
+  <text x="708" y="134" font-size="12.5" fill="#b9c4d0">sessions: reports, evidence, screenshots, pcap</text>
+  <text x="708" y="152" font-size="12.5" fill="#b9c4d0">REST API (127.0.0.1), batch, diff, lookups</text>
+  <line x1="328" y1="111" x2="350" y2="111" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#a)"/>
+  <line x1="670" y1="111" x2="692" y2="111" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#a)"/>
+  <!-- hvsocket -->
+  <line x1="510" y1="170" x2="510" y2="226" stroke="#a77bf3" stroke-width="2.5" stroke-dasharray="6 4"/>
+  <text x="522" y="203" font-size="12.5" fill="#c9b2f7">Hyper-V socket over VMBus - the only channel (host admins only)</text>
+  <!-- vm -->
+  <rect x="28" y="226" width="1004" height="386" rx="10" fill="none" stroke="#a77bf3" stroke-width="2"/>
+  <text x="44" y="252" font-size="15" font-weight="600" fill="#a77bf3">MICRO-VM - disposable: no NIC, no shares, no display; resumed from a saved warm state</text>
+  <rect x="44" y="266" width="300" height="88" rx="8" fill="#251d38" stroke="#a77bf3"/>
+  <text x="60" y="290" font-size="14" font-weight="600">winbox_guest.exe (agent)</text>
+  <text x="60" y="311" font-size="12.5" fill="#cbbbe8">files in, console out, downloads relayed,</text>
+  <text x="60" y="329" font-size="12.5" fill="#cbbbe8">session out file by file; sets the clock</text>
+  <rect x="362" y="266" width="320" height="88" rx="8" fill="#251d38" stroke="#a77bf3"/>
+  <text x="378" y="290" font-size="14" font-weight="600">winbox.exe --no-vm (guest controller)</text>
+  <text x="378" y="311" font-size="12.5" fill="#cbbbe8">pipe server, rules, Sigma, YARA, evidence,</text>
+  <text x="378" y="329" font-size="12.5" fill="#cbbbe8">kernel view (ETW), screenshots, reports</text>
+  <line x1="344" y1="310" x2="362" y2="310" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#a)"/>
+  <!-- container -->
+  <rect x="44" y="372" width="972" height="224" rx="10" fill="none" stroke="#3fb68b" stroke-width="2"/>
+  <text x="60" y="396" font-size="14" font-weight="600" fill="#3fb68b">CONTAINER - AppContainer (random SID, no capabilities) + job + private desktop + copy-on-write files and registry</text>
+  <rect x="60" y="410" width="440" height="170" rx="8" fill="#1a2c27" stroke="#3fb68b"/>
+  <text x="76" y="434" font-size="14" font-weight="600">sample.exe and every child</text>
+  <rect x="76" y="446" width="408" height="120" rx="7" fill="#2f2716" stroke="#e0a33a"/>
+  <text x="92" y="470" font-size="13.5" font-weight="600" fill="#f0c271">winbox_hook.dll - the sensor</text>
+  <text x="92" y="491" font-size="12.5" fill="#e6d3ad">loaded before the first instruction (import table)</text>
+  <text x="92" y="509" font-size="12.5" fill="#e6d3ad">~2,000 syscall stubs patched; bypass monitor</text>
+  <text x="92" y="527" font-size="12.5" fill="#e6d3ad">COW isolation, anti-evasion, WMI broker, AMSI</text>
+  <text x="92" y="545" font-size="12.5" fill="#e6d3ad">self-protection; events over a named pipe</text>
+  <rect x="520" y="410" width="480" height="170" rx="8" fill="#2f1b1b" stroke="#e2615c"/>
+  <text x="536" y="434" font-size="14" font-weight="600" fill="#f08d89">winbox_fakenet.exe - the simulated internet</text>
+  <text x="536" y="458" font-size="12.5" fill="#efc1bf">DNS (DGA names get NXDOMAIN), HTTP, TLS 1.3 / 1.2</text>
+  <text x="536" y="476" font-size="12.5" fill="#efc1bf">(per-run certificates, JA3), SMTP, FTP / IRC greetings</text>
+  <text x="536" y="494" font-size="12.5" fill="#efc1bf">raw TCP / UDP capture, traffic.pcap</text>
+  <text x="536" y="512" font-size="12.5" fill="#efc1bf">real FILE downloads: asked of the controller -</text>
+  <text x="536" y="530" font-size="12.5" fill="#efc1bf">fetched by the host, public internet only</text>
+  <text x="536" y="548" font-size="12.5" fill="#efc1bf">everything else (C2, uploads) stays simulated</text>
+  <line x1="500" y1="495" x2="520" y2="495" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#a)"/>
+  <line x1="280" y1="446" x2="480" y2="354" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="300" y="398" font-size="11.5" fill="#8a97a6" transform="rotate(-25 300 398)">events / evidence</text>
+</svg>
+</div>
+<p class="muted">Without the micro-VM the same picture holds with the purple layer removed: <code>winbox.exe</code> on the host runs the container directly, and the fetcher, database and reports are local.</p>
+
+<!-- ================================================================== microvm -->
+<h2 id="microvm">Level 1 - the micro-VM <span class="muted" style="font-size:14px">controller/microvm.cpp, controller/vmrecv.cpp, guest/agent.cpp</span></h2>
+<div class="grid">
+<div class="card"><h3>Engine</h3><p>Windows' Host Compute Service (<code>computecore.dll</code>), the API under Windows Sandbox, WSL 2 and Hyper-V containers. WinBox writes the VM document itself - no other virtualization product. UEFI, 4 vCPU, 4 GB (overcommitted), one SCSI disk; the firmware serial is the image's own.</p></div>
+<div class="card"><h3>Disposable</h3><p>A new differencing VHDX per analysis on the read-only base image; <code>ShouldTerminateOnLastHandleClosed</code>; the VM and its disk are destroyed after the run. <code>microvm.json</code> records the start path and timings.</p></div>
+<div class="card"><h3>Warm start</h3><p>Image preparation saves the running, logged-on VM (<code>base.vmrs</code>). Each analysis resumes it on its new disk instead of booting; the host sets the guest's clock. A warm state that no longer matches its image (<code>base.json</code> fingerprints) is never resumed - WinBox boots instead.</p></div>
+<div class="card"><h3>One channel</h3><p>A Hyper-V socket over VMBus, connectable only by SYSTEM / administrators on the host. Framed protocol (<code>common/wb_vmproto.h</code>): HELLO, CLOCK, PUT, RUN, OUT, FETCH / FETCHED, EXIT, FILE_BEGIN / FILE, DONE, ERROR.</p></div>
+<div class="card"><h3>Privilege split</h3><p>The elevated WinBox only creates, connects and destroys the VM. The connected socket goes (<code>WSADuplicateSocket</code>) to <code>winbox --vm-session</code>: the same user with Administrators deny-only, no privileges, medium integrity, in a one-process job. It handles everything the guest sends.</p></div>
+<div class="card"><h3>Validated session</h3><p>The session returns file by file. Every name is checked (<code>vmrecv.h</code>): no <code>..</code>, absolute paths, drive letters, <code>:</code> streams, device names, control or wildcard characters, links, existing files; size and count limits. One bad entry refuses the whole session.</p></div>
+</div>
+
+<!-- ================================================================== container -->
+<h2 id="container">Level 2 - the container <span class="muted" style="font-size:14px">controller/main.cpp, desktop.cpp, hook/isolation.cpp</span></h2>
+<table>
+<tr><th>Layer</th><th>What it does</th></tr>
+<tr><td>AppContainer</td><td>A random container SID per run, no capabilities: no network, no user files, no devices. Access is granted only to the sensor, the sample copy and the session folders, and revoked afterwards.</td></tr>
+<tr><td>Job object</td><td>Kills the whole tree on timeout; limits process count; blocks desktop switching, display settings, global atoms, shutdown and clipboard reads; reports crashes.</td></tr>
+<tr><td>Private desktop</td><td>The sample's windows live on <code>WinSta0\WinBox_*</code>, never shown (Ctrl+Alt+B to look). Console programs get a headless pseudoconsole (<code>console.txt</code>). Screenshots are drawn from it.</td></tr>
+<tr><td>Copy-on-write files</td><td>Writes go to <code>&lt;session&gt;\fs</code>; listings are merged; deletes only marked; overwrites keep the old version. A clean view hides the analyst's own files.</td></tr>
+<tr><td>Copy-on-write registry</td><td>A shadow key with tombstones; handles opened earlier follow the key into the shadow.</td></tr>
+<tr><td>Neutral location</td><td>The sample runs from a copy in <code>%TEMP%\&lt;random&gt;</code>, never from the analyst's folder. Documents open in the real application when installed (Word, Excel, Reader ... from App Paths).</td></tr>
+</table>
+
+<!-- ================================================================== sensor -->
+<h2 id="sensor">The sensor - winbox_hook.dll / winbox_hook32.dll <span class="muted" style="font-size:14px">hook/</span></h2>
+<table>
+<tr><th>Part</th><th>What it does</th></tr>
+<tr><td>Injection</td><td>Added to the import table before the first instruction runs (before TLS callbacks); children injected while suspended; 32- and 64-bit.</td></tr>
+<tr><td>Syscall engine</td><td>Every <code>Nt*</code>, <code>NtUser*</code>, <code>NtGdi*</code> stub (~2,000) patched with one atomic 8-byte store; trampolines re-issue <code>syscall</code> from inside ntdll / win32u.</td></tr>
+<tr><td>Detours</td><td>Files, registry, processes, memory, system, network: decode, apply copy-on-write, redirect connections to the fake internet, cap sleeps (clocks warped to match), track injection / unpacking / hollowing. Every other syscall is traced.</td></tr>
+<tr><td>Bypass monitor</td><td>x64: the instrumentation callback catches direct and indirect syscalls; x86: the WoW64 gate. A watchdog checks the patches.</td></tr>
+<tr><td>Self-protection</td><td>Refuses making the sensor writable, writing, freeing or unmapping it, or suspending / killing its threads.</td></tr>
+<tr><td>Anti-evasion</td><td>Believable hardware, VM traces (VMware, VirtualBox, QEMU, Parallels, Hyper-V) masked, per-run identity, a simulated user who reads a dialog for 1.5 - 3.5 s before answering, WMI answered by an emulated Dell desktop.</td></tr>
+<tr><td>Evidence triggers</td><td>Memory dumps of private executable memory, decrypted buffers, AMSI content (deobfuscated scripts).</td></tr>
+</table>
+
+<!-- ================================================================== fakenet -->
+<h2 id="fakenet">The fake internet - winbox_fakenet.exe <span class="muted" style="font-size:14px">fakenet/</span></h2>
+<p>Runs inside the same AppContainer. DNS answers every name with a stable public-looking address except random-looking (DGA) names; HTTP gives plausible stand-ins; TLS 1.3 / 1.2 terminates with per-run certificates the sandboxed programs are made to accept (crypt32 and Schannel) and records JA3; SMTP is a real dialogue so mailbox accounts become IOCs; everything is written to <code>net\traffic.pcap</code>.</p>
+<div class="card"><b>Real downloads, never into your network.</b> When a program downloads a file, the controller fetches it for real - <code>GET</code> / <code>HEAD</code> only, http(s), internet names only, every resolved address public (no loopback, private, CGNAT, link-local / cloud metadata, documentation, multicast; IPv6 included), redirects checked hop by hop, the connected peer checked again (DNS rebinding), no cookies or Windows credentials. In the micro-VM the host applies this, with a per-run budget and a log (<code>relay.jsonl</code>). C2 traffic always stays simulated.</div>
+
+<!-- ================================================================== pipeline -->
+<h2 id="pipeline">The analysis pipeline <span class="muted" style="font-size:14px">controller/</span></h2>
+<div class="card">
+<svg viewBox="0 0 1060 260" role="img" aria-label="analysis pipeline">
+  <defs><marker id="b" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#8a97a6"/></marker></defs>
+  <g font-size="12.5">
+  <rect x="10" y="20" width="170" height="64" rx="8" fill="#2f2716" stroke="#e0a33a"/><text x="24" y="46" font-weight="600">sensor events</text><text x="24" y="66" fill="#b9c4d0">pipe, validated</text>
+  <rect x="10" y="100" width="170" height="64" rx="8" fill="#1b2638" stroke="#5b8def"/><text x="24" y="126" font-weight="600">kernel view (ETW)</text><text x="24" y="146" fill="#b9c4d0">when elevated</text>
+  <rect x="10" y="180" width="170" height="64" rx="8" fill="#1b2638" stroke="#5b8def"/><text x="24" y="206" font-weight="600">screenshots</text><text x="24" y="226" fill="#b9c4d0">private desktop</text>
+  <rect x="230" y="20" width="200" height="224" rx="8" fill="#1b2638" stroke="#5b8def"/><text x="246" y="46" font-weight="600">session.cpp</text>
+  <text x="246" y="70" fill="#b9c4d0">events.jsonl</text><text x="246" y="90" fill="#b9c4d0">process tree, behaviour graph</text><text x="246" y="110" fill="#b9c4d0">rules (single + sequence)</text><text x="246" y="130" fill="#b9c4d0">honeytokens, ransomware</text><text x="246" y="150" fill="#b9c4d0">evidence requests</text>
+  <rect x="480" y="20" width="250" height="224" rx="8" fill="#1b2638" stroke="#5b8def"/><text x="496" y="46" font-weight="600">end of run</text>
+  <text x="496" y="70" fill="#b9c4d0">kernel cross-check (unseen processes)</text><text x="496" y="90" fill="#b9c4d0">Sigma rules (rules\sigma\*.yml)</text><text x="496" y="110" fill="#b9c4d0">evidence: dumps, PE rebuild, YARA</text><text x="496" y="130" fill="#b9c4d0">config extraction (Cobalt Strike ...)</text><text x="496" y="150" fill="#b9c4d0">network: beaconing, DNS tunnels</text><text x="496" y="170" fill="#b9c4d0">score and verdict</text>
+  <rect x="780" y="20" width="270" height="110" rx="8" fill="#1b2638" stroke="#5b8def"/><text x="796" y="46" font-weight="600">reports</text><text x="796" y="70" fill="#b9c4d0">report.html (filmstrip, kill chain)</text><text x="796" y="90" fill="#b9c4d0">report.json, iocs.txt, STIX, MISP</text><text x="796" y="110" fill="#b9c4d0">traffic.pcap, kernel.jsonl</text>
+  <rect x="780" y="140" width="270" height="104" rx="8" fill="#1b2638" stroke="#5b8def"/><text x="796" y="166" font-weight="600">winbox.db</text><text x="796" y="188" fill="#b9c4d0">MD5 / SHA-1 / SHA-256, analyses,</text><text x="796" y="206" fill="#b9c4d0">IOCs linked to samples; known</text><text x="796" y="224" fill="#b9c4d0">samples answered in milliseconds</text>
+  <line x1="180" y1="52" x2="230" y2="52" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#b)"/>
+  <line x1="180" y1="132" x2="480" y2="80" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#b)"/>
+  <line x1="180" y1="212" x2="780" y2="100" stroke="#8a97a6" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#b)"/>
+  <line x1="430" y1="132" x2="480" y2="132" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#b)"/>
+  <line x1="730" y1="75" x2="780" y2="75" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#b)"/>
+  <line x1="730" y1="192" x2="780" y2="192" stroke="#8a97a6" stroke-width="1.5" marker-end="url(#b)"/>
+  </g>
+</svg>
+</div>
+<table>
+<tr><th>Detection source</th><th>Where</th><th>Becomes</th></tr>
+<tr><td>Detection rules</td><td><code>rules\*.rules</code></td><td>indicators while the sample runs (single events and sequences)</td></tr>
+<tr><td>Sigma</td><td><code>rules\sigma\*.yml</code> - own and community rules</td><td>indicators at the end; process, registry, file, image load, DNS, network, PowerShell script (from AMSI)</td></tr>
+<tr><td>YARA</td><td><code>rules\*.yar</code> - built-in engine</td><td>matches on dumps, buffers, dropped files, downloads</td></tr>
+<tr><td>Kernel view</td><td>ETW (Kernel-Process / File / Registry / Network)</td><td>"ran without WinBox's sensor" when the kernel saw a process the sensor did not</td></tr>
+<tr><td>Database</td><td><code>%LOCALAPPDATA%\WinBox\winbox.db</code></td><td>"seen in other samples" for shared IOCs; <code>winbox &lt;hash|ioc&gt;</code> lookups; <code>GET /lookup</code></td></tr>
+</table>
+
+<!-- ================================================================== image -->
+<h2 id="image">The guest image - winbox_image.exe <span class="muted" style="font-size:14px">image/, guest/firstlogon.cpp</span></h2>
+<ol>
+<li><b>Disk</b> - a new dynamic VHDX (GPT: EFI, MSR, Windows); the only disk the tool partitions.</li>
+<li><b>Windows</b> - the best edition on the media (Enterprise LTSC &gt; IoT LTSC &gt; Enterprise &gt; Pro), applied with WIMGAPI, made bootable.</li>
+<li><b>Offline curation</b> - quiet (no indexing, telemetry, updates, background apps), safe (Defender's cloud and sample submission off from the first boot), scrubbed (Hyper-V integration services that leave traces off).</li>
+<li><b>Real applications</b> - offline installers (MSI, known EXE switches, <code>.args</code> files, Office Deployment Tool, MSIX) installed at the first logon; recorded in the manifest.</li>
+<li><b>First logon</b> (<code>winbox_guest --first-logon</code>) - a lived-in profile whose file names and dates agree, months-old install date, Defender running but excluded (admin-only key), the agent as an elevated logon task, the password-bearing setup files removed.</li>
+<li><b>Prepare</b> - first boot, then a second boot saved as the warm state.</li>
+<li><b>Manifest</b> - <code>base.json</code>: edition, build, evaluation expiry, identity, firmware serial, SHA-256 and fingerprints.</li>
+</ol>
+<p class="muted">No scripts anywhere: the builder and the guest setup are compiled C++ using Windows' own APIs and tools.</p>
+
+<!-- ================================================================== flow -->
+<h2 id="flow">One analysis, end to end</h2>
+<ol>
+<li><code>winbox sample.exe</code> - a known sample (same build, same rules) is answered from the database at once; otherwise:</li>
+<li>Micro-VM available? A differencing disk, resume the warm state, connect the agent, hand the socket to the unprivileged session process. (Otherwise step 4 on this machine.)</li>
+<li>WinBox and the sample go to the agent, which starts <code>winbox.exe --no-vm</code>.</li>
+<li>The controller creates the session, AppContainer, job, private desktop, shadow registry key and fake internet; the kernel view and the screen recorder start.</li>
+<li>The sample starts suspended, the sensor enters its import table, it runs with every syscall instrumented; children are followed.</li>
+<li>Events stream in; memory, buffers and scripts are captured; real downloads go through the host's policy.</li>
+<li>End: dropped files, YARA, config extraction, kernel cross-check, Sigma, network analysis, verdict, reports.</li>
+<li>The session returns file by file (validated), is recorded in the database, and the VM and its disk are destroyed.</li>
+</ol>
+
+<!-- ================================================================== trust -->
+<h2 id="trust">Trust boundaries</h2>
+<table>
+<tr><th>Boundary</th><th>Enforced by</th></tr>
+<tr><td>Sample &rarr; its own process</td><td>Sensor detours and self-protection (user mode: visible to a determined sample) - backed by the kernel view</td></tr>
+<tr><td>Sample &rarr; machine</td><td>AppContainer, job, copy-on-write files and registry, clean view</td></tr>
+<tr><td>Sample &rarr; network</td><td>No network capability; the fake internet; real file downloads only through the controller's public-internet policy</td></tr>
+<tr><td>Sandbox &rarr; controller</td><td>Every pipe message validated; sender PIDs from the kernel; evidence read by the controller from outside</td></tr>
+<tr><td>Guest &rarr; host</td><td>No NIC or shares; one Hyper-V socket for host admins; a disposable disk; guest data handled only by an unprivileged process; session names and sizes validated; download relay budgeted and logged</td></tr>
+</table>
+
+<!-- ================================================================== quality -->
+<h2 id="quality">Testing and engineering quality</h2>
+<table>
+<tr><th>What</th><th>How</th></tr>
+<tr><td>Behaviour suite</td><td>~200 expected results (local <code>tests\run_tests.ps1</code>): 64/32-bit samples, evasion tests, scripts and documents, batch, API, Sigma, database, micro-VM protocol over loopback, image builder parts</td></tr>
+<tr><td>Fuzzing</td><td>Nine libFuzzer targets with AddressSanitizer (<code>fuzz/</code>, <code>-DWINBOX_FUZZ=ON</code>): TLS, YARA, rules, config extractor, Sigma rules and events, session names, WIM XML</td></tr>
+<tr><td>AddressSanitizer</td><td>The controller, image builder, agent and self-tests (<code>-DWINBOX_ASAN=ON</code>); the suite runs against it</td></tr>
+<tr><td>Protocol attacks</td><td><code>proto_fuzz</code> forges events and hostile messages from inside the sandbox</td></tr>
+</table>
+
+<!-- ================================================================== status -->
+<h2 id="status">Status</h2>
+<table>
+<tr><th>Area</th><th>State</th></tr>
+<tr><td>Container, sensor, fake internet, pipeline, reports, database, Sigma, screenshots</td><td><span class="tag ok">tested here</span></td></tr>
+<tr><td>Micro-VM document, agent protocol, privilege split, session validation, download policy</td><td><span class="tag ok">tested here</span> (over loopback, not VMBus)</td></tr>
+<tr><td>HCS calls, VMBus socket, warm resume, image build on real Hyper-V</td><td><span class="tag todo">needs a Hyper-V host</span></td></tr>
+<tr><td>Kernel view (live ETW session)</td><td><span class="tag todo">needs an elevated run</span> (cross-check logic tested)</td></tr>
+<tr><td>Crash dumps and WinBox's own structured log</td><td><span class="tag todo">in progress</span></td></tr>
+<tr><td>Signing / release / SBOM, CI, warm VM pool, guest kernel driver</td><td><span class="tag no">planned</span></td></tr>
+</table>
+
+<!-- ================================================================== layout -->
+<h2 id="layout">Code layout</h2>
+<table>
+<tr><th>Folder</th><th>Produces</th><th>Highlights</th></tr>
+<tr><td><code>controller/</code></td><td>winbox.exe</td><td>main, session, evidence, rules, sigma, yara, config, report, stix, db, fetch, microvm, vmrecv, etw, screens, desktop, hosts, batch, server, diff</td></tr>
+<tr><td><code>hook/</code></td><td>winbox_hook.dll, winbox_hook32.dll</td><td>engine, detours_*, generic, isolation, monitor, selfprotect, exports, amsi, wmi / wmibroker, timewarp, hwprofile, identity, user</td></tr>
+<tr><td><code>fakenet/</code></td><td>winbox_fakenet.exe</td><td>DNS, HTTP, TLS, SMTP, pcap</td></tr>
+<tr><td><code>guest/</code></td><td>winbox_guest.exe</td><td>agent (Hyper-V socket), first logon</td></tr>
+<tr><td><code>image/</code></td><td>winbox_image.exe</td><td>disk, WIMGAPI, offline curation, manifest</td></tr>
+<tr><td><code>common/</code></td><td>-</td><td>pipe and VM protocols, injector, shared definitions</td></tr>
+<tr><td><code>rules/</code></td><td>-</td><td>default.rules, default.yar, sigma/*.yml</td></tr>
+<tr><td><code>fuzz/</code></td><td>fuzz_*.exe</td><td>libFuzzer targets</td></tr>
+</table>
+</main>
+</body>
+</html>

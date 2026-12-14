@@ -535,6 +535,37 @@ and 1 per low indicator (capped at 100): ≥ 50 *malicious behaviour*, ≥ 20 *s
 
 ## Testing
 
+### AddressSanitizer and fuzzing
+
+WinBox's controller parses what malware controls - the sensor's messages, the fake internet's
+traffic, files and reports coming back from the micro-VM, rules - so it is also built and tested
+under **AddressSanitizer**, and every parser of untrusted input has a **libFuzzer** target
+(`fuzz\fuzz_targets.cpp`), both with the MSVC toolchain, in their own build folders:
+
+```bat
+cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DWINBOX_ASAN=ON   &  cmake --build build-asan
+cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Release -DWINBOX_FUZZ=ON   &  cmake --build build-fuzz
+```
+
+(from a Visual Studio developer prompt). `build-asan` instruments the controller, `winbox_image`,
+the guest agent and the self-tests - never the sensor, which runs inside arbitrary processes - and
+the whole suite runs against it: `tests\run_tests.ps1 -Bin build-asan\bin` (copy the 32-bit
+sensor and samples from `build\bin`). `build-fuzz` builds nine coverage-guided fuzzers:
+
+| Target | Parser |
+|---|---|
+| `fuzz_tls` | the fake internet's TLS server (TLS 1.3 / 1.2 handshakes from the client) |
+| `fuzz_yara_rules`, `fuzz_yara_scan` | the YARA-lite compiler; the shipped rules over hostile data |
+| `fuzz_rules` | the detection-rules parser |
+| `fuzz_config` | the configuration extractor (Cobalt Strike, Base64, XOR, URLs ...) |
+| `fuzz_sigma_rule`, `fuzz_sigma_events` | the Sigma compiler (YAML, modifiers, conditions); events.jsonl as Sigma events |
+| `fuzz_session_name` | names of files coming back from the micro-VM - an accepted name must be safe (checked invariants) |
+| `fuzz_wim_xml` | a WIM's description -> editions, the choice, the unattend file, the manifest |
+
+Run one for as long as you like - `build-fuzz\bin\fuzz_sigma_rule.exe corpus\ rules\sigma -max_total_time=3600`
+- or let the suite run each for a few seconds (it does when `build-fuzz` exists). A crash, a
+sanitizer report, a hang or a broken invariant fails, and the input is kept for reproduction.
+
 | Program | Purpose |
 |---|---|
 | `behavior_sample.exe` | Benign program performing classic malware behaviour (drops, registry, VM checks, shellcode, direct syscall, unhooking, dropper chain) |
