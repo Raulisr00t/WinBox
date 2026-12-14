@@ -1,5 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
-project(WinBox LANGUAGES CXX ASM_MASM)
+project(WinBox VERSION 1.0.0 LANGUAGES CXX ASM_MASM RC)
+
+# the build's commit (shown in version information and the release's SBOM; read at configure time)
+execute_process(COMMAND git rev-parse --short=10 HEAD WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                OUTPUT_VARIABLE WB_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT WB_COMMIT)
+    set(WB_COMMIT "unknown")
+endif()
+# Version information for WinBox's own tools. Not for the sensor, the fake internet or the stand-in
+# payload: those sit where a sample can read them, and "WinBox" in them would be a tell.
+function(wb_version target description)
+    set(WB_NAME ${target})
+    set(WB_DESCRIPTION "${description}")
+    configure_file(${CMAKE_SOURCE_DIR}/cmake/version.rc.in ${CMAKE_BINARY_DIR}/version/${target}.rc @ONLY)
+    target_sources(${target} PRIVATE ${CMAKE_BINARY_DIR}/version/${target}.rc)
+endfunction()
 
 
 set(CMAKE_CXX_STANDARD 17)
@@ -130,6 +145,7 @@ add_executable(winbox
     controller/etw.cpp
     controller/screens.cpp
     controller/sigma.cpp
+    controller/diag.cpp
     controller/db.cpp
     controller/hosts.cpp
     controller/diff.cpp
@@ -137,22 +153,22 @@ add_executable(winbox
 )
 target_compile_options(winbox PRIVATE /sdl /guard:cf)
 target_link_options(winbox PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT)
-target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintrust winhttp crypt32 winsqlite3 tdh windowscodecs)
+target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintrust winhttp crypt32 winsqlite3 tdh windowscodecs dbghelp)
 add_dependencies(winbox winbox_hook)
 
 # ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload
 # ---- the agent inside WinBox's micro-VM (built into the image by winbox_image.exe)
-add_executable(winbox_guest guest/agent.cpp guest/firstlogon.cpp)
+add_executable(winbox_guest guest/agent.cpp guest/firstlogon.cpp controller/diag.cpp)
 target_compile_options(winbox_guest PRIVATE /sdl /guard:cf)
 target_link_options(winbox_guest PRIVATE /guard:cf)
-target_link_libraries(winbox_guest PRIVATE ws2_32 ole32 oleaut32 wbemuuid taskschd netapi32 bcrypt uuid)
+target_link_libraries(winbox_guest PRIVATE ws2_32 ole32 oleaut32 wbemuuid taskschd netapi32 bcrypt uuid dbghelp)
 add_dependencies(winbox winbox_guest)
 
 # ---- the micro-VM image builder (administrator: it builds a bootable disk)
-add_executable(winbox_image image/main.cpp image/imagebuild.cpp controller/microvm.cpp controller/vmrecv.cpp controller/fetch.cpp controller/util.cpp)
+add_executable(winbox_image image/main.cpp image/imagebuild.cpp controller/microvm.cpp controller/vmrecv.cpp controller/fetch.cpp controller/util.cpp controller/diag.cpp)
 target_compile_options(winbox_image PRIVATE /sdl /guard:cf)
 target_link_options(winbox_image PRIVATE /guard:cf "/MANIFESTUAC:level='requireAdministrator'")
-target_link_libraries(winbox_image PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp virtdisk)
+target_link_libraries(winbox_image PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp virtdisk dbghelp)
 add_dependencies(winbox winbox_image)
 
 add_executable(winbox_fakenet fakenet/main.cpp fakenet/tls.cpp)
@@ -183,8 +199,8 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/behavior_sample.cpp")
     add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
                    controller/util.cpp)
     target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
-    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/vmrecv.cpp controller/etw.cpp controller/sigma.cpp controller/fetch.cpp controller/util.cpp image/imagebuild.cpp)
-    target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp tdh)
+    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/vmrecv.cpp controller/etw.cpp controller/sigma.cpp controller/fetch.cpp controller/util.cpp controller/diag.cpp image/imagebuild.cpp)
+    target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp tdh dbghelp)
     add_executable(proto_fuzz tests/proto_fuzz.cpp)
 endif()
 
@@ -229,3 +245,18 @@ if(WINBOX_FUZZ)
     wb_fuzz(fuzz_session_name   WB_FUZZ_SESSION_NAME   controller/vmrecv.cpp controller/util.cpp)
     wb_fuzz(fuzz_wim_xml        WB_FUZZ_WIM_XML        image/imagebuild.cpp controller/util.cpp)
 endif()
+
+# ---- version information, and the release: cmake --build build --target release (cmake/release.cmake)
+#   -DWINBOX_SIGN_THUMBPRINT=<thumbprint>   sign every binary with that certificate from the Windows store
+wb_version(winbox "WinBox - malware analysis sandbox")
+wb_version(winbox_image "WinBox micro-VM image builder")
+wb_version(winbox_guest "WinBox micro-VM guest agent")
+set(WINBOX_SIGN_THUMBPRINT "" CACHE STRING "Authenticode: thumbprint of the code-signing certificate (Windows certificate store)")
+set(WINBOX_TIMESTAMP_URL "http://timestamp.digicert.com" CACHE STRING "Authenticode: RFC 3161 timestamp server")
+find_program(WB_SIGNTOOL signtool HINTS "$ENV{WindowsSdkVerBinPath}/x64")
+add_custom_target(release
+    COMMAND ${CMAKE_COMMAND} -DBIN=${CMAKE_BINARY_DIR}/bin -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_SOURCE_DIR}/dist
+            -DVERSION=${PROJECT_VERSION} -DCOMMIT=${WB_COMMIT} -DSIGN_THUMBPRINT=${WINBOX_SIGN_THUMBPRINT}
+            -DTIMESTAMP_URL=${WINBOX_TIMESTAMP_URL} -DSIGNTOOL=${WB_SIGNTOOL} -P ${CMAKE_SOURCE_DIR}/cmake/release.cmake
+    DEPENDS winbox winbox_image winbox_guest winbox_hook winbox_fakenet winbox_fakepayload winbox_rules
+    VERBATIM)

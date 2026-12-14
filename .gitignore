@@ -3,6 +3,7 @@ build/
 build32/
 build-asan/
 build-fuzz/
+dist/
 tests/
 out/
 *.obj

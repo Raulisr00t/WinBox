@@ -533,6 +533,31 @@ and 1 per low indicator (capped at 100): ≥ 50 *malicious behaviour*, ≥ 20 *s
 
 ---
 
+## Release builds
+
+```bat
+build.cmd
+cmake --build build --target release          (from a Visual Studio developer prompt)
+```
+
+writes `dist\WinBox-<version>-x64\` and `dist\WinBox-<version>-x64.zip`: the programs (with the
+32-bit sensor), `rules\`, this README and `winbox_arch.html`, plus
+
+- **`SHA256SUMS.txt`** - every file's SHA-256;
+- **`sbom.cdx.json`** - a CycloneDX 1.5 software bill of materials: each binary with its SHA-256 and
+  signature state, the build commit, and no third-party components (WinBox uses Windows' own
+  libraries only: WinHTTP, winsqlite3, WIMGAPI, HCS, virtdisk, WIC, TDH);
+- **Authenticode signatures** when a code-signing certificate is configured:
+  `cmake -S . -B build -DWINBOX_SIGN_THUMBPRINT=<thumbprint>` signs every binary with that
+  certificate from the Windows certificate store (SHA-256, RFC 3161 timestamp from
+  `WINBOX_TIMESTAMP_URL`, DigiCert's by default) and verifies each signature - no key file or
+  password on any command line. Unsigned tools that inject DLLs are blocked or flagged by many
+  endpoint products; sign what you deploy.
+
+`winbox.exe`, `winbox_image.exe` and `winbox_guest.exe` carry version information (product,
+version, build commit). The sensor, the fake internet and the stand-in payload deliberately do
+not: a sample can read those files, and "WinBox" in them would give the sandbox away.
+
 ## Testing
 
 ### AddressSanitizer and fuzzing
@@ -657,6 +682,15 @@ sensor) - an inherent property of in-process user-mode monitoring.
 ---
 
 ## Troubleshooting
+
+**WinBox's own diagnostics.** Every WinBox program (`winbox`, `winbox_image`, the guest agent)
+keeps a structured log of what it did - analyses started and finished (sample, SHA-256, session,
+isolation, verdict, duration), micro-VM starts (warm / cold), failures, database errors, image
+builds - one JSON object per line in `%LOCALAPPDATA%\WinBox\logs\winbox-YYYYMMDD.jsonl` (kept 14
+days), and sends the same records to ETW (TraceLogging provider `WinBox`,
+`{7c1d6bd2-7c2a-5e0b-9f86-1f6c2f6f0d8a}`). If one of them ever crashes - an exception, a C++
+terminate, a CRT invalid parameter, a pure virtual call - it writes a minidump to
+`%LOCALAPPDATA%\WinBox\crashes\` and prints its path: attach it and the day's log to a bug report.
 
 - **A program behaves differently under WinBox.** Find the responsible hook with
   `set WINBOX_SKIP_HOOKS=NtCreateFile,NtOpenFile` (comma-separated syscall names left unhooked;

@@ -32,6 +32,7 @@
 #include "etw.h"
 #include "screens.h"
 #include "sigma.h"
+#include "diag.h"
 
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -402,7 +403,7 @@ static int RunVmSessionProcess(int argc, wchar_t** argv)
     if (DbRecord(sample, dir, DbEngineId(ExeDir()), &dberr))
         DbPrintShared(Sha256File(sample));
     else
-        fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str());
+        { fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str()); DiagLog(DiagLevel::Warning, "db.record", dberr); }
     fflush(stdout);
     return code;
 }
@@ -412,6 +413,7 @@ static YaraLite g_yara;    // built-in YARA rules (every rules\*.yar)
 
 int wmain(int argc, wchar_t** argv)
 {
+    DiagInit(L"winbox");  // crash dumps, WinBox's own log (diag.h)
     if (argc > 1 && wcscmp(argv[1], L"--console-relay") == 0)
         return RunConsoleRelay(argc, argv);
     if (argc == 4 && wcscmp(argv[1], L"--diff") == 0)
@@ -548,7 +550,7 @@ int wmain(int argc, wchar_t** argv)
             else if (DbRecord(sample, dir, engine, &dberr))
                 DbPrintShared(Sha256File(sample));
             else
-                fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str());
+                { fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str()); DiagLog(DiagLevel::Warning, "db.record", dberr); }
             return rc;
         }
     }
@@ -919,6 +921,9 @@ int wmain(int argc, wchar_t** argv)
         else if (o.session.console == ConsoleMode::Verbose)
             session.Note(L"kernel view: not available - " + why);
     }
+    const ULONGLONG analysisStart = GetTickCount64();
+    DiagLog(DiagLevel::Info, "analysis.start", L"analysing " + original,
+            {{"sample", original}, {"sha256", sampleSha}, {"session", sdir}, {"isolation", o.session.isolation}, {"pid", std::to_wstring(pi.dwProcessId)}});
     // what the sample shows on its (never displayed) desktop (screens.h)
     ScreenRecorder screens;
     screens.Start(desktop.Handle(), sdir);
@@ -1033,13 +1038,22 @@ int wmain(int argc, wchar_t** argv)
         }
     }
     session.Finish(original, sampleSha, exitCode, killed);
+    {
+        std::string rep;
+        ReadWholeFile(sdir + L"\\report.json", &rep);
+        const size_t v = rep.find("\"label\":\"");
+        const std::string verdict = v == std::string::npos ? "" : rep.substr(v + 9, rep.find('"', v + 9) - v - 9);
+        DiagLog(DiagLevel::Info, "analysis.end", L"finished " + original + L": " + WideFromUtf8(verdict),
+                {{"session", sdir}, {"verdict", WideFromUtf8(verdict)}, {"exit_code", std::to_wstring(exitCode)},
+                 {"killed", killed ? L"true" : L"false"}, {"seconds", std::to_wstring((GetTickCount64() - analysisStart) / 1000)}});
+    }
     session.Close();
     if (!inGuest) {  // inside the micro-VM the host records it (the guest's database is thrown away)
         std::wstring dberr;
         if (DbRecord(original, sdir, engine, &dberr))
             DbPrintShared(sampleSha);
         else
-            fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str());
+            { fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str()); DiagLog(DiagLevel::Warning, "db.record", dberr); }
     }
 
     CloseHandle(pi.hThread);

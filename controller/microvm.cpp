@@ -4,6 +4,7 @@
 #include "microvm.h"
 #include "fetch.h"
 #include "vmrecv.h"
+#include "diag.h"
 #include "util.h"
 #include "../common/wb_vmchan.h"
 #include <objbase.h>
@@ -859,6 +860,9 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
         failure = start(false);
     if (failure.empty())
         wprintf(L"[winbox-microvm] %ls %ls - waiting for its agent\n", id.c_str(), warm ? L"resumed from the warm state" : L"booting");
+    DiagLog(failure.empty() ? DiagLevel::Info : DiagLevel::Error, "microvm.start",
+            failure.empty() ? (warm ? L"resumed from the warm state" : L"booting the image") : failure,
+            {{"vm", id}, {"image", vm.baseImage}, {"start", warm ? L"warm" : L"cold"}, {"warm_error", warmFailure}});
     fflush(stdout);
 
     // the agent: connect over the Hyper-V socket until it answers
@@ -895,8 +899,12 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
     WriteWholeFile(sessionDir + L"\\microvm.json", meta.data(), meta.size());
     if (!failure.empty()) {
         fwprintf(stderr, L"winbox: %ls\n", failure.c_str());
+        DiagLog(DiagLevel::Error, "microvm.failed", failure, {{"vm", id}, {"image", vm.baseImage}});
         return 1;
     }
     wprintf(L"[winbox-microvm] done in %llu s - the VM and its disk are gone\n", (GetTickCount64() - started) / 1000);
+    DiagLog(DiagLevel::Info, "microvm.end", L"the VM and its disk are gone",
+            {{"vm", id}, {"seconds", std::to_wstring((GetTickCount64() - started) / 1000)}, {"agent_ms", std::to_wstring(agentMs)},
+             {"guest_exit", std::to_wstring(code)}});
     return code;
 }

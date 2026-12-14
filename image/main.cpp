@@ -30,6 +30,7 @@
 #include "imagebuild.h"
 #include "../controller/microvm.h"
 #include "../controller/util.h"
+#include "../controller/diag.h"
 
 #pragma comment(lib, "virtdisk.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -75,6 +76,7 @@ DWORD CALLBACK WimProgress(DWORD msg, WPARAM wParam, LPARAM, PVOID)
 // ---------------------------------------------------------------- small helpers
 int Fail(const std::wstring& what)
 {
+    DiagLog(DiagLevel::Error, "image.failed", what);
     fwprintf(stderr, L"winbox_image: %ls\n", what.c_str());
     return 1;
 }
@@ -304,6 +306,7 @@ int Usage()
 
 int wmain(int argc, wchar_t** argv)
 {
+    DiagInit(L"winbox_image");
     std::wstring source, out = EnvVar(L"LOCALAPPDATA") + L"\\WinBox\\microvm\\base.vhdx", appsDir;
     unsigned index = 0, sizeGb = 128;
     bool force = false;
@@ -391,6 +394,7 @@ int wmain(int argc, wchar_t** argv)
         wim.CloseHandle(hWim);
         return Fail(index ? L"no edition " + std::to_wstring(index) + L" in " + wimPath : L"no Windows edition in " + wimPath);
     }
+    DiagLog(DiagLevel::Info, "image.start", L"building " + out, {{"source", source}, {"edition", edition->name}, {"build", edition->version}});
     wprintf(L"edition: %ls (%ls, index %u)%ls\n", edition->name.c_str(), edition->version.c_str(), edition->index,
             edition->Evaluation() ? L" - evaluation, 90 days" : L"");
 
@@ -591,6 +595,7 @@ int wmain(int argc, wchar_t** argv)
             SetFileAttributesW(f.c_str(), GetFileAttributesW(f.c_str()) | FILE_ATTRIBUTE_READONLY);
     RemoveDirectoryW(work.c_str());
 
+    DiagLog(DiagLevel::Info, "image.ready", L"micro-VM image ready: " + out, {{"warm_state", Exists(state) ? state : L""}, {"sha256", m.imageSha256}});
     wprintf(L"\nmicro-VM image ready: %ls\n  %ls %ls - %ls, user %ls (%ls)\n", out.c_str(), edition->name.c_str(), edition->version.c_str(),
             id.computer.c_str(), id.user.c_str(), id.fullName.c_str());
     if (Exists(state))

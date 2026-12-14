@@ -22,6 +22,7 @@
 #include <vector>
 #include "../common/wb_vmchan.h"
 #include "firstlogon.h"
+#include "../controller/diag.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -394,6 +395,7 @@ bool Serve(SOCKET s, const std::string& token)
 
 int wmain(int argc, wchar_t** argv)
 {
+    DiagInit(L"winbox_guest");
     int tcpPort = 0;
     std::string token;
     for (int i = 1; i < argc; ++i) {
