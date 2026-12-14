@@ -124,7 +124,8 @@ the sample and your machine.
   the host sets the guest's clock. If resuming fails, WinBox boots the image instead
   (`microvm.json`: `start` warm / cold, `agent_ms`, `warm_error`).
 - **Real downloads** still work: the guest's WinBox asks the agent, the host fetches - the guest
-  itself has no network.
+  itself has no network. The host applies the public-internet-only rules below, at most 200
+  requests / 512 MB per analysis, and logs every request in `relay.jsonl`.
 - **Session**: the guest's console is streamed to yours; the session comes back into the usual
   session folder, with `microvm.json` (VM id, duration, errors).
 
@@ -216,6 +217,13 @@ PE files) linked to the samples that showed it. Micro-VM runs are recorded by th
   certificate, and the fake internet serves the real bytes (status, type, body; a real 404 stays a
   404). Each one is saved to `evidence\downloads\`, hashed, YARA-scanned and logged. Up to 100 MB
   per file, 1 GB per session; if it cannot be fetched, the stand-in is served instead.
+- **Never into your network.** A real download is only fetched from the public internet: `GET` /
+  `HEAD` over http(s), internet names only (no `localhost`, single-label intranet names or
+  `.local` / `.lan` / `.corp` ...), and every address the name resolves to must be public - no
+  loopback, private, carrier-grade NAT, link-local / cloud metadata (`169.254.169.254`),
+  documentation, multicast or reserved ranges, IPv6 included. Redirects are followed one by one and
+  checked the same way, the address actually connected to is checked again (DNS rebinding), and
+  no cookies or Windows credentials are ever sent. A refused download says why in the report.
 - **Everything else stays simulated**: check-ins and API calls (query strings, `.php`...), `POST` /
   `PUT` uploads, raw TCP / UDP, mail, IRC, DNS-based channels. The sample itself has no network
   capability; only the controller's downloads reach the internet - so the hosting site sees your

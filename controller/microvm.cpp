@@ -349,6 +349,12 @@ int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring
     ch.Send(WB_VM_RUN, run);
 
     // console, download requests, the session
+    constexpr unsigned kRelayMaxRequests = 200;
+    constexpr size_t kRelayMaxBytes = 512u << 20;
+    unsigned relayRequests = 0;
+    size_t relayBytes = 0;
+    HANDLE relayLog = CreateFileW((sessionDir + L"\\relay.jsonl").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+    struct CloseLog { HANDLE h; ~CloseLog() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } } closeLog{relayLog};
     const std::wstring tar = sessionDir + L"\\guest-session.tar";
     HANDLE out = CreateFileW(tar.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     int code = -1;
@@ -371,7 +377,26 @@ int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring
                     start = i + 1;
                 }
             part.resize(4);
-            const FetchResult r = FetchUrl(part[1], part[0], part[2], part[3], 100u << 20, 30000);
+            // the guest asks the host to reach the internet: a budget per analysis, every request logged
+            FetchResult r;
+            if (++relayRequests > kRelayMaxRequests)
+                r.error = L"refused: more than " + std::to_wstring(kRelayMaxRequests) + L" downloads in one analysis";
+            else if (relayBytes > kRelayMaxBytes)
+                r.error = L"refused: more than " + std::to_wstring(kRelayMaxBytes >> 20) + L" MB downloaded in one analysis";
+            else
+                r = FetchUrl(part[1], part[0], part[2], part[3], 100u << 20, 30000);
+            relayBytes += r.body.size();
+            {
+                char stamp[32];
+                SYSTEMTIME st;
+                GetSystemTime(&st);
+                sprintf_s(stamp, "%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+                const std::string line = std::string("{\"time\":\"") + stamp + "\",\"method\":" + JsonStr(part[0]) + ",\"url\":" + JsonStr(part[1]) +
+                                         ",\"status\":" + std::to_string(r.status) + ",\"bytes\":" + std::to_string(r.body.size()) +
+                                         ",\"result\":" + JsonStr(r.status ? L"fetched" : r.error) + "}\n";
+                DWORD w = 0;
+                WriteFile(relayLog, line.data(), (DWORD)line.size(), &w, nullptr);
+            }
             std::string reply;
             WbVmPut32(reply, id);
             WbVmPut32(reply, (uint32_t)r.status);
