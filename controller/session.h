@@ -1,6 +1,7 @@
 // session.h - receives sensor connections, writes the event log, collects evidence and builds
 // the behaviour summary and report.
 #pragma once
+#include "screens.h"
 #include <windows.h>
 #include <stdint.h>
 #include <atomic>
@@ -73,6 +74,7 @@ public:
         evidence_.SetPlanted(l->Hashes());
     }
     void SetFakeNetPid(DWORD pid) { fakenetPid_ = pid; }
+    void SetScreenshots(std::vector<Screenshot> s) { screenshots_ = std::move(s); }  // report: filmstrip
 
     int  ConnectedSensors() const { return connected_.load(); }
     bool FakeNetReady() const { return fakenetReady_.load(); }
@@ -205,6 +207,7 @@ private:
     std::map<std::wstring, bool>         signedCache_;  // configs / hidden indicators (config.cpp), end of session
     std::map<std::wstring, size_t>       indicatorIndex_;
     const LivedIn* livedIn_ = nullptr;
+    std::vector<Screenshot> screenshots_;
     uint8_t        fnTlsKeyId_[20] = {};  // fake internet TLS certificates (see WbConfig::tlsKeyId)
     struct Ransom {
         std::set<std::wstring>        encrypted;   // files written with near-random data

@@ -172,6 +172,12 @@ std::string ManifestJson(const ImageManifest& m)
     if (m.imageSize)
         j += ",\r\n  \"image\": {\"size\": " + std::to_string(m.imageSize) + ", \"modified\": " + std::to_string(m.imageModified) +
              ", \"sha256\": " + JsonStr(m.imageSha256) + "}";
+    if (!m.appsJson.empty()) {
+        std::string apps = m.appsJson;
+        while (!apps.empty() && (apps.back() == '\n' || apps.back() == '\r' || apps.back() == ' '))
+            apps.pop_back();
+        j += ",\r\n  \"apps\": " + apps;
+    }
     if (m.stateSize)
         j += ",\r\n  \"state\": {\"size\": " + std::to_string(m.stateSize) + ", \"modified\": " + std::to_string(m.stateModified) + "}";
     return j + "\r\n}\r\n";

@@ -7,12 +7,14 @@
 #include <lm.h>
 #include <sddl.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <taskschd.h>
 #include <wbemidl.h>
 #include <comdef.h>
 #include <stdio.h>
 
 #include <algorithm>
+#include <map>
 #include <random>
 #include <set>
 #include <string>
@@ -25,6 +27,7 @@
 #pragma comment(lib, "netapi32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "shell32.lib")
 
 namespace {
 
@@ -473,6 +476,232 @@ bool RegisterAgentTask(const std::wstring& agentExe, const std::wstring& account
 
 void Log(const wchar_t* what, bool ok) { wprintf(L"  %-34ls %ls\n", what, ok ? L"ok" : L"FAILED"); }
 
+// ---------------------------------------------------------------- real applications
+std::wstring Lower(std::wstring s)
+{
+    for (auto& c : s)
+        c = (wchar_t)towlower(c);
+    return s;
+}
+
+bool HasSuffix(const std::wstring& s, const wchar_t* t)
+{
+    const size_t n = wcslen(t);
+    return s.size() >= n && s.compare(s.size() - n, n, t) == 0;
+}
+
+std::string JsonEsc(const std::wstring& w)
+{
+    std::string o = "\"";
+    for (char c : Planter::Utf8(w)) {
+        if (c == '"' || c == '\\') o += '\\', o += c;
+        else if ((unsigned char)c < 0x20) { char b[8]; sprintf_s(b, "\\u%04x", c); o += b; }
+        else o += c;
+    }
+    return o + "\"";
+}
+
+// Everything in Programs and Features (64- and 32-bit views): key -> "name\tversion"
+std::map<std::wstring, std::wstring> InstalledPrograms()
+{
+    std::map<std::wstring, std::wstring> out;
+    for (REGSAM view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+        HKEY root = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, KEY_READ | view, &root) != ERROR_SUCCESS)
+            continue;
+        wchar_t name[256];
+        for (DWORD i = 0, n = 256; RegEnumKeyExW(root, i, name, &n, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS; ++i, n = 256) {
+            wchar_t display[512] = L"", version[128] = L"";
+            DWORD ds = sizeof(display), vs = sizeof(version);
+            RegGetValueW(root, name, L"DisplayName", RRF_RT_REG_SZ, nullptr, display, &ds);
+            RegGetValueW(root, name, L"DisplayVersion", RRF_RT_REG_SZ, nullptr, version, &vs);
+            if (display[0])
+                out[std::wstring(view == KEY_WOW64_32KEY ? L"32:" : L"64:") + name] = std::wstring(display) + L"\t" + version;
+        }
+        RegCloseKey(root);
+    }
+    return out;
+}
+
+}  // namespace
+
+std::vector<AppInstall> PlanAppInstalls(const std::wstring& dir)
+{
+    struct Known { const wchar_t* match; const wchar_t* args; int order; };
+    static const Known kKnown[] = {  // documented silent switches; lower-case substrings of the file name
+        {L"vc_redist", L"/install /quiet /norestart", 0},
+        {L"vcredist", L"/q /norestart", 0},
+        {L"windowsdesktop-runtime", L"/install /quiet /norestart", 0},
+        {L"dotnet-runtime", L"/install /quiet /norestart", 0},
+        {L"aspnetcore-runtime", L"/install /quiet /norestart", 0},
+        {L"ndp4", L"/q /norestart", 0},
+        {L"jre-", L"/s", 0},
+        {L"jdk-", L"/s", 0},
+        {L"python-", L"/quiet InstallAllUsers=1 PrependPath=1", 0},
+        {L"chromestandalonesetup", L"/silent /install", 2},
+        {L"firefox", L"/S", 2},
+        {L"7z", L"/S", 2},
+        {L"winrar", L"/S", 2},
+        {L"acrordr", L"/sAll /rs /msi EULA_ACCEPT=YES", 2},
+        {L"readerdc", L"/sAll /rs /msi EULA_ACCEPT=YES", 2},
+        {L"acrobat", L"/sAll /rs /msi EULA_ACCEPT=YES", 2},
+        {L"npp.", L"/S", 2},
+        {L"notepad++", L"/S", 2},
+        {L"vlc-", L"/L=1033 /S", 2},
+        {L"zoominstaller", L"/silent", 2},
+        {L"teamviewer", L"/S", 2},
+        {L"putty", L"/qn", 2},
+    };
+    std::vector<AppInstall> plan;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            const std::wstring name = fd.cFileName, low = Lower(name), path = dir + L"\\" + name;
+            if (HasSuffix(low, L".args") || HasSuffix(low, L".txt") || HasSuffix(low, L".json"))
+                continue;
+            AppInstall a;
+            a.file = name;
+            std::string sidecar;
+            {
+                HANDLE f = CreateFileW((path + L".args").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (f != INVALID_HANDLE_VALUE) {
+                    char b[2048];
+                    DWORD n = 0;
+                    ReadFile(f, b, sizeof(b) - 1, &n, nullptr);
+                    sidecar.assign(b, n);
+                    CloseHandle(f);
+                    const size_t e = sidecar.find_first_of("\r\n");
+                    if (e != std::string::npos)
+                        sidecar.resize(e);
+                }
+            }
+            wchar_t sys[MAX_PATH];
+            GetSystemDirectoryW(sys, MAX_PATH);
+            if (HasSuffix(low, L".msi")) {
+                a.exe = std::wstring(sys) + L"\\msiexec.exe";
+                a.args = L"/i \"" + path + L"\" /qn /norestart ALLUSERS=1" + (sidecar.empty() ? L"" : L" " + std::wstring(sidecar.begin(), sidecar.end()));
+            } else if (HasSuffix(low, L".msix") || HasSuffix(low, L".appx") || HasSuffix(low, L".msixbundle") || HasSuffix(low, L".appxbundle")) {
+                a.skipped = L"provisioned into the image before the first boot";
+            } else if (HasSuffix(low, L".exe")) {
+                a.exe = path;
+                if (!sidecar.empty()) {
+                    a.args.assign(sidecar.begin(), sidecar.end());
+                } else {
+                    for (const auto& k : kKnown)
+                        if (low.find(k.match) != std::wstring::npos) {
+                            a.args = k.args;
+                            a.order = k.order;
+                            break;
+                        }
+                    if (a.args.empty()) {
+                        a.exe.clear();
+                        a.skipped = L"no known silent switches - put them in " + name + L".args";
+                    }
+                }
+                for (const auto& k : kKnown)  // runtimes first, whoever gave the switches
+                    if (low.find(k.match) != std::wstring::npos)
+                        a.order = k.order;
+            } else {
+                a.skipped = L"not an installer (.msi / .exe / .msix)";
+            }
+            plan.push_back(a);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    // Office: the Office Deployment Tool with an offline layout (setup.exe /download done beforehand)
+    const std::wstring office = dir + L"\\office";
+    if (GetFileAttributesW((office + L"\\setup.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        AppInstall a;
+        a.file = L"office\\setup.exe";
+        a.order = 1;
+        HANDLE x = FindFirstFileW((office + L"\\*.xml").c_str(), &fd);
+        if (x != INVALID_HANDLE_VALUE) {
+            a.exe = office + L"\\setup.exe";
+            a.args = L"/configure \"" + office + L"\\" + fd.cFileName + L"\"";
+            FindClose(x);
+        } else {
+            a.skipped = L"office\\ has setup.exe but no configuration .xml";
+        }
+        plan.push_back(a);
+    }
+    std::stable_sort(plan.begin(), plan.end(), [](const AppInstall& a, const AppInstall& b) { return a.order < b.order; });
+    return plan;
+}
+
+namespace {
+
+// Runs the plan (30 minutes per installer at most), writes apps.json (what ran, exit codes, and the
+// programs that appeared), dates the new programs like the rest of the machine, removes the installers.
+void InstallApps(const std::wstring& dir, const std::wstring& report, uint64_t installedLocal, void* planter)
+{
+    const auto plan = PlanAppInstalls(dir);
+    if (plan.empty())
+        return;
+    auto& p = *(Planter*)planter;
+    const auto before = InstalledPrograms();
+    std::string runs;
+    for (const auto& a : plan) {
+        std::wstring result = a.skipped.empty() ? L"" : L"skipped: " + a.skipped;
+        DWORD code = 0;
+        if (a.skipped.empty()) {
+            wprintf(L"  installing %ls\n", a.file.c_str());
+            std::wstring cmd = L"\"" + a.exe + L"\" " + a.args;
+            STARTUPINFOW si{sizeof(si)};
+            PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(a.exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+                result = L"could not start (" + std::to_wstring(GetLastError()) + L")";
+            } else {
+                if (WaitForSingleObject(pi.hProcess, 30 * 60 * 1000) != WAIT_OBJECT_0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    result = L"timed out after 30 minutes";
+                }
+                GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+                if (result.empty())
+                    result = code == 0 || code == 3010 || code == 1641 ? L"installed" : L"failed";
+            }
+        }
+        runs += std::string(runs.empty() ? "" : ",") + "\n  {\"file\":" + JsonEsc(a.file) + ",\"exit\":" + std::to_string(code) +
+                ",\"result\":" + JsonEsc(result) + "}";
+    }
+    // what appeared, dated like everything else on this machine
+    std::string programs;
+    for (const auto& [key, value] : InstalledPrograms()) {
+        if (before.count(key))
+            continue;
+        const std::wstring name = value.substr(0, value.find(L'\t')), version = value.substr(value.find(L'\t') + 1);
+        programs += std::string(programs.empty() ? "" : ",") + "\n  {\"name\":" + JsonEsc(name) + ",\"version\":" + JsonEsc(version) + "}";
+        const REGSAM view = key.compare(0, 3, L"32:") == 0 ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, (L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + key.substr(3)).c_str(), 0,
+                          KEY_SET_VALUE | view, &k) == ERROR_SUCCESS) {
+            const std::wstring date = Format(p.Past(5, (std::max)(6, p.ageDays_)), L"%Y%m%d");
+            RegSetValueExW(k, L"InstallDate", 0, REG_SZ, (const BYTE*)date.c_str(), (DWORD)((date.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(k);
+        }
+    }
+    (void)installedLocal;
+    const std::string json = "{\"runs\":[" + runs + "\n],\"programs\":[" + programs + "\n]}\n";
+    HANDLE f = CreateFileW(report.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(f, json.data(), (DWORD)json.size(), &w, nullptr);
+        CloseHandle(f);
+    }
+    // the installers do not stay (the image's size, and they are not a user's files)
+    SHFILEOPSTRUCTW op{};
+    std::wstring from = dir + L'\0';
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_NO_UI;
+    SHFileOperationW(&op);
+    Log(L"real applications installed", true);
+}
+
 }  // namespace
 
 int RunFirstLogon(const std::wstring& rootIn, bool noSystem, uint32_t seed)
@@ -514,30 +743,18 @@ int RunFirstLogon(const std::wstring& rootIn, bool noSystem, uint32_t seed)
     }
     SetString(HKEY_LOCAL_MACHINE, nt, L"RegisteredOwner", owner);
     SetString(HKEY_LOCAL_MACHINE, nt, L"RegisteredOrganization", p.Pick(kClients));
-    struct App { std::wstring name, publisher, version; };
-    const std::vector<App> apps = {
-        {L"Google Chrome", L"Google LLC", L"13" + std::to_wstring(p.Next(0, 2)) + L".0." + std::to_wstring(p.Next(6000, 6999)) + L"." + std::to_wstring(p.Next(10, 200))},
-        {L"7-Zip 24.08 (x64)", L"Igor Pavlov", L"24.08"},
-        {L"Adobe Acrobat Reader (64-bit)", L"Adobe", L"24.00" + std::to_wstring(p.Next(1, 4)) + L".2" + std::to_wstring(p.Next(1000, 9999))},
-        {L"Zoom Workplace (64-bit)", L"Zoom Communications, Inc.", L"6." + std::to_wstring(p.Next(0, 4)) + L"." + std::to_wstring(p.Next(1, 12))},
-        {L"Notepad++ (64-bit x64)", L"Notepad++ Team", L"8." + std::to_wstring(p.Next(5, 8)) + L"." + std::to_wstring(p.Next(1, 9))},
-        {L"VLC media player", L"VideoLAN", L"3.0." + std::to_wstring(p.Next(18, 22))},
-    };
-    for (const auto& a : apps) {
-        const std::wstring k = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + a.name;
-        SetString(HKEY_LOCAL_MACHINE, k, L"DisplayName", a.name);
-        SetString(HKEY_LOCAL_MACHINE, k, L"Publisher", a.publisher);
-        SetString(HKEY_LOCAL_MACHINE, k, L"DisplayVersion", a.version);
-        SetString(HKEY_LOCAL_MACHINE, k, L"InstallDate", Format(p.Past(5, (std::max)(6, p.ageDays_)), L"%Y%m%d"));
-        const DWORD size = (DWORD)p.Next(5, 600) * 1024;
-        SetValue(HKEY_LOCAL_MACHINE, k, L"EstimatedSize", REG_DWORD, &size, sizeof(size));
-    }
-    Log(L"install date, owner, software", true);
+    Log(L"install date, owner", true);
 
-    // ---- Defender, the agent's logon task, its folder
+    // ---- Defender (its exclusions also speed the installs up), then the real applications
     Log(L"Defender: no cloud, excluded", ConfigureDefender());
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
+    {
+        std::wstring setup = self;
+        setup = setup.substr(0, setup.find_last_of(L'\\'));
+        setup = setup.substr(0, setup.find_last_of(L'\\')) + L"\\setup";
+        InstallApps(setup + L"\\apps", setup + L"\\apps.json", p.installed_, &p);
+    }
     wchar_t domain[256];
     DWORD dn = 256;
     GetEnvironmentVariableW(L"COMPUTERNAME", domain, dn);

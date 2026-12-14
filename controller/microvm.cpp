@@ -3,6 +3,7 @@
 #include <ws2tcpip.h>
 #include "microvm.h"
 #include "fetch.h"
+#include "vmrecv.h"
 #include "util.h"
 #include "../common/wb_vmchan.h"
 #include <objbase.h>
@@ -11,6 +12,7 @@
 #include <initguid.h>
 #include <virtdisk.h>
 #include <stdio.h>
+#include <sddl.h>
 #include <intrin.h>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -355,8 +357,7 @@ int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring
     size_t relayBytes = 0;
     HANDLE relayLog = CreateFileW((sessionDir + L"\\relay.jsonl").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
     struct CloseLog { HANDLE h; ~CloseLog() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } } closeLog{relayLog};
-    const std::wstring tar = sessionDir + L"\\guest-session.tar";
-    HANDLE out = CreateFileW(tar.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    SessionReceiver receiver(sessionDir);  // everything from the guest is untrusted (vmrecv.h)
     int code = -1;
     bool done = false;
     uint32_t type = 0;
@@ -413,38 +414,31 @@ int RunAgentSession(uintptr_t sock, const std::string& token, const std::wstring
         case WB_VM_EXIT:
             code = (int)WbVmGet32(msg, 0);
             break;
-        case WB_VM_FILE: {
-            DWORD w = 0;
-            WriteFile(out, msg.data(), (DWORD)msg.size(), &w, nullptr);
+        case WB_VM_FILE_BEGIN:
+            if (!receiver.Begin(msg, error))
+                return -1;
             break;
-        }
+        case WB_VM_FILE:
+            if (!receiver.Data(msg.data(), msg.size(), error))
+                return -1;
+            break;
         case WB_VM_DONE:
+            if (!receiver.Finish(error))
+                return -1;
             done = true;
             break;
         case WB_VM_ERROR:
-            *error = L"in the micro-VM: " + WideFromUtf8(msg);
-            CloseHandle(out);
-            DeleteFileW(tar.c_str());
+            *error = L"in the micro-VM: " + WideFromUtf8(msg.substr(0, 1024));
+            return -1;
+        default:
+            *error = L"the micro-VM sent an unknown message (" + std::to_wstring(type) + L")";
             return -1;
         }
     }
-    CloseHandle(out);
     if (!done) {
         *error = L"the connection to the micro-VM ended before the session was complete";
-        DeleteFileW(tar.c_str());
         return -1;
     }
-    wchar_t sys[MAX_PATH];
-    GetSystemDirectoryW(sys, MAX_PATH);
-    std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -xf \"" + tar + L"\" -C \"" + sessionDir + L"\"";
-    STARTUPINFOW si{sizeof(si)};
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 600000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-    DeleteFileW(tar.c_str());
     if (GetFileAttributesW((sessionDir + L"\\report.json").c_str()) == INVALID_FILE_ATTRIBUTES) {
         *error = L"the session from the micro-VM has no report";
         return -1;
@@ -515,6 +509,216 @@ void Discard(Hcs& hcs, HCS_SYSTEM& system)
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------- the privilege split
+namespace {
+
+// The caller's token without its power: Administrators deny-only, every privilege but traverse
+// removed, medium integrity, owned by the user. A restricted copy of the caller's own token, so
+// creating a process with it needs no special privilege.
+HANDLE UnprivilegedToken()
+{
+    HANDLE self = nullptr, t = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &self))
+        return nullptr;
+    BYTE admins[SECURITY_MAX_SID_SIZE];
+    DWORD n = sizeof(admins);
+    CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &n);
+    SID_AND_ATTRIBUTES deny{admins, 0};
+    const BOOL ok = CreateRestrictedToken(self, DISABLE_MAX_PRIVILEGE, 1, &deny, 0, nullptr, 0, nullptr, &t);
+    BYTE userBuf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    const bool haveUser = GetTokenInformation(self, TokenUser, userBuf, sizeof(userBuf), &n);
+    CloseHandle(self);
+    if (!ok)
+        return nullptr;
+    BYTE medium[SECURITY_MAX_SID_SIZE];
+    n = sizeof(medium);
+    CreateWellKnownSid(WinMediumLabelSid, nullptr, medium, &n);
+    TOKEN_MANDATORY_LABEL tml{{medium, SE_GROUP_INTEGRITY}};
+    SetTokenInformation(t, TokenIntegrityLevel, &tml, sizeof(tml) + GetLengthSid(medium));
+    if (haveUser) {
+        // what it creates belongs to the user and is open to the user and SYSTEM (not to the
+        // administrators it no longer acts as)
+        PSID user = ((TOKEN_USER*)userBuf)->User.Sid;
+        TOKEN_OWNER owner{user};
+        SetTokenInformation(t, TokenOwner, &owner, sizeof(owner));
+        LPWSTR userText = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (ConvertSidToStringSidW(user, &userText) &&
+            ConvertStringSecurityDescriptorToSecurityDescriptorW((L"D:(A;;GA;;;SY)(A;;GA;;;" + std::wstring(userText) + L")").c_str(),
+                                                                 SDDL_REVISION_1, &sd, nullptr)) {
+            BOOL present = FALSE, defaulted = FALSE;
+            PACL dacl = nullptr;
+            GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+            TOKEN_DEFAULT_DACL dd{dacl};
+            SetTokenInformation(t, TokenDefaultDacl, &dd, sizeof(dd));
+        }
+        if (sd) LocalFree(sd);
+        if (userText) LocalFree(userText);
+    }
+    return t;
+}
+
+std::wstring QuoteArg(const std::wstring& a)  // CommandLineToArgvW's rules
+{
+    if (!a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos)
+        return a;
+    std::wstring o = L"\"";
+    size_t slashes = 0;
+    for (wchar_t c : a) {
+        if (c == L'\\') { ++slashes; continue; }
+        o.append(c == L'"' ? slashes * 2 + 1 : slashes, L'\\');
+        slashes = 0;
+        o += c;
+    }
+    o.append(slashes * 2, L'\\');
+    return o + L"\"";
+}
+
+}  // namespace
+
+std::wstring DescribeOwnToken()
+{
+    HANDLE t = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t))
+        return L"?";
+    std::wstring d;
+    BYTE admins[SECURITY_MAX_SID_SIZE];
+    DWORD n = sizeof(admins);
+    CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &n);
+    std::vector<BYTE> buf(64 * 1024);
+    if (GetTokenInformation(t, TokenGroups, buf.data(), (DWORD)buf.size(), &n)) {
+        const TOKEN_GROUPS* g = (const TOKEN_GROUPS*)buf.data();
+        std::wstring admin = L"not a member of Administrators";
+        for (DWORD i = 0; i < g->GroupCount; ++i)
+            if (EqualSid(g->Groups[i].Sid, admins))
+                admin = (g->Groups[i].Attributes & SE_GROUP_USE_FOR_DENY_ONLY) ? L"Administrators deny-only" : L"Administrators ENABLED";
+        d += admin;
+    }
+    if (GetTokenInformation(t, TokenPrivileges, buf.data(), (DWORD)buf.size(), &n))
+        d += L", " + std::to_wstring(((const TOKEN_PRIVILEGES*)buf.data())->PrivilegeCount) + L" privilege(s)";
+    if (GetTokenInformation(t, TokenIntegrityLevel, buf.data(), (DWORD)buf.size(), &n)) {
+        const PSID il = ((const TOKEN_MANDATORY_LABEL*)buf.data())->Label.Sid;
+        const DWORD rid = *GetSidSubAuthority(il, *GetSidSubAuthorityCount(il) - 1);
+        d += rid >= SECURITY_MANDATORY_SYSTEM_RID ? L", system integrity" : rid >= SECURITY_MANDATORY_HIGH_RID ? L", high integrity"
+           : rid >= SECURITY_MANDATORY_MEDIUM_RID ? L", medium integrity" : L", low integrity";
+    }
+    CloseHandle(t);
+    return d;
+}
+
+uintptr_t AdoptSessionSocket(void* pipe)
+{
+    WSAPROTOCOL_INFOW info{};
+    DWORD n = 0;
+    const bool got = ReadFile((HANDLE)pipe, &info, sizeof(info), &n, nullptr) && n == sizeof(info);
+    CloseHandle((HANDLE)pipe);
+    if (!got)
+        return (uintptr_t)INVALID_SOCKET;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    return (uintptr_t)WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, 0);
+}
+
+void CloseSessionSocket(uintptr_t socket)
+{
+    closesocket((SOCKET)socket);
+}
+
+int RunAgentSessionIsolated(uintptr_t sock, const std::string& token, const std::wstring& binDir, const std::wstring& sample,
+                            const std::vector<std::wstring>& args, unsigned timeoutSec, const std::wstring& sessionDir, bool quiet,
+                            bool verbose, std::wstring* error, bool* isolated)
+{
+    *isolated = false;
+    std::wstring why;
+    HANDLE tok = UnprivilegedToken();
+    HANDLE rd = nullptr, wr = nullptr, out = nullptr, err = nullptr, job = nullptr;
+    PROCESS_INFORMATION pi{};
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    if (!tok)
+        why = L"no restricted token";
+    else if (!CreatePipe(&rd, &wr, &sa, 0))
+        why = L"no pipe";
+    if (why.empty()) {
+        SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+        DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE), GetCurrentProcess(), &out, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &err, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        HANDLE list[3];
+        DWORD count = 0;
+        for (HANDLE h : {rd, out, err})
+            if (h)
+                list[count++] = h;
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        std::vector<BYTE> attrs(size);
+        auto* al = (LPPROC_THREAD_ATTRIBUTE_LIST)attrs.data();
+        InitializeProcThreadAttributeList(al, 1, 0, &size);
+        UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, count * sizeof(HANDLE), nullptr, nullptr);
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof(si);
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdOutput = out;
+        si.StartupInfo.hStdError = err;
+        si.lpAttributeList = al;
+        wchar_t hex[32];
+        swprintf_s(hex, L"%llx", (unsigned long long)(uintptr_t)rd);
+        const std::wstring exe = binDir + L"\\winbox.exe";
+        std::wstring cmd = QuoteArg(exe) + L" --vm-session " + hex + L" " + std::to_wstring(timeoutSec) + L" " +
+                           std::to_wstring(quiet ? 1 : verbose ? 2 : 0) + L" " + QuoteArg(token.empty() ? L"-" : WideFromUtf8(token)) + L" " +
+                           QuoteArg(sessionDir) + L" " + QuoteArg(sample);
+        for (const auto& a : args)
+            cmd += L" " + QuoteArg(a);
+        if (!CreateProcessAsUserW(tok, exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                                  nullptr, nullptr, &si.StartupInfo, &pi))
+            why = L"cannot start the unprivileged process (" + std::to_wstring(GetLastError()) + L")";
+        DeleteProcThreadAttributeList(al);
+    }
+    WSAPROTOCOL_INFOW info{};
+    if (why.empty() && WSADuplicateSocketW((SOCKET)sock, pi.dwProcessId, &info) != 0)
+        why = L"this socket cannot be handed to another process (" + std::to_wstring(WSAGetLastError()) + L")";
+    if (why.empty()) {
+        // one process, no children, bounded memory; it dies with this one
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
+        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        lim.BasicLimitInformation.ActiveProcessLimit = 1;
+        lim.ProcessMemoryLimit = 4ull << 30;
+        DWORD w = 0;
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof(lim)) ||
+            !AssignProcessToJobObject(job, pi.hProcess) || !WriteFile(wr, &info, sizeof(info), &w, nullptr))
+            why = L"cannot confine the unprivileged process";
+    }
+    for (HANDLE h : {rd, wr, out, err, tok})
+        if (h)
+            CloseHandle(h);
+    if (!why.empty()) {
+        if (pi.hProcess) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        if (job)
+            CloseHandle(job);
+        // still safe to analyse, but the guest's data is handled with this process's rights
+        fwprintf(stderr, L"[winbox-microvm] privilege split unavailable (%ls) - handling the session here\n", why.c_str());
+        return RunAgentSession(sock, token, binDir, sample, args, timeoutSec, sessionDir, quiet, verbose, error);
+    }
+    *isolated = true;
+    ResumeThread(pi.hThread);
+    const DWORD limit = (timeoutSec + 900) * 1000;
+    if (WaitForSingleObject(pi.hProcess, limit) != WAIT_OBJECT_0) {
+        TerminateJobObject(job, 1);
+        *error = L"the session process did not finish";
+    }
+    DWORD code = (DWORD)-1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(job);
+    if (code == kVmSessionFailed && error->empty())
+        *error = L"the session failed (see above)";
+    return error->empty() ? (int)code : -1;
+}
 
 // Image preparation (winbox_image.exe), two boots of the still-writable base image:
 //   1. Windows setup and the first logon, until the agent answers; then a clean shutdown
@@ -599,8 +803,10 @@ int PrepareMicroVmImage(const std::wstring& image)
 }
 
 int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstring& sample, const std::vector<std::wstring>& args,
-                 unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose)
+                 unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose, bool* recorded)
 {
+    if (recorded)
+        *recorded = false;
     Hcs hcs;
     if (!hcs.Load()) {
         fwprintf(stderr, L"winbox: the Host Compute Service is not available\n");
@@ -667,7 +873,13 @@ int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstri
         } else {
             agentMs = GetTickCount64() - started;
             wprintf(L"[winbox-microvm] agent connected after %.1f s\n", agentMs / 1000.0);
-            code = RunAgentSession((uintptr_t)s, "", binDir, sample, args, timeoutSec ? timeoutSec : 300, sessionDir, quiet, verbose, &failure);
+            // the guest's data - its console, download requests, session, report - is handled by an
+            // unprivileged copy of WinBox; this process only creates and destroys the VM
+            bool isolated = false;
+            code = RunAgentSessionIsolated((uintptr_t)s, "", binDir, sample, args, timeoutSec ? timeoutSec : 300, sessionDir, quiet, verbose,
+                                           &failure, &isolated);
+            if (recorded)
+                *recorded = isolated;  // the unprivileged process recorded it in the database
             closesocket(s);
         }
     }

@@ -36,6 +36,8 @@ std::wstring CheckSessionName(const std::string& utf8, std::wstring* rel)
     const std::wstring name = WideFromUtf8(utf8);
     if (name.empty() || name.size() > 240)
         return L"empty or over-long name";
+    if (name[0] == L'/' || name[0] == L'\\')
+        return L"absolute path " + name;
     std::wstring out;
     int depth = 0;
     size_t start = 0;
@@ -57,8 +59,6 @@ std::wstring CheckSessionName(const std::string& utf8, std::wstring* rel)
             return L"deeper than 16 levels: " + name;
         out += (out.empty() ? L"" : L"\\") + part;
     }
-    if (name[0] == L'/' || name[0] == L'\\')
-        return L"absolute path " + name;
     *rel = out;
     return L"";
 }

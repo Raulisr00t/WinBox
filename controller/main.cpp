@@ -29,6 +29,8 @@
 #include "util.h"
 #include "microvm.h"
 #include "db.h"
+#include "etw.h"
+#include "screens.h"
 
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -371,6 +373,39 @@ int CleanSessions()
 
 }  // namespace
 
+// winbox.exe --vm-session <pipe> <timeout> <flags> <token|-> <session dir> <sample> [args...]: internal.
+// The unprivileged half of a micro-VM analysis (microvm.h, RunAgentSessionIsolated): everything the
+// guest sends is handled here, without administrator rights; then the analysis database.
+static int RunVmSessionProcess(int argc, wchar_t** argv)
+{
+    const HANDLE pipe = (HANDLE)(uintptr_t)wcstoull(argv[2], nullptr, 16);
+    const unsigned timeout = (unsigned)_wtoi(argv[3]), flags = (unsigned)_wtoi(argv[4]);
+    const std::string token = wcscmp(argv[5], L"-") == 0 ? std::string() : Utf8(argv[5]);
+    const std::wstring dir = argv[6], sample = argv[7];
+    std::vector<std::wstring> args(argv + 8, argv + argc);
+    const uintptr_t s = AdoptSessionSocket(pipe);
+    if (s == (uintptr_t)~(uintptr_t)0) {
+        fwprintf(stderr, L"winbox: the session socket was not handed over\n");
+        return kVmSessionFailed;
+    }
+    wprintf(L"[winbox-microvm] guest data handled by an unprivileged process: %ls\n", DescribeOwnToken().c_str());
+    fflush(stdout);
+    std::wstring error;
+    const int code = RunAgentSession(s, token, ExeDir(), sample, args, timeout, dir, flags == 1, flags == 2, &error);
+    CloseSessionSocket(s);
+    if (!error.empty()) {
+        fwprintf(stderr, L"winbox: %ls\n", error.c_str());
+        return kVmSessionFailed;
+    }
+    std::wstring dberr;
+    if (DbRecord(sample, dir, DbEngineId(ExeDir()), &dberr))
+        DbPrintShared(Sha256File(sample));
+    else
+        fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str());
+    fflush(stdout);
+    return code;
+}
+
 static LivedIn g_livedIn;  // planted profile (decoys, honeytokens)
 static YaraLite g_yara;    // built-in YARA rules (every rules\*.yar)
 
@@ -436,6 +471,8 @@ int wmain(int argc, wchar_t** argv)
             }
             return RunBatch(input, jobs, out, pass, ExeDir() + L"\\winbox.exe");
         }
+    if (argc >= 8 && wcscmp(argv[1], L"--vm-session") == 0)
+        return RunVmSessionProcess(argc, argv);
     Options o;
     if (!ParseArgs(argc, argv, o)) {
         Usage();
@@ -501,10 +538,13 @@ int wmain(int argc, wchar_t** argv)
                 fwprintf(stderr, L"winbox: cannot create session directory %ls\n", dir.c_str());
                 return 1;
             }
+            bool recorded = false;
             const int rc = RunInMicroVm(vm, ExeDir(), sample, o.args, o.timeoutSec, dir,
-                                        o.session.console == ConsoleMode::Quiet, o.session.console == ConsoleMode::Verbose);
+                                        o.session.console == ConsoleMode::Quiet, o.session.console == ConsoleMode::Verbose, &recorded);
             std::wstring dberr;
-            if (DbRecord(sample, dir, engine, &dberr))
+            if (recorded)
+                ;  // the unprivileged session process did it
+            else if (DbRecord(sample, dir, engine, &dberr))
                 DbPrintShared(Sha256File(sample));
             else
                 fwprintf(stderr, L"[winbox] analysis database: %ls\n", dberr.c_str());
@@ -868,6 +908,19 @@ int wmain(int argc, wchar_t** argv)
         TerminateJobObject(job, 1);
         return 1;
     }
+    // the kernel's own view (etw.h): started before the sample's first instruction; needs
+    // administrator rights - always there inside the micro-VM
+    KernelView kernel;
+    {
+        std::wstring why;
+        if (kernel.Start(pi.dwProcessId, &why))
+            session.Note(L"kernel view: ETW (process, image, file, registry, network) for the sample's process tree");
+        else if (o.session.console == ConsoleMode::Verbose)
+            session.Note(L"kernel view: not available - " + why);
+    }
+    // what the sample shows on its (never displayed) desktop (screens.h)
+    ScreenRecorder screens;
+    screens.Start(desktop.Handle(), sdir);
     ResumeThread(pi.hThread);
     if (si.StartupInfo.lpDesktop) {
         for (int i = 0; i < 20 && !desktop.HotkeyReady(); ++i)
@@ -918,6 +971,8 @@ int wmain(int argc, wchar_t** argv)
     for (int i = 0; i < 40 && session.ConnectedSensors() > 0; ++i)
         Sleep(50);
 
+    screens.Stop();
+    session.SetScreenshots(screens.Shots());
     desktop.Close();  // back to the user's desktop
     if (relayed)
         relay.Finish();
@@ -937,6 +992,16 @@ int wmain(int argc, wchar_t** argv)
     }
 
     session.CollectDroppedFiles();
+    if (kernel.Running()) {
+        kernel.Stop();
+        kernel.WriteJsonl(sdir + L"\\kernel.jsonl");
+        // what the kernel saw run that the sensor never did: the sensor was bypassed or evaded
+        for (const auto& p : RanWithoutSensor(kernel.Processes(), [&](DWORD pid) { return session.SensorSeen(pid); }))
+            session.ExternalIndicator(L"Kernel.Process", L"process ran without WinBox's sensor (seen only by the kernel): " + BaseName(p.image) +
+                                                             L" pid " + std::to_wstring(p.pid),
+                                      "T1562.001", 3, p.pid);
+        session.Note(L"kernel view: " + std::to_wstring(kernel.Events().size()) + L" events in kernel.jsonl");
+    }
     session.Finish(original, sampleSha, exitCode, killed);
     session.Close();
     if (!inGuest) {  // inside the micro-VM the host records it (the guest's database is thrown away)

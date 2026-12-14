@@ -3,7 +3,7 @@
 // (virtual disks, WIMGAPI, the registry) and its own tools (diskpart for the new disk, bcdboot,
 // dism for the provisioned apps) driven from here.
 //
-//   winbox_image <windows.iso | install.wim | install.esd> [--index N] [--out base.vhdx] [--size-gb N] [--force]
+//   winbox_image <windows.iso | install.wim | install.esd> [--index N] [--out base.vhdx] [--size-gb N] [--apps DIR] [--force]
 //
 //   1. Disk     a new dynamic VHDX (GPT: EFI, MSR, Windows) - the only disk this tool partitions
 //   2. Windows  the best edition on the media (Enterprise LTSC > IoT Enterprise LTSC > Enterprise >
@@ -23,6 +23,7 @@
 #include <virtdisk.h>
 #include <stdio.h>
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -191,7 +192,8 @@ void RemoveReadOnly(const std::wstring& p)
 }
 
 // ---------------------------------------------------------------- the installation media
-// An ISO attached read-only, without a drive letter; its files through the volume's GUID path.
+// A virtual disk attached read-only, without a drive letter; its files through the volume's GUID
+// path. The installation ISO, and the finished image (to read what its first logon installed).
 struct Iso {
     HANDLE disk = nullptr;
     std::wstring root;  // the volume GUID path with a trailing backslash (Volume{...})
@@ -202,9 +204,10 @@ struct Iso {
             CloseHandle(disk);
         }
     }
-    bool Attach(const std::wstring& path, std::wstring* error)
+    // probe: a file the wanted volume has (a disk image has several volumes)
+    bool Attach(const std::wstring& path, std::wstring* error, bool vhdx = false, const wchar_t* probe = nullptr)
     {
-        VIRTUAL_STORAGE_TYPE type{VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
+        VIRTUAL_STORAGE_TYPE type{(ULONG)(vhdx ? VIRTUAL_STORAGE_TYPE_DEVICE_VHDX : VIRTUAL_STORAGE_TYPE_DEVICE_ISO), VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
         DWORD e = OpenVirtualDisk(&type, path.c_str(), VIRTUAL_DISK_ACCESS_READ, OPEN_VIRTUAL_DISK_FLAG_NONE, nullptr, &disk);
         if (e == ERROR_SUCCESS)
             e = AttachVirtualDisk(disk, nullptr, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, 0, nullptr, nullptr);
@@ -240,7 +243,8 @@ struct Iso {
                 STORAGE_DEVICE_NUMBER num{};
                 if (h != INVALID_HANDLE_VALUE) {
                     if (DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &num, sizeof(num), &n, nullptr) &&
-                        num.DeviceType == want.DeviceType && num.DeviceNumber == want.DeviceNumber)
+                        num.DeviceType == want.DeviceType && num.DeviceNumber == want.DeviceNumber &&
+                        (!probe || GetFileAttributesW((v + probe).c_str()) != INVALID_FILE_ATTRIBUTES))
                         root = v;
                     CloseHandle(h);
                 }
@@ -283,11 +287,14 @@ int Usage()
 {
     fwprintf(stderr,
              L"winbox_image - builds the base image of WinBox's micro-VM (run as administrator)\n\n"
-             L"  winbox_image <windows.iso | install.wim | install.esd> [--index N] [--out base.vhdx] [--size-gb N] [--force]\n\n"
+             L"  winbox_image <windows.iso | install.wim | install.esd> [--index N] [--out base.vhdx] [--size-gb N] [--apps DIR] [--force]\n\n"
              L"  --index N     edition in the media (default: Enterprise LTSC > IoT Enterprise LTSC > Enterprise > Pro)\n"
              L"  --out FILE    default %%LOCALAPPDATA%%\\WinBox\\microvm\\base.vhdx\n"
              L"  --size-gb N   dynamic disk size (default 128; the file grows only as used)\n"
-             L"  --force       replace an existing image\n\n"
+             L"  --force       replace an existing image\n"
+             L"  --apps DIR    real applications to install (default: an apps folder next to the image):\n"
+             L"                offline .msi / .exe installers (known silent switches, or <installer>.args),\n"
+             L"                .msix / .appx, office\\ = an Office Deployment Tool offline layout + its .xml\n\n"
              L"Windows 11 Enterprise (LTSC) evaluation media are free from Microsoft's Evaluation Center and\n"
              L"need no product key (90 days; WinBox warns before the image expires).\n");
     return 2;
@@ -297,7 +304,7 @@ int Usage()
 
 int wmain(int argc, wchar_t** argv)
 {
-    std::wstring source, out = EnvVar(L"LOCALAPPDATA") + L"\\WinBox\\microvm\\base.vhdx";
+    std::wstring source, out = EnvVar(L"LOCALAPPDATA") + L"\\WinBox\\microvm\\base.vhdx", appsDir;
     unsigned index = 0, sizeGb = 128;
     bool force = false;
     for (int i = 1; i < argc; ++i) {
@@ -306,6 +313,7 @@ int wmain(int argc, wchar_t** argv)
         else if (a == L"--out" && i + 1 < argc) out = argv[++i];
         else if (a == L"--size-gb" && i + 1 < argc) sizeGb = (unsigned)_wtoi(argv[++i]);
         else if (a == L"--force") force = true;
+        else if (a == L"--apps" && i + 1 < argc) appsDir = argv[++i];
         else if (a[0] != L'-' && source.empty()) source = a;
         else return Usage();
     }
@@ -323,6 +331,10 @@ int wmain(int argc, wchar_t** argv)
         return Fail(agent + L" not found (run build.cmd)");
     if (!Exists(source))
         return Fail(source + L" not found");
+    if (appsDir.empty())  // by default: an apps folder next to the image, when there is one
+        appsDir = out.substr(0, out.find_last_of(L'\\')) + L"\\apps";
+    appsDir = FullPath(appsDir);
+    const bool haveApps = GetFileAttributesW(appsDir.c_str()) != INVALID_FILE_ATTRIBUTES;
     const std::wstring stem = out.substr(0, out.find_last_of(L'.'));
     const std::wstring state = stem + L".vmrs", manifestPath = stem + L".json";
     if (Exists(out) && !force)
@@ -483,6 +495,43 @@ int wmain(int argc, wchar_t** argv)
             CreateDirs(win + L"\\WinBoxGuest\\agent");
             if (!CopyFileW(agent.c_str(), (win + L"\\WinBoxGuest\\agent\\winbox_guest.exe").c_str(), FALSE))
                 rc = Fail(L"cannot copy the agent into the image");
+            // real applications: the installers go in, the first logon runs them (Store packages are
+            // provisioned now - they need no first logon)
+            if (haveApps && !rc) {
+                const std::wstring dst = win + L"\\WinBoxGuest\\setup\\apps";
+                CreateDirs(dst);
+                int copied = 0;
+                std::function<void(const std::wstring&, const std::wstring&)> copyTree = [&](const std::wstring& from, const std::wstring& to) {
+                    WIN32_FIND_DATAW fd;
+                    HANDLE h = FindFirstFileW((from + L"\\*").c_str(), &fd);
+                    if (h == INVALID_HANDLE_VALUE)
+                        return;
+                    do {
+                        const std::wstring n = fd.cFileName;
+                        if (n == L"." || n == L".." || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                            continue;
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                            CreateDirs(to + L"\\" + n);
+                            copyTree(from + L"\\" + n, to + L"\\" + n);
+                            continue;
+                        }
+                        std::wstring low = n;
+                        for (auto& c : low) c = (wchar_t)towlower(c);
+                        const bool store = low.size() > 5 && (low.find(L".msix") != std::wstring::npos || low.find(L".appx") != std::wstring::npos);
+                        if (store && from == appsDir) {
+                            const int r = RunTool(SystemTool(L"dism.exe"), L"/English /Image:" + win + L"\\ /Add-ProvisionedAppxPackage /PackagePath:\"" +
+                                                                               from + L"\\" + n + L"\" /SkipLicense");
+                            wprintf(L"  %ls: %ls\n", n.c_str(), r == 0 ? L"provisioned" : L"could not be provisioned");
+                            continue;
+                        }
+                        if (CopyFileW((from + L"\\" + n).c_str(), (to + L"\\" + n).c_str(), FALSE))
+                            ++copied;
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                };
+                copyTree(appsDir, dst);
+                wprintf(L"  %d installer file(s) from %ls (installed at the first logon)\n", copied, appsDir.c_str());
+            }
             const std::string unattend = UnattendXml(id, L"C:\\WinBoxGuest\\agent\\winbox_guest.exe --first-logon");
             CreateDirs(win + L"\\Windows\\Panther");
             if (!WriteWholeFile(win + L"\\Windows\\Panther\\unattend.xml", unattend.data(), unattend.size()))
@@ -505,6 +554,25 @@ int wmain(int argc, wchar_t** argv)
     wprintf(L"first boot (Windows setup, first logon, lived-in profile, agent), then the warm state\n");
     if (PrepareMicroVmImage(out) != 0)
         return Fail(L"the image did not finish its first boot");
+    if (haveApps) {
+        Iso image;
+        std::wstring e;
+        if (image.Attach(out, &e, true, L"Windows\\System32")) {
+            // C:\WinBoxGuest is for administrators only: read it with the backup privilege
+            HANDLE f = CreateFileW((image.root + L"WinBoxGuest\\setup\\apps.json").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                std::string text(256 * 1024, '\0');
+                DWORD n = 0;
+                ReadFile(f, text.data(), (DWORD)text.size(), &n, nullptr);
+                text.resize(n);
+                CloseHandle(f);
+                if (!text.empty() && text[0] == '{')
+                    m.appsJson = text;
+            }
+        }
+        wprintf(L"applications: %ls\n", m.appsJson.empty() ? L"no record of the installs in the image" : L"recorded in the manifest");
+    }
     wprintf(L"fingerprinting the image (SHA-256)\n");
     WIN32_FILE_ATTRIBUTE_DATA a{};
     if (GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &a)) {

@@ -58,6 +58,8 @@ th{color:var(--muted);font-weight:600}td.mono,code,.mono{font-family:Consolas,"C
 .tag{display:inline-block;padding:1px 6px;border-radius:4px;background:var(--code);font-size:11px;margin:0 4px 2px 0}
 ul.tree,ul.tree ul{list-style:none;padding-left:18px;margin:0}ul.tree{padding-left:0}
 .wrap{overflow-x:auto}details summary{cursor:pointer;color:var(--muted)}
+.shots{display:flex;gap:12px;overflow-x:auto}.shots figure{margin:0;flex:0 0 320px}
+.shots img{width:320px;border:1px solid var(--line);border-radius:4px;display:block}.shots figcaption{font-size:12px;color:var(--muted);margin-top:4px}
 )CSS";
 
 }  // namespace
@@ -104,6 +106,19 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
     j += "\"attack_techniques\":" + JsonArray(techniques) + ",\n";
     j += "\"kill_chain\":" + chainJson + ",\n";
     j += "\"script_layers\":" + layersJson + ",\n";
+    j += "\"screenshots\":[";
+    for (size_t i = 0; i < screenshots_.size(); ++i) {
+        const auto& s = screenshots_[i];
+        std::string wins;
+        for (const auto& w : s.windows)
+            wins += (wins.empty() ? "" : ",") + JsonStr(w);
+        std::wstring file = s.file;
+        for (auto& c : file)
+            if (c == L'\\')
+                c = L'/';
+        j += std::string(i ? "," : "") + "\n {\"ms\":" + std::to_string(s.ms) + ",\"file\":" + JsonStr(file) + ",\"windows\":[" + wins + "]}";
+    }
+    j += "],\n";
     j += "\"indicators\":[";
     for (size_t i = 0; i < sorted.size(); ++i) {
         const Indicator& ind = *sorted[i];
@@ -220,6 +235,25 @@ void Session::WriteReports(const std::wstring& samplePath, const std::wstring& s
                  std::to_wstring(ind->pid) + L"</td><td class=mono>" + HtmlEscape(Pretty(ind->text)) + L"</td><td>" +
                  HtmlEscape(ind->attack) + L"</td><td>" + std::to_wstring(ind->count) + L"</td></tr>";
         h += L"</table></div>";
+    }
+
+    // what it showed on screen
+    if (!screenshots_.empty()) {
+        h += L"<h2>On screen <span class=muted>(" + std::to_wstring(screenshots_.size()) + L")</span></h2><div class='card shots'>";
+        for (const auto& s : screenshots_) {
+            std::wstring file = s.file;
+            for (auto& c : file)
+                if (c == L'\\')
+                    c = L'/';
+            wchar_t when[32];
+            swprintf_s(when, L"%llu.%01llu s", s.ms / 1000, (s.ms % 1000) / 100);
+            std::wstring titles;
+            for (const auto& w : s.windows)
+                titles += (titles.empty() ? L"" : L" · ") + HtmlEscape(w);
+            h += L"<figure><a href='" + HtmlEscape(file) + L"'><img loading=lazy src='" + HtmlEscape(file) + L"'></a><figcaption><b>" + when +
+                 L"</b> " + titles + L"</figcaption></figure>";
+        }
+        h += L"</div>";
     }
 
     // process tree

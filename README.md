@@ -128,6 +128,16 @@ the sample and your machine.
   requests / 512 MB per analysis, and logs every request in `relay.jsonl`.
 - **Session**: the guest's console is streamed to yours; the session comes back into the usual
   session folder, with `microvm.json` (VM id, duration, errors).
+- **Privilege split**: creating a VM needs administrator rights, reading what malware produced
+  must not have them. The elevated WinBox only creates, connects and destroys the VM; everything
+  the guest sends - console, download requests, the session, the report, the database entry - is
+  handled by an unprivileged copy (`winbox --vm-session`: the same user with Administrators
+  deny-only, no privileges, medium integrity, in a job: one process, no children, 4 GB) that
+  receives the connected socket. The session arrives file by file and every entry is validated
+  (`controller/vmrecv.h`): no `..`, absolute paths, drive letters, `:` streams, device names
+  (`CON`, `NUL`, `COM1` ...), control or wildcard characters, links on the way, existing files,
+  more than 16 levels, 4 GB per file or 16 GB / 200,000 files per session - one bad entry and the
+  whole session is refused.
 
 Requirements: Hyper-V or *Virtual Machine Platform* (Windows Features), WinBox run as
 administrator (creating VMs needs it), and the base image, built once from Windows installation
@@ -140,7 +150,7 @@ build\bin\winbox_image.exe D:\iso\Win11_Enterprise_LTSC_Eval.iso
 `winbox_image.exe` (asks for administrator rights) is compiled code - no PowerShell, batch or
 other script anywhere in the build or in the image: Windows' imaging library (WIMGAPI), the
 virtual-disk and registry APIs, and Windows' own `diskpart` / `bcdboot` / `dism` for the new disk.
-Options: `--index N` (edition), `--out FILE`, `--size-gb N`, `--force`. The guest's one-time setup
+Options: `--index N` (edition), `--out FILE`, `--size-gb N`, `--apps DIR`, `--force`. The guest's one-time setup
 is done by the agent itself (`winbox_guest --first-logon`).
 
 It builds a **curated guest** in `%LOCALAPPDATA%\WinBox\microvm\`:
@@ -151,7 +161,8 @@ It builds a **curated guest** in `%LOCALAPPDATA%\WinBox\microvm\`:
 | Quiet (offline) | no indexing, SysMain, telemetry, Windows Update, Delivery Optimization, error reporting; Xbox / Teams / Copilot / Clipchamp and other background apps removed - less noise in reports, a smaller warm state |
 | Safe (offline, from the first boot) | Defender's cloud reporting and sample submission off by policy: samples never reach Microsoft |
 | Scrubbed (offline) | Hyper-V integration services that leave traces (KVP exchange, heartbeat, guest interface, PowerShell Direct, time sync, VSS, shutdown) off; the firmware reports a Dell service tag as serial number. The VMBus, the disk and the agent's Hyper-V socket stay |
-| Lived-in (first logon) | a random ordinary user and computer name; months-old install date; documents, invoices, statements, photos and downloads whose names and dates agree; recent-file shortcuts; Chrome, 7-Zip, Reader, Zoom ... in Programs and Features |
+| Lived-in (first logon) | a random ordinary user and computer name; months-old install date; documents, invoices, statements, photos and downloads whose names and dates agree; recent-file shortcuts |
+| Real applications | the installers in `%LOCALAPPDATA%\WinBox\microvm\apps\` (or `--apps DIR`), installed silently at the first logon - runtimes (Visual C++, .NET, Java, Python) first, then Office, then the rest. `.msi` with msiexec; known `.exe` installers with their documented silent switches (Chrome, Firefox, 7-Zip, WinRAR, Acrobat Reader, Notepad++, VLC, Zoom ...); any other with the arguments in `<installer>.args` (never run blindly); `.msix` / `.appx` provisioned before the first boot; Office from an Office Deployment Tool **offline** layout in `apps\office\` (`setup.exe /download` beforehand, plus its `.xml`). The guest has no network: offline installers only. What got installed (name, version) is recorded in `base.json`; nothing is listed that is not really there |
 | Defender | **running** (the sample sees a normal protected PC) but excluded from every drive - the exclusions are in an administrators-only key the sandboxed sample cannot read |
 | Clean | the agent folder for SYSTEM / administrators only, the unattend files (they hold the password) deleted |
 | Warm | booted twice by `winbox_image`; the second, logged-on state saved as `base.vmrs` |
@@ -190,6 +201,7 @@ PE files) linked to the samples that showed it. Micro-VM runs are recorded by th
 | **Access grants** | The container is granted access to exactly what it needs (the sensor, the sample, the session's sandbox folders) - for **its own SID only** - and every grant is revoked at the end. |
 | **File system** | Copy-on-write into `<session>\fs`. Directory listings merge the real and sandboxed views. Opens by device path (`\Device\HarddiskVolumeN\...`) are redirected too. |
 | **Clean sandbox view** | The program sees a fresh-looking machine: the real Windows installation (`Windows`, `Program Files`, `ProgramData`), a `C:\` with only the standard folders, and a user profile and `C:\Users\Public` with the standard, empty folders (`Desktop`, `Documents`, `Downloads`, ...) - **none of your own files or folders are visible, listable or openable** (enforced inside the program for listings, opens and attribute queries, and by the controller), and other users do not exist. The rule is defined once in `common/wb_view.h`. Listings of folders the container may not read are supplied by the controller (names and metadata only, never contents). Everything the program writes appears in its view and lands in the session. |
+| **Documents** | Office and PDF documents open in the real application when it is installed (Word, Excel, PowerPoint, OneNote, Publisher, Visio, Acrobat / Reader - from App Paths), whatever the default app happens to be; otherwise in the associated program |
 | **Sandbox console** | Headless: console programs get a pseudoconsole no window shows; their output is saved to `<session>\console.txt`. |
 | **Soft deletes** | A file the program deletes is hidden behind a marker but **its content is kept** - droppers that delete their payload leave it behind as evidence. Overwritten or re-created sandbox files keep their earlier version in `<session>\history`. |
 | **Registry** | Copy-on-write into a random shadow key under `HKCU\Software`, hidden from the program's enumeration. Deleted keys are tombstoned. Handles opened earlier - even by Windows before the sensor loaded - follow the key into the sandbox (reads see later writes, a deleted key's handle fails). |
@@ -234,6 +246,8 @@ PE files) linked to the samples that showed it. Micro-VM runs are recorded by th
 | Source | What is captured |
 |---|---|
 | **Every system call** (~480 ntdll + ~1,500 win32u) | Dedicated decoders for files, registry, processes, threads, memory, sections, AFD networking, mutexes, drivers, transactions, anti-debug and GUI spyware; every other `Nt*` / `NtUser*` / `NtGdi*` stub is traced (arguments + status). Only the four control-flow calls that never return (`NtContinue`, `NtCallbackReturn`, ...) and `NtQueryVirtualMemory` (used by the sensor itself) are left alone. The first 25 calls of each syscall are logged in full, the rest counted; a `Trace.Summary` event per process lists the counts. Syscalls made from unbacked memory are always logged and flagged. |
+| **Screenshots** | What the sample showed on its (never displayed) desktop: every visible window drawn by itself (`PrintWindow`, child controls included) in z-order, when the windows change and every 15 s while any are open; identical frames dropped, at most 60 - `screenshots\NNNN.png`, a filmstrip in `report.html` ("On screen") and `screenshots` (time, window titles) in `report.json`. The simulated user reads a dialog for 1.5 - 3.5 s before answering it, like a person - an instant answer would be a sandbox tell. |
+| **The kernel's own view** (ETW) | When WinBox runs as administrator - always inside its micro-VM - a real-time ETW session on Windows' kernel providers (Kernel-Process, -File, -Registry, -Network) records the sample's process tree from before its first instruction: process start / stop, image loads, file create / new / delete / rename, registry key and value writes, TCP connects - `kernel.jsonl`. The kernel cannot be bypassed from user mode: a process the kernel saw run that the sensor never saw is a high indicator ("ran without WinBox's sensor", T1562.001). |
 | **win32u hooks** | Keyboard polling and hooks, raw-input sinks, clipboard reads, screen capture (`BitBlt` from the screen), analysis-tool window probing, `BlockInput`. |
 | **AMSI** | Every buffer PowerShell, WSH (JScript/VBScript), Office VBA and .NET hand to AMSI - i.e. the **deobfuscated** code - is saved to `evidence\scripts`. |
 | **RPC / COM** | RPC interface + procedure for every NDR client call (service control manager, task scheduler, event log, LSA, SAM, DRSUAPI, ...), COM class activations (WMI, Task Scheduler, BITS, Shell, MMC, UAC-bypass classes, ...). Attempts are recorded even when the sandbox denies them. |

@@ -126,6 +126,9 @@ add_executable(winbox
     controller/config.cpp
     controller/fetch.cpp
     controller/microvm.cpp
+    controller/vmrecv.cpp
+    controller/etw.cpp
+    controller/screens.cpp
     controller/db.cpp
     controller/hosts.cpp
     controller/diff.cpp
@@ -133,7 +136,7 @@ add_executable(winbox
 )
 target_compile_options(winbox PRIVATE /sdl /guard:cf)
 target_link_options(winbox PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT)
-target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintrust winhttp crypt32 winsqlite3)
+target_link_libraries(winbox PRIVATE userenv advapi32 bcrypt ole32 ws2_32 wintrust winhttp crypt32 winsqlite3 tdh windowscodecs)
 add_dependencies(winbox winbox_hook)
 
 # ---- fake internet (runs inside the sample's AppContainer) + its stand-in payload
@@ -145,7 +148,7 @@ target_link_libraries(winbox_guest PRIVATE ws2_32 ole32 oleaut32 wbemuuid tasksc
 add_dependencies(winbox winbox_guest)
 
 # ---- the micro-VM image builder (administrator: it builds a bootable disk)
-add_executable(winbox_image image/main.cpp image/imagebuild.cpp controller/microvm.cpp controller/fetch.cpp controller/util.cpp)
+add_executable(winbox_image image/main.cpp image/imagebuild.cpp controller/microvm.cpp controller/vmrecv.cpp controller/fetch.cpp controller/util.cpp)
 target_compile_options(winbox_image PRIVATE /sdl /guard:cf)
 target_link_options(winbox_image PRIVATE /guard:cf "/MANIFESTUAC:level='requireAdministrator'")
 target_link_libraries(winbox_image PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp virtdisk)
@@ -178,7 +181,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/behavior_sample.cpp")
     add_executable(parser_fuzz tests/parser_fuzz.cpp fakenet/tls.cpp controller/yara.cpp controller/rules.cpp controller/config.cpp
                    controller/util.cpp)
     target_link_libraries(parser_fuzz PRIVATE ws2_32 bcrypt crypt32 advapi32 userenv)
-    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/fetch.cpp controller/util.cpp image/imagebuild.cpp)
-    target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp)
+    add_executable(microvm_selftest tests/microvm_selftest.cpp controller/microvm.cpp controller/vmrecv.cpp controller/etw.cpp controller/fetch.cpp controller/util.cpp image/imagebuild.cpp)
+    target_link_libraries(microvm_selftest PRIVATE advapi32 bcrypt crypt32 userenv ws2_32 ole32 winhttp tdh)
     add_executable(proto_fuzz tests/proto_fuzz.cpp)
 endif()

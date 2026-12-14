@@ -58,6 +58,22 @@ int RunAgentSession(uintptr_t socket, const std::string& token, const std::wstri
 // winbox_image.exe: boot the new base image (setup, first logon), then save its warm state.
 int PrepareMicroVmImage(const std::wstring& image);
 
-// The whole analysis in a fresh micro-VM.
+// The whole analysis in a fresh micro-VM. *recorded: the unprivileged session process already put
+// it in the analysis database (else the caller does).
 int RunInMicroVm(const MicroVm& vm, const std::wstring& binDir, const std::wstring& sample, const std::vector<std::wstring>& args,
-                 unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose);
+                 unsigned timeoutSec, const std::wstring& sessionDir, bool quiet, bool verbose, bool* recorded = nullptr);
+
+// The privilege split. The elevated WinBox only creates, connects and destroys the VM; everything
+// the guest sends is handled by `binDir\winbox.exe --vm-session`, started with the caller's token
+// restricted (Administrators deny-only, no privileges, medium integrity) in a job (one process, no
+// children, 4 GB), given the connected socket (WSADuplicateSocket). Falls back to RunAgentSession
+// in this process - saying so - if the socket cannot be handed over. *isolated: it was split.
+int RunAgentSessionIsolated(uintptr_t socket, const std::string& token, const std::wstring& binDir, const std::wstring& sample,
+                            const std::vector<std::wstring>& args, unsigned timeoutSec, const std::wstring& sessionDir, bool quiet,
+                            bool verbose, std::wstring* error, bool* isolated);
+// For winbox.exe --vm-session: the socket the elevated WinBox handed over through `pipe`.
+uintptr_t AdoptSessionSocket(void* pipe);  // ~0 (INVALID_SOCKET) if it was not
+void CloseSessionSocket(uintptr_t socket);
+// "Administrators deny-only, 1 privilege(s), medium integrity" (what this process may do)
+std::wstring DescribeOwnToken();
+constexpr int kVmSessionFailed = 0x57424F58;  // --vm-session's exit code when the session failed

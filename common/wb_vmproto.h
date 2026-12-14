@@ -16,7 +16,9 @@
 //                            UTF-8 "METHOD\nURL\nUser-Agent\nAccept"  (relay: the guest has no NIC)
 //   host -> guest   FETCHED  u32 request id, i32 HTTP status, u32 type length, content type, body
 //   guest -> host   EXIT     i32 exit code of winbox.exe in the guest
-//                   FILE     chunks of session.tar (the guest's session folder)
+//                   FILE_BEGIN  one file of the guest's session folder: u64 size, u16 name length,
+//                            UTF-8 relative name ('/' separated); then FILE frames with its bytes
+//                            (the host validates every name and size: controller/vmrecv.h)
 //                   DONE     the session is complete
 //                   ERROR    UTF-8 text; the run failed in the guest
 #pragma once
@@ -40,6 +42,7 @@ enum WbVmType : uint32_t {
     WB_VM_DONE = 9,
     WB_VM_ERROR = 10,
     WB_VM_CLOCK = 11,
+    WB_VM_FILE_BEGIN = 12,
 };
 
 #pragma pack(push, 1)

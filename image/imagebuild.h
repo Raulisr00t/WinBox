@@ -37,6 +37,7 @@ struct ImageManifest {
     uint64_t      imageSize = 0, imageModified = 0;
     std::wstring  imageSha256;
     uint64_t      stateSize = 0, stateModified = 0;
+    std::string   appsJson;  // the guest's apps.json: what ran, what got installed
 };
 std::string ManifestJson(const ImageManifest& m);
 std::wstring Iso8601(uint64_t fileTimeUtc);

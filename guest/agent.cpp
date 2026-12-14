@@ -5,7 +5,7 @@
 // VMBus; the guest has no network device - and serves exactly one session:
 //   HELLO (token) -> PUT files -> RUN: winbox.exe --no-vm on the sample, its console streamed back
 //   (OUT), real downloads relayed to the host (FETCH / FETCHED: the guest's WinBox asks through a
-//   named pipe), EXIT, the session folder as a tar (FILE ...), DONE.
+//   named pipe), EXIT, the session folder file by file (FILE_BEGIN + FILE ...), DONE.
 // Self-test mode: --tcp <port> --token <t> --workdir <dir> listens on 127.0.0.1 instead.
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -180,6 +180,60 @@ void SetClock(const std::string& msg)
         Log("could not set the clock");
 }
 
+// The session folder, file by file: FILE_BEGIN (size, relative name) then FILE chunks. Links are
+// not followed; a file that shrinks while read is padded to its announced size.
+bool SendTree(WbVmChannel& ch, const std::wstring& root, const std::wstring& rel)
+{
+    const std::wstring dir = rel.empty() ? root : root + L"\\" + rel;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return true;
+    bool ok = true;
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n == L"." || n == L".." || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            continue;
+        const std::wstring child = rel.empty() ? n : rel + L"\\" + n;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            ok = SendTree(ch, root, child);
+            continue;
+        }
+        HANDLE f = CreateFileW((root + L"\\" + child).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (f == INVALID_HANDLE_VALUE)
+            continue;
+        LARGE_INTEGER size{};
+        GetFileSizeEx(f, &size);
+        std::string name;
+        for (wchar_t c : child) {  // UTF-8, '/' separated
+            if (c == L'\\') { name += '/'; continue; }
+            char u[8];
+            const int k = WideCharToMultiByte(CP_UTF8, 0, &c, 1, u, sizeof(u), nullptr, nullptr);
+            name.append(u, k > 0 ? k : 0);
+        }
+        std::string begin;
+        WbVmPut64(begin, (uint64_t)size.QuadPart);
+        begin += (char)(name.size() & 0xFF), begin += (char)(name.size() >> 8);
+        begin += name;
+        ok = ch.Send(WB_VM_FILE_BEGIN, begin);
+        std::vector<char> buf(4u << 20);
+        uint64_t left = (uint64_t)size.QuadPart;
+        while (ok && left) {
+            DWORD want = (DWORD)(left < buf.size() ? left : buf.size()), got = 0;
+            if (!ReadFile(f, buf.data(), want, &got, nullptr) || !got) {
+                memset(buf.data(), 0, want);  // shrank meanwhile: keep the announced size
+                got = want;
+            }
+            ok = ch.Send(WB_VM_FILE, buf.data(), got);
+            left -= got;
+        }
+        CloseHandle(f);
+    } while (ok && FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
 // ---- the session. true: keep listening (a ping, a refused connection); false: done.
 bool Serve(SOCKET s, const std::string& token)
 {
@@ -328,28 +382,9 @@ bool Serve(SOCKET s, const std::string& token)
     WbVmPut32(exitMsg, code);
     ch.Send(WB_VM_EXIT, exitMsg);
 
-    // the session as one tar
-    const std::wstring tar = g_work + L"\\session.tar";
-    std::wstring tarCmd = L"tar.exe -cf " + Quote(tar) + L" -C " + Quote(session) + L" .";
-    STARTUPINFOW ts{sizeof(ts)};
-    PROCESS_INFORMATION tp{};
-    if (CreateProcessW(nullptr, tarCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &ts, &tp)) {
-        WaitForSingleObject(tp.hProcess, 600000);
-        CloseHandle(tp.hProcess);
-        CloseHandle(tp.hThread);
-    }
-    HANDLE f = CreateFileW(tar.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
-        ch.Send(WB_VM_ERROR, std::string("the session could not be packed"));
-    } else {
-        std::vector<char> buf(4u << 20);
-        DWORD n = 0;
-        while (ReadFile(f, buf.data(), (DWORD)buf.size(), &n, nullptr) && n)
-            if (!ch.Send(WB_VM_FILE, buf.data(), n))
-                break;
-        CloseHandle(f);
+    // the session, file by file
+    if (SendTree(ch, session, L""))
         ch.Send(WB_VM_DONE, nullptr, 0);
-    }
     shutdown(s, SD_SEND);
     replies.join();
     return false;
@@ -370,6 +405,12 @@ int wmain(int argc, wchar_t** argv)
                 token += (char)(*t < 128 ? *t : '?');
         } else if (a == L"--workdir" && i + 1 < argc)
             g_work = argv[++i];
+    }
+    // --app-plan <dir>: what the first logon would run for these installers (tests)
+    if (argc >= 3 && wcscmp(argv[1], L"--app-plan") == 0) {
+        for (const auto& a : PlanAppInstalls(argv[2]))
+            wprintf(L"%d\t%ls\t%ls\n", a.order, a.file.c_str(), a.skipped.empty() ? a.args.c_str() : (L"SKIP " + a.skipped).c_str());
+        return 0;
     }
     // --first-logon [--root <dir> --no-system --seed N]: the image's one-time setup (firstlogon.h)
     for (int i = 1; i < argc; ++i)

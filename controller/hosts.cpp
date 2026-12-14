@@ -10,8 +10,10 @@
 //   .dll .cpl .ocx            rundll32.exe <dll>,<export> (ordinal #1), with the
 //                             32-bit rundll32 for a 32-bit DLL
 //   .lnk                      its target and arguments (what double-clicking it would run)
-//   anything else             the program associated with the extension ("open" verb), e.g. Word
-//                             for .docx, a PDF reader for .pdf
+//   Office / PDF documents    the real application when it is installed (App Paths): Word, Excel,
+//                             PowerPoint, OneNote, Publisher, Visio, Acrobat / Acrobat Reader - what
+//                             a victim's PC opens them with, whatever the default app happens to be
+//   anything else             the program associated with the extension ("open" verb)
 #include "hosts.h"
 #include "util.h"
 #include <windows.h>
@@ -32,6 +34,48 @@ std::wstring Sys(const wchar_t* exe, bool wow64 = false)
     else
         GetSystemDirectoryW(dir, MAX_PATH);
     return std::wstring(dir) + L"\\" + exe;
+}
+
+// An application's path from App Paths (per-user installs, then both machine views), "" if not installed.
+std::wstring AppPath(const wchar_t* exe)
+{
+    const std::pair<HKEY, REGSAM> where[] = {{HKEY_CURRENT_USER, 0}, {HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY}, {HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY}};
+    for (const auto& [root, view] : where) {
+        wchar_t path[MAX_PATH] = L"";
+        DWORD size = sizeof(path);
+        const std::wstring key = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\") + exe;
+        if (RegGetValueW(root, key.c_str(), nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | view, nullptr, path, &size) == ERROR_SUCCESS) {
+            std::wstring p = path;
+            if (p.size() > 1 && p.front() == L'"')
+                p = p.substr(1, p.find(L'"', 1) - 1);
+            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+                return p;
+        }
+    }
+    return {};
+}
+
+// The real application for an Office / PDF document, "" if none is installed.
+std::wstring DocumentApplication(const std::wstring& ext)
+{
+    struct Map { const wchar_t* exts; const wchar_t* apps[2]; };
+    static const Map kMap[] = {
+        {L".doc.docx.docm.dot.dotx.dotm.rtf.odt.", {L"WINWORD.EXE"}},
+        {L".xls.xlsx.xlsm.xlsb.xlt.xltx.xltm.xla.xlam.ods.slk.iqy.", {L"EXCEL.EXE"}},
+        {L".ppt.pptx.pptm.pps.ppsx.ppsm.pot.potx.potm.ppam.odp.", {L"POWERPNT.EXE"}},
+        {L".one.onepkg.", {L"ONENOTE.EXE"}},
+        {L".pub.", {L"MSPUB.EXE"}},
+        {L".vsd.vsdx.vsdm.vss.vst.", {L"VISIO.EXE"}},
+        {L".pdf.", {L"Acrobat.exe", L"AcroRd32.exe"}},
+    };
+    const std::wstring key = ext + L".";
+    for (const auto& m : kMap)
+        if (wcsstr(m.exts, key.c_str()))
+            for (const wchar_t* app : m.apps)
+                if (app)
+                    if (std::wstring p = AppPath(app); !p.empty())
+                        return p;
+    return {};
 }
 
 std::wstring Ext(const std::wstring& path)
@@ -140,6 +184,13 @@ bool HostFor(const std::wstring& file, const std::wstring& dllExport, HostPlan* 
         if (!ok)
             *error = L"the shortcut could not be resolved";
         return ok;
+    }
+    // documents: the application malware targets, when it is installed
+    if (const std::wstring app = DocumentApplication(e); !app.empty()) {
+        plan->host = app;
+        plan->args = {file};
+        plan->how = L"opened with " + BaseName(app);
+        return true;
     }
     // the associated program, as Explorer would start it
     wchar_t command[2048];

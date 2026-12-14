@@ -207,6 +207,37 @@ struct UserApi {
 HWND g_clicked[64];
 int  g_clickedCount = 0;
 
+// A person reads a dialog before answering it: a window is clicked only 1.5 - 3.5 s after it first
+// showed (an instant answer is a sandbox tell, and the screenshot recorder needs the time too).
+// Real time from the kernel's interrupt clock, which the sleep capping / clock warp never changes.
+struct Seen { HWND w; ULONGLONG at; };
+Seen g_seen[64];
+int  g_seenCount = 0;
+
+ULONGLONG RealMs()
+{
+    volatile ULONG* kuser = (volatile ULONG*)0x7FFE0008;  // KUSER_SHARED_DATA.InterruptTime (100 ns)
+    ULONG hi, lo;
+    do {
+        hi = kuser[1];
+        lo = kuser[0];
+    } while (hi != kuser[2]);
+    return (((ULONGLONG)hi << 32) | lo) / 10000;
+}
+
+bool ReadLongEnough(HWND top)
+{
+    const ULONGLONG now = RealMs();
+    for (int i = 0; i < g_seenCount; ++i)
+        if (g_seen[i].w == top)
+            return now - g_seen[i].at >= 1500 + ((ULONG_PTR)top >> 4) % 2000;
+    if (g_seenCount < (int)_countof(g_seen))
+        g_seen[g_seenCount++] = {top, now};
+    else
+        g_seen[(ULONG_PTR)top % _countof(g_seen)] = {top, now};
+    return false;
+}
+
 bool Accepting(const wchar_t* label)
 {
     wchar_t t[64];
@@ -256,7 +287,7 @@ BOOL CALLBACK OnWindow(HWND w, LPARAM)
 {
     DWORD pid = 0;
     g_u.owner(w, &pid);
-    if (pid == GetCurrentProcessId() && g_u.visible(w))
+    if (pid == GetCurrentProcessId() && g_u.visible(w) && ReadLongEnough(w))
         g_u.enumChildren(w, OnButton, 0);
     return TRUE;
 }
@@ -265,7 +296,7 @@ DWORD WINAPI ClickerThread(LPVOID)
 {
     WbEnterForce();  // its own calls are never logged as the program's
     for (;;) {
-        Sleep(600);
+        Sleep(300);
         g_u.enumWindows(OnWindow, 0);
     }
 }
